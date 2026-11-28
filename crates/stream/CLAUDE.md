@@ -570,8 +570,8 @@ Append(AppendReq via autumn-rpc binary frame):
            `append_burst_frames`, the one append path):
            a concurrent apply_extent_meta_durable may have landed a fresh seal
            DURING the truncate I/O; writing past the new sealed_length corrupts
-           subsequent reads. Fire CODE_PRECONDITION; client retries via the
-           standard soft-error path.
+           subsequent reads. Fire CODE_PRECONDITION; the writer seals the
+           extent below it and rolls (a failed append is not retried).
   6. Write payload (Direct path, serialized by the per-extent OWNER — see
      "Per-extent owner (write path)"). Appends are messages to ONE owner task
      per extent, so the write is single-writer by construction:
@@ -702,7 +702,7 @@ ABOVE it (exclude a member → keep un-acked data). **There must be NO quorum on
 the commit path.**
 
 - `current_commit` requires ALL replicas to respond (else `Err`);
-  `ensure_tail_initialised` propagates that `Err` — seeding cursor 0 would make
+  `load_tail_for_writer` propagates that `Err` — seeding cursor 0 would make
   the next append's `header.commit=0` truncate EVERY replica to 0. `Ok(0)`
   (genuinely empty extent) still seeds nothing.
 - **Manager-side seal/commit** (`handle_stream_alloc_extent` /
@@ -1239,7 +1239,7 @@ as an `AppendResp` reads a transport fault as a fencing event and poisons the
 partition. The EN still emits `Unavailable` on plain `MSG_APPEND` (seal not
 durable, manager unreachable). Chaining is only where it was first observed.
 
-### Append data flow (public API drives retry)
+### Append data flow (the worker owns the tail; nothing retries)
 
 `launch_append` creates one `PreparedPayload` including the AppendReq header for
 every star-replicated append, at every size and replica count, and sends it to
@@ -1265,56 +1265,50 @@ receive does instead.
 append*(stream_id, payload):
   1. stream_worker_sender(stream_id): look up or lazily spawn the per-stream
      compio task (returns cloned mpsc::Sender<StreamSubmitMsg>, cap=256).
-  2. ensure_tail_initialised(stream_id): first caller (under per-stream init
-     mutex) loads tail from manager + current_commit on ALL replicas, then sends
-     ResetTail + SeedCursor. If the manager-reported tail is already SEALED,
-     allocate a fresh extent immediately instead of seeding the sealed tail —
-     load-bearing after split/duplication (a child may inherit a sealed tail;
-     waiting for append-time failure wedges descendant compaction on
-     LockedByOther / overlap-clearing).
-  3. Retry loop (MAX_ALLOC_PER_APPEND=3):
-     a. Send Append (parks on the bounded channel under overload). Await ack_rx.
-     b. Ok → if result.end >= max_extent_size, alloc_new_extent + ResetTail
-        (preemptive roll). Return.
-     c. Err "not found on replica" → alloc_new_extent + ResetTail. Retry.
-     d. Err "LockedByOther" → propagate immediately (PS owner self-evicts).
-     e. Err soft (retry <= 2) → sleep 100ms, reload tail, ResetTail. Retry.
-     f. Err hard → alloc_new_extent + ResetTail. Retry.
+  2. Send Append (parks on the bounded channel under overload); await the
+     answer. That is all: the caller gets Ok, or the failure as the worker
+     settled it — not applied, APPEND_OUTCOME_UNKNOWN, or LockedByOther.
 ```
+
+The caller decides whether to try again: the PS answers a log append that was
+not applied with `Unavailable` and the SDK retries it with a new seq; a flush
+retries after `flush_retry_backoff`. Retrying below the caller is what made the
+log order and the tail position depend on when each caller's recovery came
+back.
 
 ### Per-stream worker (single-owner actor)
 
 ```
 ┌─ stream_worker_loop (ONE compio task per stream_id) ─────────────┐
 │  OWNS: StreamAppendState                                         │
-│     - tail: Option<StreamTail>                                   │
-│     - commit: u32            (contiguous all-replica-acked prefix)│
-│     - lease_cursor: u32                                          │
-│     - pending_acks: BTreeMap<offset, end>                        │
-│     - in_flight: u32                                             │
-│     - poisoned: bool ; sealing: bool ; failure_floor             │
+│     - tail: Option<StreamTail> (None until the first append)     │
+│     - commit (contiguous all-replica-acked prefix)               │
+│     - lease_cursor ; pending_acks ; in_flight                    │
+│     - failure_floor ; failed (callers answered after the roll)   │
+│     - fenced ; unproven ; roll_pending ; retry_delay ;           │
+│       blocked_until                                              │
 │  OWNS: inflight: FuturesUnordered<InflightFut>                   │
-│     cap = --stream-inflight-cap (default 32)                │
+│     cap = --stream-inflight-cap (default 32)                     │
 │  RECV: submit_rx: mpsc::Receiver<StreamSubmitMsg>                │
 │                                                                 │
-│  SQ (launch_append):                                            │
-│     - lease offset range; header.commit = offset                │
-│     - fire pool.send_prepared to each replica IN PARALLEL via    │
-│       join_all over the 3 per-replica futures (each replica's    │
-│       writer_task is single-writer → per-replica TCP byte order  │
-│       = lease order; inter-replica fanout order is irrelevant)   │
-│     - push the 3-replica join future into inflight; no await     │
+│  Append (handle_append):                                        │
+│     - fenced → LockedByOther; inside the backoff → not applied, │
+│       unsent                                                    │
+│     - prepare_tail: load it on first use (load_tail_for_writer), │
+│       finish a failed roll, or roll a full extent               │
+│     - launch_append: lease; header.commit = offset; send to     │
+│       every replica in parallel (each replica's writer_task is  │
+│       single-writer → per-replica byte order = lease order)     │
 │  CQ (apply_completion):                                         │
-│     - parse 3 frames: success / NotFound / LockedByOther / err   │
-│     - success → state.ack (caller ack fires as contiguous prefix │
-│       advances, note 25a); error → rewind_or_poison             │
-│  Loop:                                                          │
-│     1. opportunistic CQ drain via inflight.next().now_or_never() │
-│     2. n_inflight==0 → await submit_rx ; at_cap → await inflight │
-│        else → select(submit_rx, inflight.next())                │
-│  Messages: Append{payload_parts, revision, ack_tx} ;             │
-│     ResetTail{tail} ; SeedCursor{cursor} ;                       │
-│     SealCommit{resp} (note 20) ; Shutdown                        │
+│     - success → state.ack (caller acked as the contiguous       │
+│       prefix reaches it, note 25a)                              │
+│     - NotFound / rpc / error frame / LockedByOther →            │
+│       fail_lease: the lease and everything above it wait in     │
+│       `failed`                                                  │
+│  Loop: a failure stops leasing → roll_tail before the next msg; │
+│     else n_inflight==0 → await submit_rx ; at_cap → await       │
+│     inflight ; else select(submit_rx, inflight.next())          │
+│  Messages: Append ; RollTail{resp} ; Shutdown                   │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1331,23 +1325,63 @@ pays its own fsync, and part of the gap to the last reply is still unplaced.
 **No external Mutex**: all state mutations happen inside the worker; the public
 API talks to it via bounded mpsc + per-op oneshot.
 
-**Retry is in the public API**, not the worker — the worker is a pure stateful
-single-op executor. **Tail invalidation is explicit**: after any
-`alloc_new_extent` the public API sends `ResetTail` BEFORE the next Append.
+**Only the worker moves its tail, always through `roll_tail`, and a failed
+append is never sent again.** That is what keeps the log in submission order
+with appends pipelined: the worker leases in arrival order, the first arrival
+of each append is the caller's submission order (the PS's Phase 1 is serial),
+the replica connection carries the frames in lease order, and the EN refuses
+an append whose `header.commit` is not its length. A retried append came back
+at a time set by its own recovery and leased behind later ones; a caller's
+`ResetTail` or `SealCommit` acted on a tail it had read before an await, which
+moved the worker back onto an old extent (re-leasing acked offsets: replicas
+truncated, callers parked forever) or sealed the new tail at 0 (then
+reclaimed with acked data on it). Tests: `tests/append_order.rs` (capacity
+rolls under pipelined appends: none hangs, all read back, in order),
+`tests/append_failure.rs`.
 
-**Every `ResetTail` sender that can MOVE THE WORKER TO A DIFFERENT EXTENT must QUIESCE it first** (`seal_commit_
-watermark` → the `SealCommit` handshake, which drains `inflight`), so that
-`in_flight` is 0 at the reset point. The old wording said that held because
-"the retry loop awaits the previous ack before resetting" — true PER CALLER,
-and silently false once the partition server began pipelining up to
-`ps_inflight_cap` Phase-2 appends on one stream: the caller that rolls is one
-of eight, and the other seven are mid-flight. The preemptive cap-hitting roll
-was the one sender that skipped the handshake, and it cost both halves of the
-race (see note 36).
+**`roll_tail`** — the one place the tail moves, for a failure, a full extent
+(`lease_cursor >= max_extent_size`, checked before the next lease) and
+`RollTail`:
+1. drain every append in flight (each has a bounded, size-scaled deadline);
+2. seal the tail at the drained `commit`, pinned to it, and allocate the next
+   extent — one manager call (`alloc_new_extent(Some(commit), tail)`);
+3. read the seal back (`settle_rolled_tail`): sealed at exactly `commit` → the
+   failed appends are answered **not applied** (they lie past the seal; bytes
+   a replica may hold there are never read, and a late frame for them that
+   would truncate is refused because the EN asks the manager first). Sealed
+   elsewhere, or the call failed → **`APPEND_OUTCOME_UNKNOWN`**, and the
+   partition's reopen decides. A seal at another length also logs `rolled tail
+   is not sealed at the writer's commit` at ERROR: on a roll with nothing
+   failed it means acked bytes sit past a seal someone else made. A tail
+   sealed at 0 is punched out of the stream (note 28);
+4. enter the new extent at 0. Appends queued in the channel meanwhile go
+   there — their first send, not a retry. If its tail cannot be built (node
+   addresses), the extent is kept (`rolled_to`) and built on the next append;
+   the worker never goes back to the manager for its tail after a roll, since
+   a stale `StreamInfo` answer would name the extent it just sealed.
 
-**SeedCursor** initialises `commit = lease_cursor` to the replica-min
-`commit_length` when a resumed stream's tail already has data (without it the
-first append would overwrite committed bytes).
+`LockedByOther` (a replica or the manager refused our epoch) seals nothing:
+the failed appends and every later one get `LockedByOther`, and the PS
+reopens the partition.
+
+**Backoff, so a fault that rolling does not fix costs a few extents.** An
+extent entered by a failure roll is `unproven` until its first ack. If it
+fails before that, the next roll waits 100 ms, doubling to 2 s (the SDK's
+`refresh_backoff` steps), never giving up; the first ack resets it. A failed
+roll, a failed first load and a tail that could not be built wait the same
+way. Appends arriving inside the wait are answered not applied at once,
+unsent — no network, no manager; there is no timer, the first append after
+the wait goes ahead. With every append refused, 3 s cost 3–8 rolls in
+`a_roll_that_does_not_help_backs_off` (one per append without it). A single
+bad replica costs one roll and no wait: the new extent avoids the node
+(`bad_nodes`) and the caller's retry about 100 ms later succeeds.
+
+**First use.** The worker loads its tail on the first append
+(`load_tail_for_writer`): a sealed tail (inherited after a split or takeover)
+gets a fresh extent at once (note 14); an open one starts at the all-replica
+`current_commit`, retried a few times and, if a replica stays unreachable,
+probe-sealed and rolled (BUG#1). No state outlives the worker: `tail = None`
+always means "load first".
 
 ### Back-pressure, lifecycle, caching
 
@@ -1355,19 +1389,18 @@ first append would overwrite committed bytes).
 |---------|-----------|
 | Submit mpsc cap | 256 per stream. Parked callers wake as the worker drains. |
 | Inflight cap | `--stream-inflight-cap` (default 32); `at_cap` → CQ-only. |
-| Worker lifecycle | Spawned lazily on first `append*`; exits on channel close / `Shutdown` after draining all inflight for a final ack. |
-| Worker removal | On exit a `WorkerRemovalGuard` (via `Weak<StreamClient>`) removes the Sender **only if the entry still carries its own generation**, and then also drops the stream's init flag; next `append*` spawns fresh AND re-initialises. See note 35. |
-| `LockedByOther` | Propagated immediately; PS owner self-evicts. |
+| Worker lifecycle | Spawned lazily on first `append*`; exits on channel close / `Shutdown` after draining all inflight; appends that failed and were not rolled get `APPEND_OUTCOME_UNKNOWN`. |
+| Worker removal | On exit a `WorkerRemovalGuard` (via `Weak<StreamClient>`) removes the Sender **only if the entry still carries its own generation**; the next `append*` spawns a fresh worker, which loads its tail. See note 35. |
+| `LockedByOther` | Final for the worker; PS owner self-evicts. |
 
 | Cache | Key | Value | Invalidated on |
 |-------|-----|-------|----------------|
 | `stream_workers` | stream_id | `(generation, mpsc::Sender<StreamSubmitMsg>)` | Worker exit (own generation only), `invalidate_stream`, drop |
-| `stream_init_locks` | stream_id | `Rc<futures::lock::Mutex<bool>>` | Worker exit (same generation gate), `invalidate_stream` — NEVER outlives the worker it initialised (note 35) |
 | `nodes_cache` | node_id | address | A node id missing from it, **or a cached address that could not be reached** — `forget_node_addr`, called from the retry loops AND from the sites that swallow a per-replica failure; rate-limited per node (note 34) |
 | `extent_info_cache` | extent_id | `ExtentInfo` | Replica lookup failure; the old tail on every roll (`alloc_new_extent`: the pinned `seal_extent_id`, or for a probe roll the new extent's predecessor) |
 
-`nodes_cache` + `extent_info_cache` use `DashMap`; `stream_workers` +
-`stream_init_locks` use `RefCell<HashMap>` (single compio thread per caller).
+`nodes_cache` + `extent_info_cache` use `DashMap`; `stream_workers` uses
+`RefCell<HashMap>` (single compio thread per caller).
 
 A roll evicts the tail it sealed, never synthesizing its length (the manager
 may keep an earlier, longer seal): a pinned roll its `seal_extent_id`, an
@@ -1395,7 +1428,7 @@ during replay, and `MSG_ROLL_TAILS` then rolls unpinned (no worker yet)
 | `get_stream_info` / `get_extent_info` | Query manager metadata |
 | `multi_modify_split(mid, part, sealed_lengths, tail_extent_ids, timeout)` | Forward partition split to manager; `tail_extent_ids` = the tails the lengths were captured for (manager refuses `split captured tail moved` if any current tail differs) |
 | `commit_length_with_tail(stream_id)` | `commit_length` + the tail extent id it was measured on (split capture) |
-| `invalidate_stream(stream_id)` | Discard cached worker + init-lock; next append reloads the tail (used after split to prevent appending beyond a sealed tail) |
+| `invalidate_stream(stream_id)` | Discard the cached worker; the next append spawns one that loads the tail (used after split to prevent appending beyond a sealed tail) |
 
 **A read NAMES its payload file.** `ReadReq` carries a `PayloadRef`
 (`payload_location` + `shard_index`) saying WHICH file on the target node to
@@ -1610,7 +1643,7 @@ and from other crates' CLAUDE.md); do not renumber.
 
 9. **Commit tracking is local, not per-append RPC** — `state.commit` is a plain `u32`, starts at 0, updates to `appended.end` after each success, resets to 0 after a new-extent alloc. `current_commit()` (which RPCs all replicas) exists for partition load time only, never in the hot append path.
 
-10. **Extent allocation is capped per append** — at most 3 new-extent allocations per `append_payload` call (`MAX_ALLOC_PER_APPEND`), preventing runaway empty-extent creation if appends persistently fail.
+10. **Rolls are paced, not capped.** A failed append costs one roll and is not retried; an extent entered by a failure roll that fails before its first ack makes the next roll wait (100 ms doubling to 2 s, reset by an ack — "Per-stream worker"), so a fault that rolling does not fix costs a handful of extents, each sealed at 0 and punched (note 28), not one per append.
 
 11. **ConnPool is single-kind** — keys by `SocketAddr` alone; each address owns one sequential `RpcConn` on `Rc<RefCell<Option<RpcConn>>>` (take/put; if taken, open a fresh connection on the fly). There is no `PoolKind`.
 
@@ -1618,7 +1651,7 @@ and from other crates' CLAUDE.md); do not renumber.
 
 13. **Chunked local-file I/O for >2 GiB extents** — server-side helpers in `extent_node.rs` (`FILE_IO_CHUNK_BYTES = 256 MiB`): `file_pread_chunked` (EC convert) and `file_pwrite_chunked` (recovery, re_avali, write_shard; splits via `Bytes::split_to`, O(1)). Both fast-path a single syscall when payload ≤ 256 MiB. **Any new full-extent local-file read/write MUST use these — never call `file_pread`/`file_pwrite` directly with a `sealed_length`-sized buffer.**
 
-14. **Sealed duplicated tails must allocate on init** — after `multi_modify_split` a child stream can inherit a tail extent the manager already sealed at the split point. `ensure_tail_initialised()` MUST treat this as "allocate fresh tail now", not "seed the worker and discover the seal on append" — the latter wedges descendant compaction (the first row_stream append hits the old tail, EN fencing surfaces `LockedByOther`, major compaction never clears `has_overlap`, the next split blocks forever).
+14. **Sealed duplicated tails must allocate on init** — after `multi_modify_split` a child stream can inherit a tail extent the manager already sealed at the split point. `load_tail_for_writer()` MUST treat this as "allocate fresh tail now", not "seed the worker and discover the seal on append" — the latter wedges descendant compaction (the first row_stream append hits the old tail, EN fencing surfaces `LockedByOther`, major compaction never clears `has_overlap`, the next split blocks forever).
 
 14. **Read-side eversion freshness after EC conversion** — `StreamClient` passes its cached `ex.eversion` in every `ReadReq`. A server reads reject `req.eversion < entry.eversion` with a `CODE_EVERSION_MISMATCH` **response** (not a frame-level error — the batched path must reach the client's `is_eversion_stale` detection), enforced in `build_read_future`, the one read path. The client surfaces `EversionStale` and runs a 2-attempt loop that `invalidate_extent_cache` + refetches `ExtentInfo` once; `read_replicated_with_failover` and `ec_subrange_read` fail-fast on it (every replica reports the same mismatch). **Invariant:** `entry.eversion` defaults to 1 on alloc (matches `MgrExtentInfo{eversion:1}`), so any `req.eversion = 0` is by construction stale (only bench/test fixtures pass 0). Never re-add a `> 0` "pass 0 to skip" clause — it silently let a stale-cached open-extent read scrape bytes from a shrunken post-EC shard.
 
@@ -1691,19 +1724,19 @@ and from other crates' CLAUDE.md); do not renumber.
 
     **EC conversion is idempotent AND serialised on the coordinator.** `run_convert_to_ec_task` acquires a per-extent `ec_conversion_locks` `Rc<Mutex<()>>` across the entire prepare+commit, and re-runs the idempotency guard under it: if the extent is already EC-converted at this eversion (`entry.eversion >= req.eversion && sealed_length > 0 && avali > 0`) it returns `CODE_OK` without re-encoding. Without this, a re-dispatched or leader-failover-racing convert re-encodes the ALREADY-shrunk local shard as if it were the original payload, producing sub-shards ≈ `original / K²` → silent short reads. The manager dedups convert candidates by `extent_id` (primary fix); the coordinator lock + idempotency is defense-in-depth.
 
-17. **Dead-replica recovery: closed-aware pool + append fanout timeout.** When an EN dies, autumn-rpc's `read_loop` sees EOF and clears `pending`, but the `Rc<RpcClient>` stays pooled. Three layers stop a caller hanging on a receiver that will never resolve: (a) `RpcClient::is_closed()` (set on `read_loop`/`writer_task` exit before `pending.clear()`); every `send_*` early-returns `ConnectionClosed`. (b) `ConnPool::get_client` skips + reconnects a closed entry; `send_vectored` evicts on submit error. (c) `launch_append` wraps each per-replica receiver in a bounded deadline (`StreamClientConfig.append_fanout_timeout`, default 5 s, clamped [200 ms, 60 s]; note 28 made this the BASE of a size-scaled deadline). `Elapsed` → soft error the retry loop escalates to `alloc_new_extent`. **Invariant:** any caller of `pool.send_vectored`/`call_vectored` against a peer that may go down MUST allow the surrounding logic to handle `Err` — never assume a returned receiver resolves. (d) the pipelined senders return a **`PinnedRecv`**, which carries the `Rc<RpcClient>` alongside the receiver. Dropping the last `Rc` now CLOSES the connection (autumn-rpc's task handles are its teardown), and eviction is something other tasks do — one worker's replica timeout evicts the address another worker is mid-append on. Without the pin, that append's frame is abandoned mid-`writev` and its caller reports a closed connection: an append about to succeed, failed by an unrelated caller's error. The pin scopes a connection to the work outstanding on it instead of to the pool entry — an evicted connection closes once its last in-flight response lands or times out (every caller bounds its own wait), while the pool already hands new callers a fresh one.
+17. **Dead-replica recovery: closed-aware pool + append fanout timeout.** When an EN dies, autumn-rpc's `read_loop` sees EOF and clears `pending`, but the `Rc<RpcClient>` stays pooled. Three layers stop a caller hanging on a receiver that will never resolve: (a) `RpcClient::is_closed()` (set on `read_loop`/`writer_task` exit before `pending.clear()`); every `send_*` early-returns `ConnectionClosed`. (b) `ConnPool::get_client` skips + reconnects a closed entry; `send_vectored` evicts on submit error. (c) `launch_append` wraps each per-replica receiver in a bounded deadline (`StreamClientConfig.append_fanout_timeout`, default 5 s, clamped [200 ms, 60 s]; note 28 made this the BASE of a size-scaled deadline). `Elapsed` → a failed lease, and the worker rolls (`roll_tail`). **Invariant:** any caller of `pool.send_vectored`/`call_vectored` against a peer that may go down MUST allow the surrounding logic to handle `Err` — never assume a returned receiver resolves. (d) the pipelined senders return a **`PinnedRecv`**, which carries the `Rc<RpcClient>` alongside the receiver. Dropping the last `Rc` now CLOSES the connection (autumn-rpc's task handles are its teardown), and eviction is something other tasks do — one worker's replica timeout evicts the address another worker is mid-append on. Without the pin, that append's frame is abandoned mid-`writev` and its caller reports a closed connection: an append about to succeed, failed by an unrelated caller's error. The pin scopes a connection to the work outstanding on it instead of to the pool entry — an evicted connection closes once its last in-flight response lands or times out (every caller bounds its own wait), while the pool already hands new callers a fresh one.
 
 18. **`read_with_layout` constructs `StaleVpOffset` upfront** when `ex.sealed_length > 0 && offset > ex.sealed_length`, BEFORE the `ec_converted` branch, so the `stale_vp_offset_past_sealed_length:` regex (note 6) fires on replicated VPs too and skips the wasted server round-trip + EC decode. EC's `ec_slice_decoded` keeps its own check as defense-in-depth. Open extents (sealed_length=0) are untouched (no authoritative bound).
 
 19. **Recovery source-fetch MUST be chunked** (`copy_bytes_from_source` loops 256 MiB `MSG_READ`s with block crcs via `read_bytes_chunk`; `fetch_full_extent_from_sources` passes `extent.sealed_length`). A single to-end `MSG_READ` on a multi-GB sealed extent trips the >2 GiB pread ceiling + oversized frame. The EC shard caller (`run_ec_recovery_payload`) keeps `total_len=0` (each shard ≈ `sealed/K`, under threshold). **Invariant:** any new full-extent fetch over `MSG_READ` must chunk.
 
-20. **Failover seal uses the SealCommit handshake — never a public-API-tracked commit.** On same-owner failover the writer seals the failed tail at its OWN all-replica-acked commit; letting the manager probe `commit_length` can capture a speculative/un-acked byte that only one soon-dead member holds → seals at a length no replica durably retains → recovery stuck forever (phantom seal). The only SAFE commit source is the worker's serialized `state.commit` at a QUIESCED point. Mechanism: `StreamSubmitMsg::SealCommit{resp}` → the worker `drain_inflight_for_seal` (awaits every in-flight append, bounded by each one's size-scaled deadline — note 28 — so it cannot hang) → replies the final contiguous `state.commit` → sets `sealing = true` (new appends on the doomed tail get a soft error → retry onto the fresh tail; cleared by ResetTail). The 3 failover sites call `seal_commit_watermark` then `alloc_new_extent(stream, Some(commit))`; preemptive roll passes the drained `Some(commit)` (it used to pass `Some(result.end)`, which is failure 1 of note 36); new-owner/sealed-tail init passes `None` (→ manager probes). `StreamAllocExtentReq.seal_commit: Option<u64>` (Some = authoritative seal at exactly c incl 0; None = probe). **Invariant: never reintroduce a public-API commit-watermark cache; the seal length must come from the worker via SealCommit.**
+20. **The failure seal is the worker's drained commit — never a public-API-tracked commit, never a probe.** The writer seals its failed tail at its OWN all-replica-acked commit; letting the manager probe `commit_length` can capture a speculative/un-acked byte that only one soon-dead member holds → seals at a length no replica durably retains → recovery stuck forever (phantom seal). The only SAFE commit source is the worker's `state.commit` with nothing in flight: `roll_tail` drains `inflight` first (bounded by each append's size-scaled deadline — note 28 — so it cannot hang), then calls `alloc_new_extent(stream, Some(commit), tail)`. Every roll goes through it: failure, full extent, `RollTail`. A new writer's sealed-tail or unreachable-replica init passes `None` (→ manager probes). `StreamAllocExtentReq.seal_commit: Option<u64>` (Some = authoritative seal at exactly c incl 0; None = probe). **Invariant: the seal length comes from the worker, drained.**
 
-    **Idempotent seal-and-roll pinned to `seal_extent_id`.** The SealCommit reply is `(commit, tail_extent_id)`; that extent id is threaded to the manager as `seal_extent_id`. `alloc_new_extent` runs under `retry_manager_call` (20×): if an attempt succeeds on the manager (seals tail T at `commit`, rolls fresh T') but its response is LOST, the retry re-sends the SAME `(commit, T)` (the worker's cached tail is still T — it never saw the lost ResetTail). The manager seals ONLY when its current tail still == `seal_extent_id` and is OPEN, else idempotent no-op — so it can NOT over-seal the now-current fresh tail T' at a stale `commit`. **Invariant: any authoritative (`Some(commit)`) alloc MUST pass the captured tail's `seal_extent_id`; only probe/`None` rolls may pass `0`.** Cross-ref: manager note 32a.
+    **Idempotent seal-and-roll pinned to `seal_extent_id`.** The roll names the tail its commit belongs to; that extent id is threaded to the manager as `seal_extent_id`. `alloc_new_extent` runs under `retry_manager_call` (20×): if an attempt succeeds on the manager (seals tail T at `commit`, rolls fresh T') but its response is LOST, the retry re-sends the SAME `(commit, T)`. The manager seals ONLY when its current tail still == `seal_extent_id` and is OPEN, else idempotent no-op — so it can NOT over-seal the now-current fresh tail T' at a stale `commit`. `settle_rolled_tail` then reads T back, so a seal that landed at another length is never reported as "not applied". **Invariant: any authoritative (`Some(commit)`) alloc MUST pass the captured tail's `seal_extent_id`; only probe/`None` rolls may pass `0`.** Cross-ref: manager note 32a.
 
-21. **`ExtentInfo.sealed` is the authoritative "is sealed" flag — NOT `sealed_length > 0`.** An authoritative empty seal is `sealed = true, sealed_length = 0` (e.g. a CoW-shared empty tail frozen by split/merge). `sealed` = STATE; `sealed_length` = LENGTH. `ensure_tail_initialised` + the soft-error reload check `.sealed`; `read_with_layout` uses `.sealed` for the to-end bound + stale-VP check (a sealed-empty extent reads as empty, no commit_length probe). The stale-VP read-BOUND offset checks keep using `sealed_length`. **Invariant:** `sealed_length > 0 ⇒ sealed`.
+21. **`ExtentInfo.sealed` is the authoritative "is sealed" flag — NOT `sealed_length > 0`.** An authoritative empty seal is `sealed = true, sealed_length = 0` (e.g. a CoW-shared empty tail frozen by split/merge). `sealed` = STATE; `sealed_length` = LENGTH. `load_tail_for_writer` checks `.sealed`; `read_with_layout` uses `.sealed` for the to-end bound + stale-VP check (a sealed-empty extent reads as empty, no commit_length probe). The stale-VP read-BOUND offset checks keep using `sealed_length`. **Invariant:** `sealed_length > 0 ⇒ sealed`.
 
-22. **`ResetTail` zeroes the worker's commit ONLY when it moves to a DIFFERENT extent.** `state.commit` is the contiguous all-replica-acked prefix — it advances ONLY on a full ACK, never speculatively, so it is ground truth and the value `seal_commit_watermark` reports. Two shapes (`apply_reset_tail`): a **DIFFERENT extent** (genuine roll to a fresh empty tail) → `reset_for_new_extent` (commit/lease_cursor=0, pending cleared, poisoned/sealing cleared); a **SAME extent** (a soft-error tail reload that did NOT change the tail, e.g. a transient replica refusal) → PRESERVE all append-progress state, refresh only cached replica metadata. Zeroing `commit` on a same-extent reload would make the next hard-path `seal_commit_watermark` report `commit=0` and `alloc_new_extent(Some(0))` seal the LIVE tail at `sealed_length=0`, orphaning every acked byte (a CoW child then never opens). `poisoned`/`sealing` MUST also be preserved (a poisoned hole excludes itself + everything after from the contiguous seal). **Invariant: never reset the worker's `commit`/`poisoned` when staying on the same tail extent.** Cross-ref: notes 20, 21, 9.
+22. **The worker's commit is reset only by `enter_extent`, after a roll or a first load.** `state.commit` is the contiguous all-replica-acked prefix — it advances ONLY on a full ACK, never speculatively, so it is ground truth and the length a roll seals at. Nothing reloads the same tail: a failed append rolls instead, so the same-extent "refresh" that once had to preserve progress (and, served from a stale read, moved the worker back onto an old extent) does not exist. **Invariant: the worker's commit moves to another extent only through `roll_tail` / `load_tail_for_writer`, with nothing in flight.** Cross-ref: notes 20, 21, 9.
 
 23. **`owner_epoch` fence is made DURABLE before any append is ACKed under it.** `owner_epoch` (`.meta` bytes 32–40) is the per-extent write fence: `revision < owner_epoch` → `CODE_LOCKED_BY_OTHER`. It is RAISED by the APPEND path, by `MSG_FENCE_EXTENT` (note 31) and by `MSG_COMMIT_LENGTH` on an open extent ("A length probe fences the replica it measures", under the commit protocol), monotonically, to the request's revision; the value originates from the manager owner-lock. It is NOT `eversion` (bytes 24–32) — independent, checked separately. Two coupled pieces, on the append path (`append_burst_frames`):
     - **In-memory bar raised SYNCHRONOUSLY** (`owner_epoch.fetch_max(R)`, before any await) so a stale lower owner is rejected immediately even while the new fence persists. `fetch_max` (not `store`) keeps it monotonic under two concurrent higher-revision appends.
@@ -1719,7 +1752,7 @@ and from other crates' CLAUDE.md); do not renumber.
     - **Classification.** `mark_disk_error_for_extent(id, msg)` at every write/persist error site, and `mark_disk_error(disk, id, msg)` where the extent's `.dat` could not even be created (`create_extent_file`, used by allocation and `ensure_extent`): `choose_disk` ranks disks by load alone, so a disk that takes no new files was chosen again and again, every allocation on the node failed over to another node, and nothing reported the disk (`a_failed_allocation_faults_its_disk`, red before the create path reported). Both go through `classify_disk_error` → `Capacity | Process | Media`. **`Process`** (EMFILE/ENFILE/ENOMEM) touches disk health NOT AT ALL: the write failed and the caller already rejected it fail-closed, but the device is fine, and condemning it costs a full-disk migration now that the manager rebuilds a faulted disk's replicas. Reachable, not hypothetical — `write_meta_locked` opens a temp file and returns `open meta tmp for extent N: Too many open files (os error 24)` straight into this. ENOSPC/EDQUOT ⇒ `Full`: the disk stops hosting NEW extents (`choose_disk` requires `allocatable()`) but keeps serving reads + existing extents, and the per-shard 2 s sweep SELF-HEALS it to Online once free ≥ 5%. Anything else is `Media` — a claim about the DEVICE, and the only class that can reach `Faulted` (permanent until restart). Manager: `select_nodes` soft-avoids nodes below `--min-alloc-free-bytes` (default 256 MiB, 0=off) with the note-17 fallback chain intact.
     - **`Media` is a SUSPICION until a self-check confirms it** (`DiskFS::probe_write`): one small write + fsync into the failing extent's own hash directory, and only a FAILED probe sets `Faulted`. The verdict used to be the failing operation's own errno, which was right while its cost was local and reversible ("stop allocating here") and became wrong the moment a faulted disk triggers a cluster-wide migration of everything on it: a single transient EIO, or an ENOENT from a `.tmp` swept out from under a meta write, condemned a healthy multi-TB disk permanently. A probe that PASSES leaves the health alone and the caller's operation still fails — the write that failed is not retried here, only the accusation is dropped. It probes the hash directory rather than the disk root because that is where the failure happened, and it unlinks the scratch file before writing it, so no extent payload is touched and a crash leaves nothing behind. The whole probe — open, unlink, write, file fsync, directory fsync — is bounded at 2 s, and a timeout COUNTS AS A FAULT: a device that cannot answer in two seconds is exactly the case this is for, and an unbounded probe would park the caller's error handling behind a hung disk. There is no probe on the `Capacity` or `Process` paths: neither is a claim about the device, so neither has anything to confirm.
     - **Health is SHARED per physical dir across shards** — `DiskFS.health` is an `Arc<AtomicU8>` from the process-global `shared_disk_health(base_dir)` registry (canonical-path keyed), so shard B can't keep allocating onto a disk shard A marked Full.
-    - **Caller-ack ⊆ contiguous commit (the seal-chop hole).** `apply_completion` fires the caller's oneshot Ok only as the contiguous prefix advances — NOT the moment a batch completes on all replicas when a LOWER lease on the same extent already failed (the mid-pipeline hole ENOSPC produces). Otherwise the writer's `commit` stays below the hole (correct) while the roll's SealCommit CHOPS an already-acked range. On poison, `failure_floor` = first failed offset; every pending/late completion at/above it resolves Err (its replica bytes become benign un-acked duplicates). **Invariant: a caller-visible append ack implies the range is inside the contiguous all-replica-acked prefix.**
+    - **Caller-ack ⊆ contiguous commit (the seal-chop hole).** `apply_completion` fires the caller's oneshot Ok only as the contiguous prefix advances — NOT the moment a batch completes on all replicas when a LOWER lease on the same extent already failed (the mid-pipeline hole ENOSPC produces). Otherwise the writer's `commit` stays below the hole (correct) while the roll's seal CHOPS an already-acked range. On a failure `failure_floor` = the lowest failed offset; every pending/late completion at/above it waits in `failed` and is answered by the roll — not applied once the seal at `commit` lands (its replica bytes are benign un-acked duplicates). **Invariant: a caller-visible append ack implies the range is inside the contiguous all-replica-acked prefix.**
 
 25. **No `.meta` persist failure is ever swallowed** — the `.meta` sidecar is the only state a restart trusts (note 23); any path mutating eversion/sealed/avali/sealed_length then ignoring a failed persist reports a state the disk does not hold. All such sites are fail-closed (`mark_disk_offline_for_extent` + error): `run_recovery_task` final persist (also REMOVES the partial `ExtentEntry` so local retries can't reuse the offline disk and block manager re-dispatch), and both `handle_convert_to_ec` seal persists. Corollary: the note-16 **idempotent-skip must ENSURE durability, not just check atomics** — a prior attempt may have published the in-memory atomics then failed its persist, so the skip re-runs `save_meta` (idempotent) and fail-closes if it still can't. **Invariant: returning OK from any seal/convert/recovery RPC asserts the sidecar is durable, not merely that memory agrees.**
 
@@ -1733,8 +1766,8 @@ and from other crates' CLAUDE.md); do not renumber.
     - **Soft hint, correctness-independent.** A stale/over-broad snapshot only costs latency or parity traffic, never data. Cross-ref: rotation+hedge, `eligible_replica_slots` (avali I2), write-path `bad_nodes` (distinct: alloc-only, per-stream).
 
 28. **The append deadline is SIZE-SCALED, and a roll-away that sealed its tail EMPTY reclaims the abandoned extent.** A fixed 5 s `append_fanout_timeout` (sized for 4 KiB WAL) applied to a 256 MiB SST flush append times out while every EN durably wrote the bytes; those bytes are correctly EXCLUDED from `state.commit`, so the retry seals the tail at commit 0 and rolls, rewriting the same SST → a permanently unreclaimable `sealed_length=0` extent per iteration (invisible to all logical accounting, GC, and orphan-reconcile) → disk fill → death spiral.
-    - **FIX #1 — size-scaled deadline** (`effective_append_timeout`): `deadline = min(append_fanout_timeout + payload_len / append_floor_bytes_per_sec, 600 s cap)`; threaded into `launch_append` as `AppendDeadline::for_payload`. `append_fanout_timeout` (clamped [200 ms, 60 s]) is the BASE; floor default 8 MiB/s — ~1.5 orders below measured healthy bulk, so it distinguishes "dead replica" from "slow but progressing" (4 KiB→5 s, 8 MiB→6 s, 256 MiB→37 s, 512 MiB→69 s). The 600 s cap preserves the note-17 dead-replica bound (every `InflightFut` still resolves → SealCommit drain can't hang). Tunable `with_append_floor_bytes_per_sec` [64 KiB/s, 1 GiB/s]. **Invariant: never apply a fixed deadline to an append path whose payload can span 4 KiB–512 MiB; derive from size.**
-    - **FIX #2 — abandoned-tail reclaim** (`reclaim_abandoned_empty_tail`, from `alloc_new_extent` after a successful roll): when a failure-roll sealed its old tail at commit **0** (`seal_commit == Some(0)`, `seal_extent_id != 0`, and the manager did NOT hand that extent back as current tail — the idempotent-no-op branch), re-fetch the authoritative post-seal `ExtentInfo` (cache invalidated) and, ONLY if `sealed == true && sealed_length == 0`, best-effort `punch_holes` it out of the stream. SAFE because caller-ack ⊆ contiguous commit (note 25a): a sealed-AT-0 extent has NO acked byte ⇒ no VP/SST/checkpoint references it. **NEVER "fix" the leak by counting timed-out bytes as committed (silent-loss trap, notes 20/22/25a); never punch anything not authoritatively sealed-empty.** Residual (punch/extent_info failure on unreachable manager still leaks one extent) → backstop: a sealed-empty sweep. Cross-ref notes 17, 20, 22; manager note 32a.
+    - **FIX #1 — size-scaled deadline** (`effective_append_timeout`): `deadline = min(append_fanout_timeout + payload_len / append_floor_bytes_per_sec, 600 s cap)`; threaded into `launch_append` as `AppendDeadline::for_payload`. `append_fanout_timeout` (clamped [200 ms, 60 s]) is the BASE; floor default 8 MiB/s — ~1.5 orders below measured healthy bulk, so it distinguishes "dead replica" from "slow but progressing" (4 KiB→5 s, 8 MiB→6 s, 256 MiB→37 s, 512 MiB→69 s). The 600 s cap preserves the note-17 dead-replica bound (every `InflightFut` still resolves → the drain before a roll can't hang). Tunable `with_append_floor_bytes_per_sec` [64 KiB/s, 1 GiB/s]. **Invariant: never apply a fixed deadline to an append path whose payload can span 4 KiB–512 MiB; derive from size.**
+    - **FIX #2 — abandoned-tail reclaim** (`settle_rolled_tail`, after every roll): the roll reads its old tail back (cache invalidated) and, ONLY if it is `sealed == true && sealed_length == 0` at the commit 0 the roll asked for, best-effort `punch_holes` it out of the stream. SAFE because caller-ack ⊆ contiguous commit (note 25a): a sealed-AT-0 extent has NO acked byte ⇒ no VP/SST/checkpoint references it. **NEVER "fix" the leak by counting timed-out bytes as committed (silent-loss trap, notes 20/22/25a); never punch anything not authoritatively sealed-empty.** Residual (punch/extent_info failure on unreachable manager still leaks one extent) → backstop: a sealed-empty sweep. Cross-ref notes 17, 20, 22; manager note 32a.
 
 29. **Reads use the same size-scaled deadline (`IoDeadline`, generalized from `AppendDeadline`).** A fixed 3 s (5 s on EC) applied to an 8 MiB transfer stormed under load. `IoDeadline` (`effective_io_timeout`, `IO_TIMEOUT_CAP`) is shared; READS use a SEPARATE (base, floor): `read_base_timeout` 3 s (every read < ~4 MiB is byte-identical to before) and `read_floor_bytes_per_sec` 4 MiB/s (looser than the 8 MiB/s append floor — a read is one replica's pread+transfer, no RF=3 fsync barrier). 8 MiB read → 5 s; 256 MiB chunk → 67 s < the 600 s cap (the cap is never binding for reads because every read RPC is chunk-bounded ≤ `read_chunk_bytes`; do NOT lower the cap below 67 s). Applied at all SIX size-varying read sites (`read_extent_value_direct`, `read_extent_value_landed`, `read_value_into_pooled`, `read_shard_chunk_from_addr`, `ec_reconstruct_shard_subrange`, `ec_read_full`). **Retry damping on LIVENESS TIMEOUT** (`is_liveness_timeout`): the direct + bulk-proxy paths stop walking replicas after 2 timeouts and fall through to the authoritative proxy/copy path; FAST errors (eversion / GC'd / connect-refusal) keep the full rotation. **INVARIANT: any size-varying network I/O MUST derive its deadline from `IoDeadline::for_len(len)`, NEVER a fixed `Duration::from_secs(N)`.** Control-plane RPCs (commit_length, probe, stream/extent_info, alloc, punch, owner-lock) are fixed-size → a constant is correct there. Cross-ref note 28.
 
@@ -1745,7 +1778,7 @@ and from other crates' CLAUDE.md); do not renumber.
 
 31. **`fence_tail` EAGERLY raises the EN fence floor on TAKEOVER (the takeover "SIGSTOP zombie writer" fix).** It fences the tail whatever its state; the open's `commit_length` and `seal_tail` probes also fence an OPEN tail ("A length probe fences the replica it measures"), each on the replicas it reaches. Without any of them the EN `owner_epoch` floor would be raised only by the new owner's first append (note 23), so on an IDLE takeover (new owner acquires E_new but has not written yet) the floor stays at the OLD owner's epoch E_old. A paused-then-resumed previous owner (SIGSTOP > eviction window → reassign → SIGCONT) whose in-flight append still carries E_old then PASSES the fence (`E_old == stored`, neither `<` nor `>`), lands in the log extent, and is ACKed — a silent LOST UPDATE the new owner never sees. `fence_tail(stream_id, owner_epoch)` closes this: it resolves the stream's CURRENT tail extent + replica set (`get_stream_info` → `get_extent_info` → `replica_addrs_for_extent`) and sends `MSG_FENCE_EXTENT{tail, owner_epoch}` to every REACHABLE replica, raising the EN floor to E_new BEFORE the partition serves. The PS calls it in `partition_thread_main` for all three stream tails (log/row/meta) right after the initial `commit_length` loop and BEFORE `recover_partition` (fencing is a control op, not a row_stream append, so routing all three through `part_sc` is consistent with the row_stream single-writer rule). **Lenient + best-effort** (mirrors seal-over-reachable): append is all-replica-ACK, so fencing even ONE reachable replica already blocks the zombie (its append needs EVERY replica to accept). Returns Ok if ≥1 replica was fenced (`CODE_OK`) or already carries a higher epoch (`CODE_LOCKED_BY_OTHER`); an unreachable / fail-closed replica is logged + skipped; a total failure is logged and the open PROCEEDS (never wedge on a transient fence failure). **Invariant: the takeover fence must run before the partition accepts requests; it does NOT replace the append-path fence (note 23) — it makes it EAGER instead of first-append-lazy.** The read-side (`handle_get_bulk`) has no write fence, so a residual STALE READ from the old owner before it closes the reassigned partition is a documented SEPARATE follow-up (out of scope for this write-side fix). A second narrow residual: an extent allocated AFTER the fence is born at floor 0 (raised lazily by the first append), so a zombie that follows a tail ROLL into a fresh unfenced tail during the sub-second window before the new owner's first append could still slip through — far narrower than pre-fix (needs a sealed tail at takeover + tight timing); a born-fenced alloc (carry the allocator epoch in `AllocExtentReq`) is the hardening follow-up. The APPEND path also re-checks `owner_epoch` AFTER the commit-reconcile truncate await, so a fence landing DURING an in-flight append's widest awaits still rejects it — the fence op's "durable ⇒ stale appends rejected here" contract holds across the whole prologue.
 
-32. **`seal_and_roll_tail` is live-writer-aware — a LIVE stream's tail may only be sealed through its worker.** The manager learns a seal immediately, but the ENs learn it only LAZILY (nothing pushes seals; the append path detects them only via an eversion mismatch that a stale writer never triggers, since its cached eversion equals the ENs'). So a bare manager probe-seal (`alloc_new_extent(None, 0)`) behind a live per-stream worker freezes `sealed_length` while the worker keeps appending to the SAME extent and keeps ACKing clients — every post-seal acked byte sits above `sealed_length`, invisible to committed-clamped replay and to CoW split children (the chaos acked-write-loss family: `stale_vp_offset_past_sealed_length` child wedge / silent-stale reads; deterministic repro `crates/manager/tests/system_roll_tails_live_writer.rs`). `seal_and_roll_tail` therefore branches on `existing_stream_worker(stream_id)` (lookup-only, never spawns): worker present → SealCommit handshake (quiesce → the worker's exact all-replica-acked commit, freezes the doomed tail) → `alloc_new_extent(Some(commit), tail_id)` (notes 20/22 idempotent-roll rules) → `ResetTail` onto the fresh extent — identical mechanics to the append-failure roll; worker absent (the WAL self-heal runs before the worker spawns) → the original probe roll, race-free because there is no writer to race. **Invariant: never manager-seal a stream tail that a live worker may still be appending to without first quiescing THAT worker via SealCommit and redirecting it via ResetTail.** If the alloc fails after SealCommit, the worker is left `sealing = true` — self-healing: the next append soft-errors into the public-API retry path, which performs its own quiesced roll.
+32. **`seal_and_roll_tail` is live-writer-aware — a LIVE stream's tail may only be sealed through its worker.** The manager learns a seal immediately, but the ENs learn it only LAZILY (nothing pushes seals; the append path detects them only via an eversion mismatch that a stale writer never triggers, since its cached eversion equals the ENs'). So a bare manager probe-seal (`alloc_new_extent(None, 0)`) behind a live per-stream worker freezes `sealed_length` while the worker keeps appending to the SAME extent and keeps ACKing clients — every post-seal acked byte sits above `sealed_length`, invisible to committed-clamped replay and to CoW split children (deterministic repro `crates/manager/tests/system_roll_tails_live_writer.rs`). `seal_and_roll_tail` therefore branches on `existing_stream_worker(stream_id)` (lookup-only, never spawns): worker present → `RollTail` (the worker's `roll_tail`: drain, seal at its commit pinned to its tail, move to the fresh extent); worker absent (the WAL self-heal runs before the worker spawns), or a worker that has not loaded a tail yet → the probe roll, race-free because no writer has appended. **Invariant: never manager-seal a stream tail that a live worker may still be appending to except through that worker.**
 
 33. **Client-side EC corruption reporting — considered and REJECTED (do not build).**
     The proposal: when an EC shard read
@@ -1865,105 +1898,29 @@ and from other crates' CLAUDE.md); do not renumber.
     with the pre-fix behaviour.
 
 
-35. **The per-stream worker's lifetime and its "tail initialised" flag are ONE
-    lifetime, and an exiting worker may only unregister ITSELF.**
-    Both halves were missing, and together they truncated 1.7 GiB on each of
-    three replicas of one extent, on a single append.
-
-    A worker is spawned lazily and owns all append state; `ensure_tail_
-    initialised` is what gives it a tail and — via `current_commit` +
-    `SeedCursor` — a lease cursor at the extent's committed length. That init
-    is gated on a per-stream `bool`. A worker that skips it keeps the
-    `lease_cursor = 0` it was born with, and `header.commit = offset` means
-    the first append it sends tells every replica to truncate to zero.
-
-    Two defects made that reachable, and they compose in the order a SPLIT
-    produces (split calls `invalidate_stream` on all three streams):
-    - `WorkerRemovalGuard::drop` removed by KEY, so a worker exiting after a
-      successor had been spawned deleted the LIVE successor's entry;
-    - the init flag was keyed by stream id and cleared only by
-      `invalidate_stream`, so it outlived the worker it described.
-
-    Split → invalidate (clears both) → append spawns worker #2, which
-    initialises → worker #1 finally drains and exits, deleting #2's entry →
-    the next append spawns #3, finds the flag still true, skips init, and
-    leases from zero.
-
-    The fix tags each worker with a generation and gates BOTH removals on it.
-    The order matters: clearing the flag ahead of the generation check passes
-    every obvious test while making a LIVE worker re-initialise underneath
-    itself — two workers leasing one extent from independent cursors, which is
-    worse than the bug. `an_exiting_worker_does_not_unregister_its_successor`
-    pins that order.
-
-    `"no tail set"` is fail-fast AND drops the stream's init flag on the way
-    out. Dropping the flag is what makes it fail-fast rather than fail-forever:
-    re-entry reaches the SAME worker, and `ensure_tail_initialised` would
-    return early on a still-set flag, so every later append on that stream
-    would fail too until a split or a restart.
-
-    **Nothing zeroes a commit on this path** — the zero is simply never
-    overwritten, which is why it left no trace. The symptom that DOES appear
-    is on the extent node: `truncating extent to the writer's commit` with
-    `commit=0`, followed by the manager sealing the extent far below what the
-    nodes hold (`BUG2 UNDER-SEAL`). Cross-ref notes 20, 21, 22, 25a.
+35. **An exiting worker may only unregister ITSELF.** A split calls
+    `invalidate_stream` on all three streams, the next append spawns a
+    successor, and only then does the old worker finish draining and drop its
+    guard. `WorkerRemovalGuard::drop` removing by KEY deleted the live
+    successor's entry, so the append after that spawned a third worker beside
+    it: two workers leasing one tail from independent cursors. Each worker is
+    tagged with a generation and the guard removes only its own
+    (`an_exiting_worker_does_not_unregister_its_successor`,
+    `the_spawn_path_tags_each_worker_and_its_guard_alike`). A worker keeps no
+    state outside itself: it loads its tail on its first append, so a
+    successor cannot inherit "already initialised" from its predecessor.
 
 
-36. **The cap-hitting roll must QUIESCE like every other roller. Two failures,
-    opposite sides of one window.**
-    The preemptive roll fires from a SUCCESSFUL append whose `end` reached
-    `max_extent_size`, and it used to seal at that `end` and send `ResetTail`
-    without draining. Its comment said later-leased appends are "beyond it →
-    re-driven onto the new tail". Neither half was true, because the PS
-    pipelines up to `ps_inflight_cap` (8) Phase-2 appends on one stream, so the
-    roller is one caller among eight.
-
-    - **An append that completes BEFORE the reset is ACKED PAST THE SEAL.**
-      `ack` has no cap awareness: it advances the contiguous prefix and answers
-      that caller `Ok` at an offset above the `end` this roll is sealing at.
-      WAL replay clamps to `sealed_length`, so those acked bytes are invisible
-      on recovery — silent loss of acked data, the exact family notes 20/22/25a
-      exist to prevent. The window is the roller's own `alloc_new_extent`
-      manager RPC plus `build_stream_tail`, and under continuous load the
-      sibling's EN round trip is shorter than that, so this is the common case
-      at every 16 GiB boundary rather than a corner.
-    - **An append still IN FLIGHT at the reset is stranded.**
-      `reset_for_new_extent` sets `commit = 0` and clears `pending_acks`, but
-      the futures in the worker's `inflight` are untouched. Their completions
-      are then applied to the FRESH extent's state, where a 16 GiB-scale offset
-      can never join the prefix: the entry sits in `pending_acks` holding the
-      caller's oneshot, and nothing — no timer, no retry, no later ack — ever
-      removes it. The PS's Phase 2 is an unbounded `ack_rx.await`, so one such
-      entry stops that partition answering anything. Observed: connection
-      tasks waiting 1600 s past every downstream deadline, 100-220 MiB of
-      unread requests per partition, flush and SST threads idle, extent nodes
-      idle, nothing logged above INFO, unrecoverable without a restart.
-
-    The `SealCommit` handshake closes both: the drain makes the reported commit
-    cover every completed append and leaves none stranded, and `sealing = true`
-    bounces appends arriving during the roll onto the fresh tail instead of
-    letting them land past the seal. Cost per 16 GiB per stream: one drain, plus
-    the bounced siblings each paying a 100 ms backoff and a tail reload, plus the
-    PS holding Phase 3 behind the roller for that window. Two corners come with
-    it: a sibling's failure-roll landing between the roller's ack and its
-    handshake makes the roller seal-and-roll the FRESH extent once more (no data
-    loss — the seal is the drained commit), and a roll that seals but then fails
-    to allocate leaves the worker frozen until the next append's hard path rolls
-    it (logged at WARN).
-
-    `apply_completion` additionally REFUSES a completion whose `extent_id` is
-    not the current tail's, failing that caller so it re-drives. That is a
-    REACHABLE backstop, not an unreachable invariant: the soft-error tail
-    RELOAD cannot be quiesced, and although it is meant to be a same-extent
-    refresh, it takes its tail from a manager `StreamInfo` RPC while
-    `apply_reset_tail` decides same-vs-different by extent id — so a reload
-    served just before a concurrent roll's alloc lands moves the worker
-    BACKWARDS while completions for the new extent are still in flight.
-    Quiescing the rollers WIDENS that window rather than closing it, because a
-    cap-hitting roll now bounces its siblings into exactly that reload path. It
-    also removes a latent second bug: a stale FAILED completion used to run
-    `rewind_or_poison` against the fresh extent, poisoning it for the old
-    extent's failure.
+36. **A full extent rolls like a failed one: drain first, then seal.** The
+    roll for `max_extent_size` runs in the worker before the next lease
+    (`lease_cursor >= max_extent_size`), through the same `roll_tail`. Sealing
+    at a successful append's `end` without draining lost data both ways under
+    the PS's pipelining: an append completing before the switch was acked past
+    the seal (replay clamps to `sealed_length`), and one still in flight
+    completed against the fresh extent's `commit = 0` and parked its caller
+    forever. The drain makes the seal cover every completed append and strands
+    none; appends arriving meanwhile wait in the channel and go to the new
+    extent. Cost per 16 GiB per stream: one pipeline drain.
 
 ---
 

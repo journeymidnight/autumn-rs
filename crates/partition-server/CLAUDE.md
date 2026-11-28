@@ -282,15 +282,17 @@ partition_loop (per partition):
     clients get their final ack); flush residual pending as one last batch.
 
   Error handling:
-    A failed log append that `must_reopen` (LockedByOther, or the stream
-      client gave up after the batch was sent: `APPEND_OUTCOME_UNKNOWN`) →
+    A failed log append that `must_reopen` (LockedByOther; the stream
+      worker could not seal the tail at its acked length:
+      `APPEND_OUTCOME_UNKNOWN`; or the batch landed below the previous one)
+      →
       each writer gets `OutcomeUnknown` ("may or may not have been applied"), set
       `poisoned`, DROP the inflight batches (no await: a connection task could
       serve a read from the memtable the reopen may contradict), answer queued
       never-sent writes `Unavailable` ("not applied"), return; region_sync
       reopens the partition, whose tail seal settles the batch.
-    A failed append that sent nothing → `Unavailable` ("not applied"), keep
-      serving.
+    A failed append that is not applied (sent nothing, or sealed out by the
+      worker's roll) → `Unavailable` ("not applied"), keep serving.
 ```
 
 Phase 1 / Phase 3 primitives are `start_write_batch` / `finish_write_batch`
@@ -419,9 +421,18 @@ p99 uptick from head-of-line wait (bounded by Phase 2 p99, ~5–10 ms with
 coalesced fsync); throughput unchanged.
 
 Related always-hold properties: seq numbers assigned in Phase 1 in launch order;
-memtable MVCC keys sort independently of insertion order; LogStream ordering is
-preserved by the stream worker's lease/ack cursor (concurrent Phase 2 lands at
-distinct contiguous offsets regardless of completion order).
+memtable MVCC keys sort independently of insertion order; log positions rise
+with seq because the stream worker leases in arrival order and never re-sends a
+failed append (stream CLAUDE.md, "Per-stream worker"); concurrent Phase 2 lands
+at distinct contiguous offsets regardless of completion order.
+
+**Phase 3 refuses a batch below the previous one** (`landed_below_vp`): with
+`(result.extent_id, result.offset) < (vp_extent_id, vp_offset)` — extent ids
+are allocated monotonically — the batch is answered `OutcomeUnknown`, not
+applied, and the partition reopens. Applied, it would sit below a vp a rotate
+may already have recorded, and replay would skip it after a crash: an acked
+write lost. The stream worker makes it unreachable; the check is the tripwire
+and logs `log append landed below the previous batch` at ERROR.
 
 ### Cross-layer SQ/CQ stack
 
@@ -2626,17 +2637,18 @@ If `partition_loop` receives `CODE_LOCKED_BY_OTHER` from the stream layer (a new
 partition owner took the lock), it sets `poisoned`; the loop checks it each
 request and exits, preventing split-brain.
 
-A failed log append whose batch was SENT poisons the partition too
-(`background::must_reopen`). The stream client marks such an error
-`APPEND_OUTCOME_UNKNOWN` (set once the payload reaches its worker): it gave up —
-its alloc after an append error failed, or the roll limit was hit — with the
-tail still OPEN and the batch possibly on some replicas, so only a seal decides
-whether it counts. Keeping the partition serving left that open for as long as
+A failed log append whose outcome is unknown poisons the partition too
+(`background::must_reopen`). The stream worker does not retry a failed append:
+it seals the tail at its acked length and moves on, which makes the batch
+certainly not applied — unless that seal did not land there (manager
+unreachable, another seal in place). Then the error carries
+`APPEND_OUTCOME_UNKNOWN`: the batch may sit on some replicas of a tail that is
+still OPEN, so only a seal decides whether it counts. Keeping the partition serving left that open for as long as
 the stream took no further append, while reads said the key was absent; a crash
 then made the write appear (`write_outcome_settled::a_failed_write_reads_the_same_after_a_crash`,
 red without the marker check). Poisoning reopens the partition at once, and the
-open seals the tail before replay. A failure before anything was sent (no new
-tail can be allocated, the manager did not answer) does NOT poison: after the
+open seals the tail before replay. A failure that is not applied (nothing
+sent, or sealed out by the worker's roll) does NOT poison: after the
 reopen sealed the tail, every write with RF = node count and a node down fails
 that way, and reopening for each took reads down with it
 (`writes_failing_before_they_are_sent_leave_the_partition_serving`, red when
@@ -3635,8 +3647,8 @@ the chaos acked-write-loss family; repro
 - **The roll goes through the LIVE stream worker.** log/meta roll via
   `part_sc.seal_and_roll_tail`, row via the P-sst barrier (`seal_and_roll=true`,
   drains the FU to zero first) — and `seal_and_roll_tail` itself is
-  live-writer-aware (stream CLAUDE.md note 32): with a worker present it does
-  SealCommit quiesce → authoritative seal pinned to that tail → ResetTail. A
+  live-writer-aware (stream CLAUDE.md note 32): with a worker present it sends
+  `RollTail` (drain → authoritative seal pinned to that tail → fresh extent). A
   bare probe-seal behind the live writer lets it keep appending + ACKing onto
   the manager-sealed extent (ENs learn seals lazily), stranding acked bytes
   above `sealed_length` — silently lost to any recovery/CoW child. THIRD

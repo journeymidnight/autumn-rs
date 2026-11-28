@@ -868,23 +868,6 @@ struct StreamTail {
     replica_node_ids: Vec<u64>,
 }
 
-/// Per-stream append state owned exclusively by the stream worker task.
-///
-/// R3 state machine (lease_cursor + pending_acks + in_flight + poisoned)
-/// is preserved; R4 step 4.3 removes the external `Arc<Mutex<_>>` because
-/// the single-owner worker task serialises all state mutations.
-///
-/// - `tail`: cached `StreamTail`. None = needs reload (first use or after
-///           NotFound / alloc_new_extent).
-/// - `commit`: highest acked `end` that forms a contiguous prefix. Matches
-///             Go's `sc.end`. Starts at 0 for a fresh extent.
-/// - `lease_cursor`: next offset to lease. Advances monotonically on lease;
-///                   rewound only via `rewind_or_poison` on the most-recent
-///                   lease fast path.
-/// - `pending_acks`: acked-but-not-yet-prefix batches (offset → end).
-/// - `in_flight`: count of leased-but-not-acked batches.
-/// - `poisoned`: set on mid-sequence failure; forces the next caller to
-///               reset the stream via alloc_new_extent.
 /// A completed-on-all-replicas append waiting for the contiguous prefix
 /// to reach it before the CALLER is acked (ENOSPC-1 P1). `ack` is None in
 /// unit tests that only exercise the cursor arithmetic.
@@ -893,25 +876,52 @@ struct PendingAck {
     ack: Option<(oneshot::Sender<Result<AppendResult>>, AppendResult)>,
 }
 
+type AckTx = oneshot::Sender<Result<AppendResult>>;
+
+/// Wait before the first retry of a roll that did not help, doubled per
+/// consecutive one up to `ROLL_BACKOFF_MAX`. The same steps as the SDK's
+/// `refresh_backoff`, so a caller's retry meets a worker ready to try again.
+const ROLL_BACKOFF_MIN: Duration = Duration::from_millis(100);
+const ROLL_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// Per-stream append state owned exclusively by the stream worker task.
+///
+/// - `tail`: the extent being written. None until the first append loads it,
+///   and after a roll that sealed the old tail but could not build the new one.
+/// - `commit`: end of the contiguous all-replica-acked prefix. It is the
+///   length the worker seals its tail at.
+/// - `lease_cursor`: next offset to lease. Only moves forward on an extent.
+/// - `pending_acks`: completed appends waiting for the prefix to reach them.
+/// - `in_flight`: leased-but-not-completed appends.
+/// - `failure_floor`: offset of the lowest failed lease (u64::MAX = none).
+///   Nothing at or above it can join the prefix; those appends wait in
+///   `failed` until the roll seals the tail below them.
 struct StreamAppendState {
     tail: Option<StreamTail>,
     commit: u64,
     lease_cursor: u64,
     pending_acks: std::collections::BTreeMap<u64, PendingAck>,
     in_flight: u32,
-    poisoned: bool,
-    /// ENOSPC-1 P1: offset of the FIRST failed lease (u64::MAX = none).
-    /// Completions at or above this can never join the contiguous prefix
-    /// — the hole below them is permanent for this extent — so they are
-    /// failed to the caller instead of acked. Reset on a genuine roll.
     failure_floor: u64,
-    /// Set true by `SealCommit` after it drains + reports `commit`; while true,
-    /// new `Append`s on the about-to-be-sealed tail are REJECTED (soft error →
-    /// caller retries onto the fresh tail). Cleared by `ResetTail`
-    /// (`reset_for_new_extent`). Closes the seal→ResetTail window where a
-    /// concurrent append could write past the new `sealed_length` and have its
-    /// acked data become unreadable.
-    sealing: bool,
+    /// Appends that cannot be acked on this extent, answered after the roll:
+    /// the seal decides between "not applied" and "outcome unknown".
+    failed: Vec<AckTx>,
+    /// The first failure on this extent, quoted in every answer.
+    failure_cause: Option<String>,
+    /// A replica refused our owner epoch. Final for this worker.
+    fenced: bool,
+    /// The tail was entered by a failure roll and nothing has been acked on it
+    /// yet. If it fails too, switching extents is not helping.
+    unproven: bool,
+    /// The last roll failed after its failed appends were answered; the tail
+    /// must be rolled before anything is leased on it.
+    roll_pending: bool,
+    /// The extent a roll allocated but could not build a tail for: built on
+    /// the next append, never re-read from the manager.
+    rolled_to: Option<ExtentInfo>,
+    retry_delay: Duration,
+    /// Appends arriving before this fail at once, unsent.
+    blocked_until: Option<Instant>,
     /// per-stream "recently failed" node ids (`node_id → expires_at`).
     /// Shared with the public API via `Rc<RefCell<_>>` so
     /// `alloc_new_extent_once` can snapshot non-expired entries to pass via
@@ -991,9 +1001,15 @@ impl StreamAppendState {
             lease_cursor: 0,
             pending_acks: std::collections::BTreeMap::new(),
             in_flight: 0,
-            poisoned: false,
             failure_floor: u64::MAX,
-            sealing: false,
+            failed: Vec::new(),
+            failure_cause: None,
+            fenced: false,
+            unproven: false,
+            roll_pending: false,
+            rolled_to: None,
+            retry_delay: Duration::ZERO,
+            blocked_until: None,
             bad_nodes,
             failure_report_tx,
             bad_nodes_ttl,
@@ -1021,42 +1037,28 @@ impl StreamAppendState {
             .try_send(FailureReport { node_id, extent_id });
     }
 
-    fn reset_for_new_extent(&mut self) {
-        self.commit = 0;
-        self.lease_cursor = 0;
-        self.pending_acks.clear();
-        self.failure_floor = u64::MAX;
+    /// Start writing `tail` at `commit`. Only called with nothing in flight.
+    fn enter_extent(&mut self, tail: StreamTail, commit: u64) {
+        debug_assert!(self.pending_acks.is_empty() && self.failed.is_empty());
+        self.tail = Some(tail);
+        self.commit = commit;
+        self.lease_cursor = commit;
         self.in_flight = 0;
-        self.poisoned = false;
-        // ResetTail moves to a fresh tail → un-freeze: the seal→reset window
-        // (during which appends were rejected) is over.
-        self.sealing = false;
+        self.failure_floor = u64::MAX;
     }
 
-    /// Apply a `ResetTail`. A DIFFERENT extent is a genuine roll to a fresh,
-    /// empty tail → reset ALL append-progress state (commit=0 etc.). The SAME
-    /// extent is a soft-error tail reload that did NOT change the tail (a
-    /// transient replica failure) → PRESERVE every byte of append-progress
-    /// state (commit / lease_cursor / pending_acks / in_flight / poisoned /
-    /// sealing) and only refresh the cached tail metadata (replica addrs).
-    ///
-    /// BUG#2 (seed=8): zeroing `commit` on a same-extent reload let a later
-    /// `seal_commit_watermark` report commit=0 and `alloc_new_extent(Some(0))`
-    /// seal the live extent at sealed_length=0 — orphaning every acked VP/SST
-    /// byte past 0 (a split child inheriting this CoW tail then can never open:
-    /// `stale_vp_offset_past_sealed_length`). `commit` only ever advances on a
-    /// full all-replica ACK, so it is ground truth for THIS extent. `poisoned`
-    /// is preserved too: under concurrent same-stream appends a non-tail-lease
-    /// failure marks a HOLE (`rewind_or_poison`); kept poisoned, the next
-    /// Append is rejected so the caller escalates to seal-and-roll, sealing at
-    /// the contiguous `commit` (hole + everything after correctly excluded).
-    fn apply_reset_tail(&mut self, tail: StreamTail) {
-        let same_extent =
-            self.tail.as_ref().map(|t| t.extent.extent_id) == Some(tail.extent.extent_id);
-        if !same_extent {
-            self.reset_for_new_extent();
-        }
-        self.tail = Some(tail);
+    /// A lease failed, or an append must not be acked: it waits for the roll.
+    fn has_unsettled_failure(&self) -> bool {
+        self.failure_floor != u64::MAX || !self.failed.is_empty()
+    }
+
+    fn back_off(&mut self) {
+        self.retry_delay = if self.retry_delay.is_zero() {
+            ROLL_BACKOFF_MIN
+        } else {
+            (self.retry_delay * 2).min(ROLL_BACKOFF_MAX)
+        };
+        self.blocked_until = Some(Instant::now() + self.retry_delay);
     }
 
     fn lease(&mut self, size: u64) -> (u64, u64) {
@@ -1068,13 +1070,9 @@ impl StreamAppendState {
     }
 
     /// Record an all-replica-completed append and fire CALLER acks only
-    /// for the ranges the contiguous prefix now covers (ENOSPC-1 P1).
-    /// Pre-fix, the caller ack fired unconditionally on completion: with
-    /// a lower lease failed (hole) and this range completed above it, the
-    /// caller saw Ok while `commit` (the seal/SealCommit watermark —
-    /// "hole + everything after correctly excluded", see
-    /// `apply_reset_tail`) stayed below — the eventual seal CHOPPED an
-    /// acked range. Now acked ⊆ contiguous-commit, always.
+    /// for the ranges the contiguous prefix now covers (ENOSPC-1 P1), so
+    /// acked ⊆ contiguous commit: the roll seals at `commit` and never cuts
+    /// an acked range.
     fn ack(
         &mut self,
         offset: u64,
@@ -1083,14 +1081,9 @@ impl StreamAppendState {
     ) {
         self.in_flight = self.in_flight.saturating_sub(1);
         if offset >= self.failure_floor {
-            // A lower lease already failed — this range is beyond the
-            // permanent hole and will be excluded by the roll's seal.
-            // Fail the caller (it retries on the fresh tail; the bytes on
-            // the replicas become benign un-acked duplicates).
+            // Beyond a failed lease: the seal will leave it out.
             if let Some((tx, _)) = ack {
-                let _ = tx.send(Err(anyhow!(
-                    "append completed but a lower offset failed (hole below);                      not acked — retry on a fresh extent"
-                )));
+                self.failed.push(tx);
             }
             return;
         }
@@ -1102,31 +1095,26 @@ impl StreamAppendState {
                 if let Some((tx, result)) = slot.ack {
                     let _ = tx.send(Ok(result));
                 }
+                self.unproven = false;
+                self.retry_delay = Duration::ZERO;
             } else {
                 break;
             }
         }
     }
 
-    fn rewind_or_poison(&mut self, offset: u64, size: u64) {
+    /// A lease failed. Everything at or above it, completed or not, can no
+    /// longer be acked on this extent.
+    fn fail_lease(&mut self, offset: u64, ack_tx: Option<AckTx>, cause: String) {
         self.in_flight = self.in_flight.saturating_sub(1);
-        if offset + size == self.lease_cursor {
-            self.lease_cursor = offset;
-        } else {
-            self.poisoned = true;
-            // ENOSPC-1 P1: everything pending at/above the hole can never
-            // join the contiguous prefix — fail those callers now instead
-            // of acking ranges the roll's seal will discard.
-            self.failure_floor = self.failure_floor.min(offset);
-            let dead = self.pending_acks.split_off(&self.failure_floor);
-            for (_, slot) in dead {
-                if let Some((tx, _)) = slot.ack {
-                    let _ = tx.send(Err(anyhow!(
-                        "append completed but a lower offset failed (hole below);                          not acked — retry on a fresh extent"
-                    )));
-                }
+        self.failure_floor = self.failure_floor.min(offset);
+        for (_, slot) in self.pending_acks.split_off(&self.failure_floor) {
+            if let Some((tx, _)) = slot.ack {
+                self.failed.push(tx);
             }
         }
+        self.failed.extend(ack_tx);
+        self.failure_cause.get_or_insert(cause);
     }
 }
 
@@ -1208,12 +1196,8 @@ impl StreamAppendMetrics {
 // inside the worker.
 //
 // Public API → worker via a bounded mpsc. Worker replies via per-op
-// oneshot. The append retry loop lives in the public API (Option A of the
-// spec) — the worker is a stateful single-op executor, not a retry engine.
-//
-// Tail invalidation on alloc_new_extent: the public API explicitly sends
-// `ResetTail` to the worker before resubmission — no hidden staleness, no
-// generation counter, no extra probe from the worker.
+// oneshot. The worker alone loads, seals and replaces its tail; nothing
+// retries a failed append below the caller.
 //
 // Construction uses `Rc::new_cyclic` so StreamClient stores a `Weak<Self>`
 // that the worker can use for the removal-guard on exit — without forming
@@ -1223,7 +1207,7 @@ impl StreamAppendMetrics {
 /// on `send().await` — natural upstream back-pressure.
 const STREAM_SUBMIT_CAP: usize = 256;
 
-/// BUG#1 (seed=15): `ensure_tail_initialised` retries the open-tail all-replica
+/// BUG#1 (seed=15): `load_tail_for_writer` retries the open-tail all-replica
 /// `current_commit` probe this many times (with `OPEN_TAIL_COMMIT_BACKOFF_MS`
 /// between) before giving up and sealing+rolling to a fresh tail. Small —
 /// enough to ride out a brief blip, but the seal-and-roll escape is itself safe
@@ -1303,8 +1287,7 @@ impl Default for StreamClientConfig {
 /// BUG-FLUSH-TIMEOUT-LEAK: hard ceiling on the size-scaled I/O deadline (shared
 /// by append AND read). Preserves the dead-replica bound — every append
 /// still resolves (success/error/timeout) within a bounded window, so
-/// `drain_inflight_for_seal` and the failover SealCommit handshake can never
-/// hang. 10 min covers a 4 GiB payload (the frame `payload_len: u32` wire
+/// the worker's drain before a roll can never hang. 10 min covers a 4 GiB payload (the frame `payload_len: u32` wire
 /// ceiling) at ~7 MiB/s. For READS the cap is never binding: every read RPC is
 /// chunk-bounded to `read_chunk_bytes` (≤ 256 MiB), so the largest scaled read
 /// deadline is `read_base + 256 MiB / read_floor` ≈ 67 s — do NOT lower this cap
@@ -1551,7 +1534,7 @@ mod io_deadline_tests {
     #[test]
     fn deadline_stays_bounded_for_any_size() {
         // dead-replica bound: every append must still resolve within a
-        // bounded window (SealCommit drain depends on it). Even an absurd
+        // bounded window (the drain before a roll depends on it). Even an absurd
         // payload is capped.
         let cfg = StreamClientConfig::default();
         let d = effective_io_timeout(
@@ -1632,36 +1615,9 @@ enum StreamSubmitMsg {
         owner_epoch: i64,
         ack_tx: oneshot::Sender<Result<AppendResult>>,
     },
-    /// Replace the cached tail (used after alloc_new_extent, on a fresh
-    /// stream's first init, or a soft-error tail reload). When `tail` is a
-    /// DIFFERENT extent than the one the worker is on, this resets all
-    /// append-progress state (lease_cursor/commit/pending/in_flight/poisoned/
-    /// sealing) for the new extent. When it is the SAME extent (a transient-
-    /// failure reload that did not change the tail), it only refreshes the
-    /// cached tail metadata (replica addrs) and PRESERVES the worker's
-    /// append-progress state — see the handler for why (BUG#2 + hole/poison
-    /// safety).
-    ResetTail { tail: StreamTail },
-    /// Seed the lease_cursor/commit to a non-zero starting value.  Sent by
-    /// the public API's tail-init path when the manager-tracked extent
-    /// already has data (`current_commit > 0`); without this the next
-    /// append would try to overwrite pre-existing bytes.
-    SeedCursor { cursor: u64 },
-    /// Failover seal handshake: the worker DRAINS every in-flight append
-    /// (awaits all completions, applying each so `state.commit` reaches its
-    /// final contiguous all-replica-acked prefix), then replies with that
-    /// `state.commit`. The public API uses the returned watermark as the
-    /// authoritative seal length for `alloc_new_extent`. This is the ONLY
-    /// safe source — a public-API-tracked value always lags the worker and
-    /// races concurrent out-of-order appends + rolls. The drain is bounded by
-    /// each append's `append_fanout_timeout`, so it cannot hang.
-    ///
-    /// BUG2-IDEMPOTENT-ROLL: reply is `(commit, tail_extent_id)` — the worker
-    /// is the only place that authoritatively knows WHICH extent the drained
-    /// `commit` belongs to (its cached tail). The caller threads
-    /// `tail_extent_id` into `alloc_new_extent` as `seal_extent_id` so a retried
-    /// roll seals that exact extent (idempotent), never the freshly-rolled one.
-    SealCommit { resp: oneshot::Sender<(u64, u64)> },
+    /// Seal the tail at the worker's drained commit and move to a fresh
+    /// extent (`MSG_ROLL_TAILS`, the row stream's barrier).
+    RollTail { resp: oneshot::Sender<Result<()>> },
     /// Explicit shutdown.  Dropping the last Sender also exits the worker
     /// via channel close — this variant is kept for symmetry / tests.
     #[allow(dead_code)]
@@ -1718,26 +1674,6 @@ impl Drop for WorkerRemovalGuard {
                 _ => return,
             }
         }
-        // The "tail initialised" flag belongs to the WORKER that was
-        // initialised, not to the stream id. Left behind, it tells the next
-        // worker that its state is already seeded, so it skips
-        // `load_stream_tail` + `current_commit` + `SeedCursor` entirely and
-        // keeps the `lease_cursor = 0` it was born with. Nothing then zeroes
-        // anything — the zero was never overwritten:
-        //
-        //   1. the first `Append` fails "no tail set";
-        //   2. the public API read that as a soft error, reloaded the tail,
-        //      and sent `ResetTail` (that step is now fail-fast — see the
-        //      `no tail set` arm in `append_payload_segments`);
-        //   3. the retry leased at cursor 0, so `header.commit = 0`;
-        //   4. every replica honoured it by truncating to zero.
-        //
-        // The failure shape: three replicas of one extent each dropped 1.7 GiB on
-        // a single append, and the manager then sealed that extent at 8 MiB
-        // while the nodes held 3.3 GiB. `SeedCursor` is the only thing that
-        // would have set the cursor to the extent's committed length, and it
-        // rides inside the init this flag skipped.
-        sc.stream_init_locks.borrow_mut().remove(&self.stream_id);
     }
 }
 
@@ -1797,72 +1733,220 @@ async fn failure_report_drain_loop(sc: Weak<StreamClient>, mut rx: mpsc::Receive
     }
 }
 
-/// SealCommit drain: await EVERY in-flight append and apply its completion so
-/// `state.commit` reaches its final contiguous all-replica-acked prefix before
-/// the worker reports the seal watermark. Bounded by each append's
-/// size-scaled deadline (`effective_io_timeout`, hard-capped at
-/// `IO_TIMEOUT_CAP` — every `InflightFut` resolves within it:
-/// success, error, or timeout), so it cannot hang even if a replica is dead. After this
-/// returns, `inflight` is empty and `state.commit` is the exact length to seal
-/// the current tail at: every all-replica-acked byte is included, every
-/// un-acked (failed/timed-out) byte is excluded (those callers retry onto the
-/// fresh tail). No phantom, no truncation.
-async fn drain_inflight_for_seal(
+/// What the worker needs besides its state.
+struct WorkerCtx {
+    stream_id: u64,
+    pool: Rc<ConnPool>,
+    sc: Weak<StreamClient>,
+    max_extent_size: u64,
+    append_deadline: IoDeadline,
+}
+
+fn fenced_error(stream_id: u64, cause: Option<&str>) -> anyhow::Error {
+    anyhow!(
+        "LockedByOther: a newer owner holds stream {stream_id}{}",
+        cause.map(|c| format!(" ({c})")).unwrap_or_default()
+    )
+}
+
+/// The only place the worker moves its tail. Drains every append in flight,
+/// seals the tail at the drained commit (pinned to that extent), moves to a
+/// fresh extent and answers every append the old one could not ack: the
+/// seal at our commit makes them certainly not applied; without it their
+/// outcome is unknown.
+///
+/// Returns Err when the worker has no usable tail afterwards.
+async fn roll_tail(
+    ctx: &WorkerCtx,
     state: &mut StreamAppendState,
     inflight: &mut FuturesUnordered<InflightFut>,
-) {
+) -> Result<()> {
     while let Some(result) = inflight.next().await {
         apply_completion(state, result);
     }
+    debug_assert!(state.pending_acks.is_empty(), "a drained prefix leaves nothing pending");
+    let failed = std::mem::take(&mut state.failed);
+    let cause = state.failure_cause.take();
+    let after_failure = state.failure_floor != u64::MAX;
+    state.failure_floor = u64::MAX;
+    if state.fenced {
+        for tx in failed {
+            let _ = tx.send(Err(fenced_error(ctx.stream_id, cause.as_deref())));
+        }
+        return Err(fenced_error(ctx.stream_id, cause.as_deref()));
+    }
+    let cause = cause.unwrap_or_else(|| "extent full".to_string());
+    let old = state.tail.as_ref().map(|t| t.extent.extent_id).unwrap_or(0);
+    let commit = state.commit;
+    let unknown = |why: &str| {
+        anyhow!("append failed ({cause}) and extent {old} was not sealed at {commit}: {why} ({APPEND_OUTCOME_UNKNOWN})")
+    };
+    let Some(sc) = ctx.sc.upgrade() else {
+        for tx in failed {
+            let _ = tx.send(Err(unknown("stream client dropped")));
+        }
+        return Err(anyhow!("stream client dropped"));
+    };
+    let new_ext = match sc.alloc_new_extent(ctx.stream_id, Some(commit), old).await {
+        Ok((_, ext)) if ext.extent_id != old => ext,
+        other => {
+            let why = match other {
+                Err(e) => {
+                    state.fenced |= e
+                        .downcast_ref::<ManagerError>()
+                        .is_some_and(ManagerError::is_owner_fence);
+                    format!("{e:#}")
+                }
+                Ok(_) => format!("the manager kept extent {old} as the tail"),
+            };
+            tracing::warn!(stream_id = ctx.stream_id, extent_id = old, commit, error = %why, "tail roll failed");
+            for tx in failed {
+                let _ = tx.send(Err(unknown(&why)));
+            }
+            state.roll_pending = true;
+            state.back_off();
+            return Err(anyhow!("stream {} roll failed: {why}", ctx.stream_id));
+        }
+    };
+    let sealed_at_commit = sc.settle_rolled_tail(ctx.stream_id, old, commit).await;
+    for tx in failed {
+        let _ = tx.send(Err(if sealed_at_commit {
+            anyhow!("append not applied ({cause}): extent {old} was sealed at {commit}, before it")
+        } else {
+            unknown("the seal landed at another length")
+        }));
+    }
+    state.roll_pending = false;
+    let new_id = new_ext.extent_id;
+    match sc.build_stream_tail(new_ext.clone()).await {
+        Ok(tail) => state.enter_extent(tail, 0),
+        Err(e) => {
+            // The old tail is sealed; the next append builds this one.
+            state.tail = None;
+            state.rolled_to = Some(new_ext);
+            state.back_off();
+            return Err(e.context(format!("stream {} rolled to extent {new_id}", ctx.stream_id)));
+        }
+    }
+    if after_failure {
+        tracing::warn!(stream_id = ctx.stream_id, from = old, to = new_id, commit, cause = %cause, "rolled tail after a failed append");
+        if state.unproven {
+            state.back_off();
+        }
+        state.unproven = true;
+    } else {
+        state.unproven = false;
+    }
+    Ok(())
 }
 
-/// Apply one `StreamSubmitMsg` work item inside `stream_worker_loop`. Returns
-/// `ControlFlow::Break(())` for `Shutdown` (the caller drains inflight + exits),
-/// `Continue(())` otherwise. Extracted because the four work arms (ResetTail /
-/// SeedCursor / SealCommit / Append) were byte-identical between the idle branch
-/// and the `select` Left branch; the SQ/CQ arbitration loop is unchanged.
-async fn apply_stream_submit_msg(
+/// Make the tail ready for a lease: load it on first use, finish a roll that
+/// failed, or roll a full extent.
+async fn prepare_tail(
+    ctx: &WorkerCtx,
     state: &mut StreamAppendState,
-    pool: &Rc<ConnPool>,
+    inflight: &mut FuturesUnordered<InflightFut>,
+) -> Result<()> {
+    if state.tail.is_none() {
+        let Some(sc) = ctx.sc.upgrade() else {
+            return Err(anyhow!("stream client dropped"));
+        };
+        if let Some(ext) = state.rolled_to.take() {
+            return match sc.build_stream_tail(ext.clone()).await {
+                Ok(tail) => {
+                    state.enter_extent(tail, 0);
+                    Ok(())
+                }
+                Err(e) => {
+                    state.rolled_to = Some(ext);
+                    state.back_off();
+                    Err(e)
+                }
+            };
+        }
+        return match sc.load_tail_for_writer(ctx.stream_id).await {
+            Ok((tail, commit)) => {
+                state.enter_extent(tail, commit);
+                state.unproven = false;
+                Ok(())
+            }
+            Err(e) => {
+                state.back_off();
+                Err(e)
+            }
+        };
+    }
+    if state.roll_pending || state.lease_cursor >= ctx.max_extent_size {
+        return roll_tail(ctx, state, inflight).await;
+    }
+    Ok(())
+}
+
+async fn handle_append(
+    ctx: &WorkerCtx,
+    state: &mut StreamAppendState,
+    inflight: &mut FuturesUnordered<InflightFut>,
+    payload_parts: Vec<autumn_transport::RegBytes>,
+    payload_crc: Option<u32>,
+    owner_epoch: i64,
+    ack_tx: AckTx,
+) {
+    let not_sent = |state: &StreamAppendState| -> Option<anyhow::Error> {
+        if state.fenced {
+            return Some(fenced_error(ctx.stream_id, None));
+        }
+        match state.blocked_until {
+            Some(until) if Instant::now() < until => Some(anyhow!(
+                "append not applied: stream {} is waiting {:?} after a failed extent; not sent",
+                ctx.stream_id,
+                until - Instant::now()
+            )),
+            _ => None,
+        }
+    };
+    if let Some(e) = not_sent(state) {
+        let _ = ack_tx.send(Err(e));
+        return;
+    }
+    state.blocked_until = None;
+    if let Err(e) = prepare_tail(ctx, state, inflight).await {
+        let _ = ack_tx.send(Err(e.context("append not applied: no tail to write")));
+        return;
+    }
+    // A roll that did not help leaves the worker waiting, this append included.
+    if let Some(e) = not_sent(state) {
+        let _ = ack_tx.send(Err(e));
+        return;
+    }
+    let tail = state.tail.clone().expect("prepare_tail leaves a tail");
+    launch_append(state, &ctx.pool, inflight, &tail, payload_parts, payload_crc, owner_epoch, ack_tx, ctx.append_deadline)
+        .await;
+}
+
+/// Apply one `StreamSubmitMsg` inside `stream_worker_loop`. Returns
+/// `ControlFlow::Break(())` for `Shutdown`.
+async fn apply_stream_submit_msg(
+    ctx: &WorkerCtx,
+    state: &mut StreamAppendState,
     inflight: &mut FuturesUnordered<InflightFut>,
     msg: StreamSubmitMsg,
-    stream_id: u64,
-    append_deadline: IoDeadline,
 ) -> std::ops::ControlFlow<()> {
     match msg {
         StreamSubmitMsg::Shutdown => return std::ops::ControlFlow::Break(()),
-        StreamSubmitMsg::ResetTail { tail } => {
-            // Same-extent reload preserves the worker's append-progress state;
-            // different-extent roll resets it. See
-            // `StreamAppendState::apply_reset_tail` (BUG#2, seed=8).
-            state.apply_reset_tail(tail);
-        }
-        StreamSubmitMsg::SeedCursor { cursor } => {
-            state.commit = cursor;
-            state.lease_cursor = cursor;
-        }
-        StreamSubmitMsg::SealCommit { resp } => {
-            drain_inflight_for_seal(state, inflight).await;
-            // BUG2 trace (opt-in, target `bug2_trace`): the worker's post-drain
-            // `state.commit` IS the authoritative seal length it reports. A
-            // `reported_commit=0` for a `tail_extent` that physically holds acked
-            // data means THIS worker did not own the writes (reset/fresh worker
-            // after invalidate_stream / ResetTail) — the dual-writer under-seal.
-            tracing::info!(
-                target: "bug2_trace",
-                stream_id,
-                reported_commit = state.commit,
-                tail_extent = ?state.tail.as_ref().map(|t| t.extent.extent_id),
-                in_flight = state.in_flight,
-                "BUG2 SealCommit reply"
-            );
-            // BUG2-IDEMPOTENT-ROLL: report the tail extent id alongside the
-            // commit so the caller can pin the seal to THIS extent.
-            let tail_eid = state.tail.as_ref().map(|t| t.extent.extent_id).unwrap_or(0);
-            let _ = resp.send((state.commit, tail_eid));
-            // Freeze the tail until ResetTail so no append lands past the
-            // just-reported seal point.
-            state.sealing = true;
+        StreamSubmitMsg::RollTail { resp } => {
+            let r = if state.fenced {
+                Err(fenced_error(ctx.stream_id, None))
+            } else if state.tail.is_none() {
+                // Nothing written through this worker: a probe roll races no
+                // writer, and the next append loads the new tail.
+                match ctx.sc.upgrade() {
+                    Some(sc) => sc.alloc_new_extent(ctx.stream_id, None, 0).await.map(|_| ()),
+                    None => Err(anyhow!("stream client dropped")),
+                }
+            } else {
+                roll_tail(ctx, state, inflight).await
+            };
+            let _ = resp.send(r);
         }
         StreamSubmitMsg::Append {
             payload_parts,
@@ -1870,17 +1954,7 @@ async fn apply_stream_submit_msg(
             owner_epoch,
             ack_tx,
         } => {
-            launch_append(
-                state,
-                pool,
-                inflight,
-                payload_parts,
-                payload_crc,
-                owner_epoch,
-                ack_tx,
-                append_deadline,
-            )
-            .await;
+            handle_append(ctx, state, inflight, payload_parts, payload_crc, owner_epoch, ack_tx).await;
         }
     }
     std::ops::ControlFlow::Continue(())
@@ -1895,16 +1969,23 @@ async fn stream_worker_loop(
     // tunables snapshot — clone-of-Rc<StreamClientConfig> from
     // the StreamClient, captured at spawn time. No env reads.
     config: Rc<StreamClientConfig>,
+    max_extent_size: u64,
     removal_guard: WorkerRemovalGuard,
 ) {
     use futures::future::{select, Either};
 
     let cap = config.inflight_cap;
-    // BUG-FLUSH-TIMEOUT-LEAK FIX #1: the per-append deadline is DERIVED from
-    // each append's payload size (base + len/floor), not one fixed constant.
-    let append_deadline = IoDeadline {
-        base: config.append_fanout_timeout,
-        floor_bytes_per_sec: config.append_floor_bytes_per_sec,
+    let ctx = WorkerCtx {
+        stream_id,
+        pool,
+        sc: removal_guard.sc.clone(),
+        max_extent_size,
+        // BUG-FLUSH-TIMEOUT-LEAK FIX #1: the per-append deadline is DERIVED
+        // from each append's payload size (base + len/floor).
+        append_deadline: IoDeadline {
+            base: config.append_fanout_timeout,
+            floor_bytes_per_sec: config.append_floor_bytes_per_sec,
+        },
     };
     let mut state = StreamAppendState::new(bad_nodes, failure_report_tx, config.bad_nodes_ttl);
     let mut inflight: FuturesUnordered<InflightFut> = FuturesUnordered::new();
@@ -1915,6 +1996,13 @@ async fn stream_worker_loop(
             apply_completion(&mut state, result);
         }
 
+        // A failed append stops leasing on this extent: roll before the next
+        // message. Errors already went to the callers that failed.
+        if state.has_unsettled_failure() {
+            let _ = roll_tail(&ctx, &mut state, &mut inflight).await;
+            continue;
+        }
+
         let n_inflight = inflight.len();
         let at_cap = n_inflight >= cap;
 
@@ -1922,16 +2010,9 @@ async fn stream_worker_loop(
             // Idle: only SQ can progress. Nothing inflight to drain on exit.
             let should_break = match submit_rx.next().await {
                 None => true,
-                Some(msg) => apply_stream_submit_msg(
-                    &mut state,
-                    &pool,
-                    &mut inflight,
-                    msg,
-                    stream_id,
-                    append_deadline,
-                )
-                .await
-                .is_break(),
+                Some(msg) => apply_stream_submit_msg(&ctx, &mut state, &mut inflight, msg)
+                    .await
+                    .is_break(),
             };
             if should_break {
                 break;
@@ -1960,23 +2041,11 @@ async fn stream_worker_loop(
             Either::Left((maybe_msg, _cfut_dropped)) => {
                 let should_break = match maybe_msg {
                     None => true,
-                    Some(msg) => apply_stream_submit_msg(
-                        &mut state,
-                        &pool,
-                        &mut inflight,
-                        msg,
-                        stream_id,
-                        append_deadline,
-                    )
-                    .await
-                    .is_break(),
+                    Some(msg) => apply_stream_submit_msg(&ctx, &mut state, &mut inflight, msg)
+                        .await
+                        .is_break(),
                 };
                 if should_break {
-                    // Drain remaining inflight before exit so callers get a
-                    // final ack (success or connection-closed err).
-                    while let Some(result) = inflight.next().await {
-                        apply_completion(&mut state, result);
-                    }
                     break;
                 }
             }
@@ -1988,6 +2057,15 @@ async fn stream_worker_loop(
         }
     }
 
+    // Exiting with no roll: what failed on this tail may still be on it.
+    while let Some(result) = inflight.next().await {
+        apply_completion(&mut state, result);
+    }
+    for tx in std::mem::take(&mut state.failed) {
+        let _ = tx.send(Err(anyhow!(
+            "append failed and the stream worker exited before sealing the tail ({APPEND_OUTCOME_UNKNOWN})"
+        )));
+    }
     // Explicit keep-alive so the compiler doesn't move/drop the guard early.
     drop(removal_guard);
     tracing::debug!(stream_id, "stream worker exiting");
@@ -2017,52 +2095,8 @@ fn apply_completion(state: &mut StreamAppendState, result: InflightResult) {
         "append completion must carry one frame per replica",
     );
 
-    // A completion must describe the extent the state is on. This is a real,
-    // reachable backstop — not an unreachable invariant, and not the fix.
-    //
-    // The fix is that every roller now QUIESCES before moving the worker (the
-    // `SealCommit` handshake drains `inflight`), so a roll cannot strand an
-    // append. What cannot be quiesced is the soft-error tail RELOAD: it is
-    // meant to be a same-extent refresh, but it takes its tail from a manager
-    // `StreamInfo` RPC and `apply_reset_tail` decides same-vs-different by
-    // extent id, so a reload whose RPC was served just before a concurrent
-    // roll's alloc landed moves the worker BACKWARDS onto the old extent,
-    // while completions for the new one are still in flight. Quiescing the
-    // rollers made that window wider, not narrower: a cap-hitting roll now
-    // bounces its siblings into exactly this reload path.
-    //
-    // It is loud because the failure it catches is a PERMANENT SILENT HANG,
-    // not a wrong answer. `reset_for_new_extent` sets `commit = 0`, so a
-    // completion for the other extent lands in `pending_acks` at a key the
-    // current one can never reach, holding the caller's oneshot inside a live
-    // map that no timer, retry or later ack ever touches. The partition
-    // server's Phase 2 is an unbounded `ack_rx.await`, so one such entry stops
-    // that partition answering anything: indefinitely, past every downstream
-    // deadline, extent nodes idle, nothing logged.
-    //
-    // Failing the caller is also what the seal says — these bytes are past the
-    // other extent's seal and will be discarded, they were never acked to
-    // anyone, and the caller re-drives onto the current tail, the same contract
-    // as the `failure_floor` arm in `ack`.
-    let tail_extent = state.tail.as_ref().map(|t| t.extent.extent_id);
-    if tail_extent != Some(extent_id) {
-        tracing::warn!(
-            completed_extent = extent_id,
-            tail_extent = ?tail_extent,
-            offset,
-            end,
-            "append completed on an extent the worker has left — a tail reload \
-             raced a roll; failing the caller so it re-drives on the current tail",
-        );
-        let _ = ack_tx.send(Err(anyhow!(
-            "append completed on extent {extent_id} while the worker is on \
-             {tail_extent:?}; those bytes are past that extent's seal — retry on \
-             the current tail"
-        )));
-        return;
-    }
-
-    let size = end - offset;
+    // Only `roll_tail` moves the tail, and it drains first.
+    debug_assert_eq!(state.tail.as_ref().map(|t| t.extent.extent_id), Some(extent_id));
 
     let mut success_first: Option<AppendResp> = None;
     let mut saw_not_found = false;
@@ -2140,10 +2174,8 @@ fn apply_completion(state: &mut StreamAppendState, result: InflightResult) {
     }
 
     if saw_locked_by_other {
-        state.rewind_or_poison(offset, size);
-        let _ = ack_tx.send(Err(anyhow!(
-            "LockedByOther: a newer owner holds extent {extent_id}"
-        )));
+        state.fenced = true;
+        state.fail_lease(offset, Some(ack_tx), format!("a newer owner holds extent {extent_id}"));
         return;
     }
 
@@ -2160,10 +2192,7 @@ fn apply_completion(state: &mut StreamAppendState, result: InflightResult) {
                 // would otherwise misclassify it as a real failure.
             }
         }
-        state.rewind_or_poison(offset, size);
-        let _ = ack_tx.send(Err(anyhow!(
-            "extent {extent_id} not found on replica (needs alloc_new_extent)"
-        )));
+        state.fail_lease(offset, Some(ack_tx), format!("extent {extent_id} not found on a replica"));
         return;
     }
 
@@ -2180,8 +2209,7 @@ fn apply_completion(state: &mut StreamAppendState, result: InflightResult) {
                 state.try_report_failure(nid, extent_id);
             }
         }
-        state.rewind_or_poison(offset, size);
-        let _ = ack_tx.send(Err(anyhow!(err)));
+        state.fail_lease(offset, Some(ack_tx), err);
         return;
     }
 
@@ -2206,6 +2234,7 @@ async fn launch_append(
     state: &mut StreamAppendState,
     pool: &Rc<ConnPool>,
     inflight: &mut FuturesUnordered<InflightFut>,
+    tail: &StreamTail,
     payload_parts: Vec<autumn_transport::RegBytes>,
     payload_crc: Option<u32>,
     owner_epoch: i64,
@@ -2216,34 +2245,6 @@ async fn launch_append(
     // WAL record and a 256 MiB SST upload each get a size-appropriate bound.
     append_deadline: IoDeadline,
 ) {
-    let tail = match &state.tail {
-        Some(t) => t.clone(),
-        None => {
-            let _ = ack_tx.send(Err(anyhow!(
-                "stream worker: no tail set (public API must send ResetTail before first Append)"
-            )));
-            return;
-        }
-    };
-
-    if state.poisoned {
-        let _ = ack_tx.send(Err(anyhow!(
-            "stream poisoned by prior failure; caller should alloc a new extent"
-        )));
-        return;
-    }
-
-    if state.sealing {
-        // A failover SealCommit has captured this tail's final commit and the
-        // manager is sealing it; appending more here would write past the new
-        // sealed_length. Reject as a soft error so the caller retries — by then
-        // ResetTail has switched to the fresh tail (sealing cleared).
-        let _ = ack_tx.send(Err(anyhow!(
-            "stream tail sealing for failover; retry on fresh tail"
-        )));
-        return;
-    }
-
     let size: u64 = payload_parts.iter().map(|p| p.len() as u64).sum();
     let inflight_at_launch = state.in_flight;
     let launched_at = Instant::now();
@@ -2308,7 +2309,7 @@ async fn launch_append(
     // otherwise hang join_all forever (the response can never arrive — peer
     // is dead). Translating Elapsed into a regular `replica N rpc error:
     // ... timeout` makes `apply_completion` classify it as a soft error,
-    // which the public-API retry loop already escalates to alloc_new_extent.
+    // which the worker settles by rolling the tail (`roll_tail`).
     //
     // BUG-FLUSH-TIMEOUT-LEAK FIX #1: the bound is SIZE-SCALED
     // (base + payload/floor, capped) — the old fixed 5 s deadline, sized for
@@ -2434,10 +2435,6 @@ pub struct StreamClient {
     /// The tag is what makes `WorkerRemovalGuard` safe: a worker that exits
     /// must remove ITS OWN entry, never whatever happens to be under the key.
     stream_workers: RefCell<HashMap<u64, (u64, mpsc::Sender<StreamSubmitMsg>)>>,
-    /// Serialises the tail-load + ResetTail for concurrent first-callers
-    /// to the same stream (per-stream init lock).  After the first init,
-    /// subsequent callers observe `*guard == true` and skip.
-    stream_init_locks: RefCell<HashMap<u64, Rc<futures::lock::Mutex<bool>>>>,
     /// Monotonic tag handed to each spawned per-stream worker.
     next_worker_gen: Cell<u64>,
     /// per-stream "recently failed" node ids (`node_id → expires_at`).
@@ -2910,7 +2907,6 @@ impl StreamClient {
             extent_info_cache: DashMap::new(),
             stream_workers: RefCell::new(HashMap::new()),
             next_worker_gen: Cell::new(0),
-            stream_init_locks: RefCell::new(HashMap::new()),
             stream_bad_nodes: RefCell::new(HashMap::new()),
             failure_report_tx,
             node_failure_reported: RefCell::new(HashMap::new()),
@@ -3083,23 +3079,9 @@ impl StreamClient {
         self.replica_addrs_from_cache(ex)
     }
 
-    /// Per-stream init lock.  Used to serialise tail-load + ResetTail when
-    /// multiple public-API callers race to first-initialise the same stream.
-    fn stream_init_lock(&self, stream_id: u64) -> Rc<futures::lock::Mutex<bool>> {
-        if let Some(l) = self.stream_init_locks.borrow().get(&stream_id) {
-            return l.clone();
-        }
-        let l = Rc::new(futures::lock::Mutex::new(false));
-        self.stream_init_locks
-            .borrow_mut()
-            .insert(stream_id, l.clone());
-        l
-    }
-
     /// Lookup-only: the per-stream worker's Sender IF one is live.
-    /// Never spawns. Used by `seal_and_roll_tail` to decide between the
-    /// live-writer roll (quiesce the worker first) and the probe roll
-    /// (no writer exists, a manager-side probe seal is race-free).
+    /// Never spawns. `seal_and_roll_tail` rolls through a live worker and
+    /// probe-rolls only when there is none.
     fn existing_stream_worker(&self, stream_id: u64) -> Option<mpsc::Sender<StreamSubmitMsg>> {
         self.stream_workers
             .borrow()
@@ -3129,6 +3111,7 @@ impl StreamClient {
         // hand the worker its tunables. `Rc<StreamClientConfig>`
         // clone is O(1) ref-count bump.
         let config = self.config.clone();
+        let max_extent_size = self.max_extent_size;
         let guard = WorkerRemovalGuard {
             sc: self.self_weak.clone(),
             stream_id,
@@ -3142,6 +3125,7 @@ impl StreamClient {
                 bad_nodes,
                 failure_report_tx,
                 config,
+                max_extent_size,
                 guard,
             )
             .await;
@@ -3179,15 +3163,14 @@ impl StreamClient {
         entries.keys().copied().collect()
     }
 
-    /// Discard the cached worker and init-lock for `stream_id` so the next
-    /// append spawns a fresh worker that re-loads the tail from the manager.
+    /// Discard the cached worker for `stream_id` so the next append spawns a
+    /// fresh worker that re-loads the tail from the manager.
     /// Used after partition split: the manager sealed the old tail, but the
     /// existing worker still targets it.  Without invalidation the worker
     /// keeps appending beyond `sealed_length`, and recovery (which reads up
     /// to `sealed_length`) silently loses that data.
     pub fn invalidate_stream(&self, stream_id: u64) {
         self.stream_workers.borrow_mut().remove(&stream_id);
-        self.stream_init_locks.borrow_mut().remove(&stream_id);
     }
 
     async fn load_stream_tail(&self, stream_id: u64) -> Result<StreamTail> {
@@ -3381,188 +3364,77 @@ impl StreamClient {
         // `seal_commit`) and reused across every retry inside
         // `retry_manager_call`, so a retried roll seals the original tail
         // (idempotent), never the freshly-rolled new tail.
-        let out = self
-            .retry_manager_call("alloc_new_extent", 20, || {
-                self.alloc_new_extent_once(stream_id, seal_commit, seal_extent_id)
-            })
-            .await?;
-        // BUG-FLUSH-TIMEOUT-LEAK FIX #2: a failure-roll that sealed its old
-        // tail at commit=0 abandoned an extent on which NOT ONE byte was ever
-        // all-replica-acked (caller-ack ⊆ contiguous commit, so no VP / SST /
-        // checkpoint can reference it) — yet the extent may physically hold
-        // hundreds of MB of un-acked replica bytes (e.g. 256 MiB
-        // SST appends that timed out AFTER every EN durably wrote them). Left
-        // in place it is PERMANENTLY unreclaimable: sealed_length=0 keeps it
-        // out of all logical accounting, log-GC punches only extents it holds
-        // discards for, and row-stream `truncate` only advances past extents
-        // holding live tables. Reclaim it NOW (best-effort punch → refs-- →
-        // physical delete at refs=0). Guarded three ways: only the
-        // authoritative empty seal (`Some(0)`) qualifies, only a pinned tail
-        // (`seal_extent_id != 0`), and never the extent the manager just
-        // handed back as the current tail (the BUG2 idempotent-no-op branch).
-        if seal_commit == Some(0) && seal_extent_id != 0 && out.1.extent_id != seal_extent_id {
-            self.reclaim_abandoned_empty_tail(stream_id, seal_extent_id)
-                .await;
-        }
-        Ok(out)
+        self.retry_manager_call("alloc_new_extent", 20, || {
+            self.alloc_new_extent_once(stream_id, seal_commit, seal_extent_id)
+        })
+        .await
     }
 
-    /// BUG-FLUSH-TIMEOUT-LEAK FIX #2 — reclaim a rolled-away tail that was
-    /// sealed EMPTY (sealed_length == 0). Best-effort: any failure only delays
-    /// reclamation (WARN), never the roll itself.
-    ///
-    /// Safety argument (data-loss review — this path deletes an extent):
-    /// - We act only on the manager's AUTHORITATIVE post-seal state: the cache
-    ///   entry is invalidated and re-fetched, and we require `sealed == true`
-    ///   AND `sealed_length == 0` (the same immutable-`sealed` gate GC's
-    ///   `authoritative_sealed` trusts). If the manager's
-    ///   `already_sealed` branch preserved a PRIOR non-zero seal (the extent
-    ///   holds acked data), `sealed_length != 0` and we do nothing.
-    /// - `sealed_length == 0` under the seal invariants (SealCommit handshake
-    ///   ≥ acked; probe = min over committed members ≥ acked; note 20/22)
-    ///   means NO byte on this extent was ever acked to any caller, so no
-    ///   ValuePointer, SST TableLocation, or checkpoint can reference it —
-    ///   reads of it are impossible by construction. Punching removes only
-    ///   physically-present but logically-nonexistent bytes.
-    /// - CoW safety: `punch_holes` removes the extent from THIS stream and
-    ///   decrements `refs`; a split-shared extent (refs ≥ 2) merely drops our
-    ///   membership — the sibling keeps its reference. Physical delete happens
-    ///   only at refs == 0 via the manager's guarded delete queue.
-    /// - The worker cannot race us: the SealCommit handshake set
-    ///   `sealing = true` (appends rejected) and `ResetTail` to the fresh
-    ///   tail is sent only after `alloc_new_extent` (and this reclaim)
-    ///   returns; the manager rejects any stale-epoch writer via
-    ///   `ensure_owner_epoch`, and an in-flight ledger op (Recovery/EC) makes
-    ///   `punch_holes` refuse with Precondition (→ WARN, not retried here: the
-    ///   manager's sealed-empty sweep reclaims the extent once the op is done).
-    async fn reclaim_abandoned_empty_tail(&self, stream_id: u64, extent_id: u64) {
+    /// After a roll pinned to `extent_id` at `commit`: whether the manager
+    /// sealed it at exactly `commit`, read back from the manager (a seal
+    /// already in place is kept at its own length). An extent sealed empty is
+    /// punched out of the stream (BUG-FLUSH-TIMEOUT-LEAK FIX #2): no byte on
+    /// it was acked (acked ⊆ contiguous commit), so nothing references it,
+    /// yet it may hold up to a whole SST of un-acked replica bytes that no
+    /// GC would ever reach. Punching only drops this stream's reference; a
+    /// split-shared extent keeps its sibling's.
+    async fn settle_rolled_tail(&self, stream_id: u64, extent_id: u64, commit: u64) -> bool {
         self.invalidate_extent_cache(extent_id);
         let info = match self.get_extent_info(extent_id).await {
             Ok(i) => i,
             Err(e) => {
-                tracing::warn!(
-                    stream_id,
-                    extent_id,
-                    error = %e,
-                    "abandoned-tail reclaim: extent_info fetch failed; the manager's sealed-empty sweep reclaims it"
-                );
-                return;
+                tracing::warn!(stream_id, extent_id, error = %e, "rolled tail: extent_info fetch failed");
+                return false;
             }
         };
-        if !info.sealed || info.sealed_length != 0 {
-            // Not authoritatively sealed-empty — someone acked/sealed real
-            // data here (or the seal didn't land). Never punch it.
-            return;
+        if !info.sealed || info.sealed_length != commit {
+            tracing::error!(
+                stream_id,
+                extent_id,
+                commit,
+                sealed = info.sealed,
+                sealed_length = info.sealed_length,
+                "rolled tail is not sealed at the writer's commit"
+            );
+            return false;
         }
-        match self.punch_holes(stream_id, vec![extent_id]).await {
-            Ok(_) => {
-                // Drop the just-cached sealed-empty entry so later readers
-                // see the extent as gone, not as a stale cached record.
-                self.invalidate_extent_cache(extent_id);
-                tracing::info!(
-                    stream_id,
-                    extent_id,
-                    "reclaimed abandoned empty rolled-away tail extent (BUG-FLUSH-TIMEOUT-LEAK)"
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
+        if commit == 0 {
+            match self.punch_holes(stream_id, vec![extent_id]).await {
+                Ok(_) => {
+                    self.invalidate_extent_cache(extent_id);
+                    tracing::info!(stream_id, extent_id, "reclaimed rolled-away tail sealed empty");
+                }
+                Err(e) => tracing::warn!(
                     stream_id,
                     extent_id,
                     error = %e,
-                    "abandoned-tail reclaim: punch_holes failed; the manager's sealed-empty sweep reclaims it"
-                );
+                    "rolled tail sealed empty: punch_holes failed; the manager's sealed-empty sweep reclaims it"
+                ),
             }
         }
+        true
     }
 
-    /// Seal-and-roll the current OPEN tail of `stream_id`, safely for BOTH
-    /// caller shapes:
+    /// Seal-and-roll the current tail of `stream_id`.
     ///
-    /// **Live writer (a per-stream worker exists — the fence-drain
-    /// `MSG_ROLL_TAILS` path):** the roll MUST go through the worker. A bare
-    /// manager probe-seal behind a live worker's back freezes the manager's
-    /// `sealed_length` while the worker — whose cached tail and the ENs' local
-    /// state know nothing of the seal (seal state propagates to ENs lazily,
-    /// and the writer's cached eversion still matches the ENs') — keeps
-    /// appending to the SAME extent and keeps getting client ACKs. Every byte
-    /// acked after the seal sits above `sealed_length`: recovery's
-    /// committed-clamped replay stops at the seal (silent loss of acked
-    /// writes), and any checkpoint/SST that lands in or references the ghost
-    /// region wedges a CoW split child with
-    /// `stale_vp_offset_past_sealed_length` (the chaos acked-write-loss family, reproduced by
-    /// `system_roll_tails_live_writer`). So: SealCommit handshake (quiesce →
-    /// the worker's exact all-replica-acked commit; freezes the doomed tail
-    /// against new appends), authoritative seal+alloc PINNED to that tail
-    /// (note 20/32a idempotent-roll rules), then `ResetTail` so the writer
-    /// resumes on the fresh extent — the same mechanics as the append-failure
-    /// roll.
-    ///
-    /// **No live writer (WAL self-heal A4 during recovery, pre-worker):**
-    /// manager probe (seal-over-reachable) + fresh tail. Race-free because
-    /// there is no writer to race: `min`-over-reachable ≥ acked under
-    /// all-replica-ACK, and the fresh tail is picked up by
-    /// `ensure_tail_initialised` when the worker later spawns (the old tail
-    /// now reports sealed → alloc fresh, the standard path).
+    /// With a live worker the roll goes through it (`RollTail`): only the
+    /// worker knows its acked commit, and a manager probe-seal behind its
+    /// back freezes `sealed_length` while the worker keeps appending and
+    /// acking past it on the same extent, because ENs learn seals lazily
+    /// (`system_roll_tails_live_writer`). With no worker (WAL self-heal
+    /// before the worker spawns) a manager probe roll races no writer.
     pub async fn seal_and_roll_tail(&self, stream_id: u64) -> Result<()> {
-        if let Some(tx) = self.existing_stream_worker(stream_id) {
-            let (seal_commit, seal_eid) = self.seal_commit_watermark(stream_id, &tx).await?;
-            if seal_eid != 0 {
-                // If alloc fails here the worker is left `sealing = true`;
-                // that is self-healing: the next append soft-errors and the
-                // public-API retry path escalates to its own
-                // SealCommit+alloc+ResetTail roll (and the fence-drain sweep
-                // retries on its cooldown).
-                let (_, new_ext) = self
-                    .alloc_new_extent(stream_id, Some(seal_commit), seal_eid)
-                    .await?;
-                let new_tail = self.build_stream_tail(new_ext).await?;
-                let mut tx_clone = tx.clone();
-                tx_clone
-                    .send(StreamSubmitMsg::ResetTail { tail: new_tail })
-                    .await
-                    .map_err(|_| anyhow!("stream {stream_id} worker gone mid-roll"))?;
-                return Ok(());
-            }
-            // Worker exists but never initialised a tail (seal_eid == 0):
-            // nothing acked through it — fall through to the probe roll.
-            // (SealCommit left it `sealing = true`; the first append's
-            // ResetTail onto the fresh tail clears the flag.)
+        if let Some(mut tx) = self.existing_stream_worker(stream_id) {
+            let (resp, rx) = oneshot::channel();
+            tx.send(StreamSubmitMsg::RollTail { resp })
+                .await
+                .map_err(|_| anyhow!("stream {stream_id} worker gone before the roll"))?;
+            return rx
+                .await
+                .map_err(|_| anyhow!("stream {stream_id} worker dropped the roll"))?;
         }
-        // None seal_commit (probe) → seal_extent_id=0 (no specific target).
         self.alloc_new_extent(stream_id, None, 0).await?;
         Ok(())
-    }
-
-    /// SealCommit handshake — ask the per-stream worker for its TRUE
-    /// all-replica-acked commit on the current tail, captured at a QUIESCED
-    /// point (the worker drains every in-flight append first). This is the
-    /// ONLY safe source for the failover seal length: a value tracked in the
-    /// public API always lags the worker's `state.commit` and races concurrent
-    /// out-of-order appends + tail rolls (→ phantom seal or acked-data
-    /// truncation). The drain is bounded by each append's size-scaled
-    /// deadline (capped), so it cannot hang. Returns the commit (may be
-    /// 0 for a tail where nothing was ever all-acked); the caller passes it to
-    /// `alloc_new_extent(.., Some(commit))` so the manager seals
-    /// at EXACTLY this value without probing.
-    /// Returns `(commit, tail_extent_id)` — `tail_extent_id` is the extent the
-    /// drained `commit` belongs to (BUG2-IDEMPOTENT-ROLL). Pass it on to
-    /// `alloc_new_extent` as `seal_extent_id` so a retried roll seals THAT
-    /// extent (idempotent), not the freshly-rolled tail.
-    async fn seal_commit_watermark(
-        &self,
-        stream_id: u64,
-        tx: &mpsc::Sender<StreamSubmitMsg>,
-    ) -> Result<(u64, u64)> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-        let mut tx_clone = tx.clone();
-        tx_clone
-            .send(StreamSubmitMsg::SealCommit { resp: resp_tx })
-            .await
-            .map_err(|_| anyhow!("stream {stream_id} worker gone before SealCommit"))?;
-        resp_rx
-            .await
-            .map_err(|_| anyhow!("stream {stream_id} worker dropped SealCommit resp"))
     }
 
     /// Core append implementation.  Thin wrapper that wraps a single Bytes
@@ -3571,358 +3443,41 @@ impl StreamClient {
         self.append_payload_segments(stream_id, vec![payload.into()], None).await
     }
 
-    /// R4 4.3 public-API retry loop.  The worker is a stateful single-op
-    /// executor: it leases offsets, fires 3 replicas, and acks/rewinds on
-    /// completion.  Retries (NotFound, soft errors, extent-full) live here.
-    ///
-    /// Steps per loop iteration:
-    ///   1. Send Append msg to worker (parks on bounded channel under overload).
-    ///   2. Await ack_rx.
-    ///   3a. Ok  → if result.end >= max_extent_size, alloc + ResetTail;
-    ///             return the AppendResult.
-    ///   3b. Err "not found on replica" → alloc + ResetTail; retry.
-    ///   3c. Err "LockedByOther" → return immediately (PS should self-evict).
-    ///   3d. Err soft (retry ≤ 2) → sleep 100ms, reload tail, ResetTail; retry.
-    ///   3e. Err hard → alloc + ResetTail; retry.
-    ///
-    /// Invariant: a `ResetTail` that moves the worker to a DIFFERENT extent
-    /// must follow a `SealCommit` drain, so no append is in flight across it.
-    /// The soft-error reload is the exception and is backstopped in
-    /// `apply_completion`; see stream CLAUDE.md note 36.
-    /// the new extent.
-    ///
-    /// An error after the payload was handed to the worker carries
-    /// `APPEND_OUTCOME_UNKNOWN`.
+    /// Hand the append to the stream's worker and wait for its answer. No
+    /// retry here or in the worker: a failure is answered as the worker
+    /// settled it — not applied, or `APPEND_OUTCOME_UNKNOWN`, or
+    /// `LockedByOther` — and the caller decides whether to try again.
     async fn append_payload_segments(
         &self,
         stream_id: u64,
         segments: Vec<autumn_transport::RegBytes>,
         crc: Option<u32>,
     ) -> Result<AppendResult> {
-        let sent = std::cell::Cell::new(false);
-        self.append_payload_attempts(stream_id, segments, crc, &sent)
+        let started = Instant::now();
+        let mut tx = self.stream_worker_sender(stream_id);
+        let (ack_tx, ack_rx) = oneshot::channel();
+        tx.send(StreamSubmitMsg::Append {
+            payload_parts: segments,
+            payload_crc: crc,
+            owner_epoch: self.owner_epoch,
+            ack_tx,
+        })
+        .await
+        .map_err(|_| anyhow!("stream {stream_id} worker gone; append not sent"))?;
+        let result = ack_rx
             .await
-            .map_err(|e| {
-                if !sent.get() {
-                    return e;
-                }
-                // The original message stays first: callers match on it.
-                let outer = e.to_string();
-                e.context(format!("{outer} ({APPEND_OUTCOME_UNKNOWN})"))
-            })
+            .map_err(|_| anyhow!("stream {stream_id} worker dropped the append ({APPEND_OUTCOME_UNKNOWN})"))??;
+        let elapsed = started.elapsed();
+        self.append_metrics
+            .record(&self.owner_key, Duration::ZERO, Duration::ZERO, elapsed, elapsed, 0);
+        Ok(result)
     }
 
-    async fn append_payload_attempts(
-        &self,
-        stream_id: u64,
-        segments: Vec<autumn_transport::RegBytes>,
-        crc: Option<u32>,
-        sent: &std::cell::Cell<bool>,
-    ) -> Result<AppendResult> {
-        let payload_len_u32: u32 = segments.iter().map(|s| s.len() as u32).sum();
-        let payload_len: usize = payload_len_u32 as usize;
-        let append_started_at = Instant::now();
-
-        let tx = self.stream_worker_sender(stream_id);
-
-        // First-use tail init (serialised per stream).
-        self.ensure_tail_initialised(stream_id, &tx).await?;
-
-        let mut retry = 0usize;
-        let mut alloc_count = 0u32;
-        const MAX_ALLOC_PER_APPEND: u32 = 3;
-        let mut fanout_elapsed = Duration::default();
-        let lock_wait_total = Duration::default();
-        let extent_lookup_elapsed = Duration::default();
-
-        loop {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            let msg = StreamSubmitMsg::Append {
-                payload_parts: segments.clone(),
-                payload_crc: crc,
-                owner_epoch: self.owner_epoch,
-                ack_tx,
-            };
-
-            let fanout_started_at = Instant::now();
-            {
-                let mut tx_clone = tx.clone();
-                tx_clone
-                    .send(msg)
-                    .await
-                    .map_err(|_| anyhow!("stream {stream_id} worker gone"))?;
-                sent.set(true);
-            }
-            let ack = ack_rx
-                .await
-                .map_err(|_| anyhow!("stream {stream_id} worker dropped ack"))?;
-            fanout_elapsed += fanout_started_at.elapsed();
-
-            match ack {
-                Ok(result) => {
-                    let total_elapsed = append_started_at.elapsed();
-                    tracing::debug!(
-                        stream_id,
-                        payload_len,
-                        fanout_ms = fanout_elapsed.as_secs_f64() * 1000.0,
-                        total_ms = total_elapsed.as_secs_f64() * 1000.0,
-                        retry,
-                        "append_payload"
-                    );
-                    self.append_metrics.record(
-                        &self.owner_key,
-                        lock_wait_total,
-                        extent_lookup_elapsed,
-                        fanout_elapsed,
-                        total_elapsed,
-                        retry as u64,
-                    );
-
-                    if result.end >= self.max_extent_size {
-                        alloc_count += 1;
-                        if alloc_count <= MAX_ALLOC_PER_APPEND {
-                            // Preemptive roll on a SUCCESSFUL cap-hitting append.
-                            //
-                            // QUIESCE FIRST, like every other roller. This used
-                            // to seal at `result.end` — this append's acked end —
-                            // on the theory that later-leased appends are beyond
-                            // it and get re-driven onto the new tail. Neither
-                            // half held, because the partition server pipelines
-                            // up to eight Phase-2 appends on one stream:
-                            //
-                            //   * an append leased behind this one can COMPLETE
-                            //     before the `ResetTail` lands. `ack` has no cap
-                            //     awareness, so it advances the contiguous prefix
-                            //     and acks that caller Ok — at an offset past the
-                            //     seal this roll is about to take. Those bytes
-                            //     are acked and then discarded: WAL replay clamps
-                            //     to `sealed_length`, so they are invisible on
-                            //     recovery. Silent loss of acked data, which is
-                            //     the one thing notes 20/22/25a exist to prevent.
-                            //   * an append still IN FLIGHT at the reset is not
-                            //     re-driven by anything. It completes afterwards
-                            //     against the fresh extent's state, where
-                            //     `commit` is 0, and parks its caller forever
-                            //     (see `apply_completion`'s stale-extent arm).
-                            //
-                            // The SealCommit handshake closes both: it drains
-                            // `inflight`, so the commit it reports covers every
-                            // completed append and none is stranded, and it sets
-                            // `sealing` so appends arriving during the roll are
-                            // bounced onto the fresh tail instead of landing past
-                            // the seal. Cost is one pipeline drain per 16 GiB per
-                            // stream.
-                            // A failure after the handshake leaves the worker
-                            // frozen (`sealing = true`) with no tail to move to.
-                            // It self-heals — the next append soft-errors twice
-                            // and the hard path runs its own seal-and-roll — but
-                            // silently, so say it happened.
-                            match self.seal_commit_watermark(stream_id, &tx).await {
-                                Ok((seal_commit, seal_eid)) => {
-                                    match self
-                                        .alloc_new_extent(stream_id, Some(seal_commit), seal_eid)
-                                        .await
-                                    {
-                                        Ok((_, new_ext)) => {
-                                            match self.build_stream_tail(new_ext).await {
-                                                Ok(new_tail) => {
-                                                    let mut tx_clone = tx.clone();
-                                                    let _ = tx_clone
-                                                        .send(StreamSubmitMsg::ResetTail {
-                                                            tail: new_tail,
-                                                        })
-                                                        .await;
-                                                }
-                                                Err(e) => tracing::warn!(
-                                                    stream_id, error = %e,
-                                                    "preemptive roll: sealed but could not build \
-                                                     the new tail; the next append re-rolls",
-                                                ),
-                                            }
-                                        }
-                                        Err(e) => tracing::warn!(
-                                            stream_id, error = %e,
-                                            "preemptive roll: sealed but could not allocate a new \
-                                             extent; the next append re-rolls",
-                                        ),
-                                    }
-                                }
-                                Err(e) => tracing::warn!(
-                                    stream_id, error = %e,
-                                    "preemptive roll: could not quiesce the worker; the tail stays \
-                                     past its cap until the next append rolls it",
-                                ),
-                            }
-                        }
-                    }
-
-                    return Ok(AppendResult {
-                        extent_id: result.extent_id,
-                        offset: result.offset,
-                        end: result.end,
-                    });
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let is_not_found = msg.contains("not found on replica");
-                    let is_locked = msg.contains("LockedByOther");
-
-                    if is_locked {
-                        return Err(e);
-                    }
-
-                    // "no tail set" means this worker never ran its init, so it
-                    // still holds the `lease_cursor = 0` it was born with. The
-                    // soft path below would reload the tail and retry, and the
-                    // retry would lease at zero — `header.commit = 0` against a
-                    // live extent, which every replica honours by truncating.
-                    // That is how three replicas each dropped 1.7 GiB.
-                    //
-                    // It is also unreachable by design: every append path calls
-                    // `ensure_tail_initialised` first. So fail LOUDLY instead of
-                    // papering over it — the caller re-enters and re-initialises
-                    // (a partition server reopens the partition: the error comes
-                    // back marked `APPEND_OUTCOME_UNKNOWN`), and a future lifecycle
-                    // bug surfaces as an error instead of as silent data loss.
-                    if msg.contains("no tail set") {
-                        // Clear the init flag on the way out, or this is not a
-                        // fail-fast — it is a permanent one. Re-entry reaches the
-                        // SAME worker, and `ensure_tail_initialised` would see the
-                        // flag still set and return without sending `ResetTail`,
-                        // so every later append on this stream fails too, until a
-                        // split or a restart. Dropping the flag makes the next
-                        // call re-run the init that was skipped.
-                        self.stream_init_locks.borrow_mut().remove(&stream_id);
-                        return Err(e.context(
-                            "worker had no tail: refusing to retry, because the \
-                             retry would lease from offset 0 and truncate the tail",
-                        ));
-                    }
-
-                    retry += 1;
-                    if is_not_found {
-                        alloc_count += 1;
-                        if alloc_count > MAX_ALLOC_PER_APPEND {
-                            return Err(anyhow!(
-                                "too many extent allocations ({alloc_count}) for single append, giving up"
-                            ));
-                        }
-                        // SealCommit handshake: seal the failed tail at the
-                        // worker's TRUE drained commit (no probe → no phantom).
-                        // BUG2-IDEMPOTENT-ROLL: pin the seal to the tail the
-                        // commit was captured for, so a retried roll is idempotent.
-                        let (seal_commit, seal_eid) =
-                            self.seal_commit_watermark(stream_id, &tx).await?;
-                        let (_, new_ext) = self
-                            .alloc_new_extent(stream_id, Some(seal_commit), seal_eid)
-                            .await?;
-                        let new_tail = self.build_stream_tail(new_ext).await?;
-                        let mut tx_clone = tx.clone();
-                        tx_clone
-                            .send(StreamSubmitMsg::ResetTail { tail: new_tail })
-                            .await
-                            .map_err(|_| anyhow!("worker gone mid-retry"))?;
-                        continue;
-                    }
-
-                    if retry <= 2 {
-                        tracing::warn!(stream_id, retry, error = %e, "append soft-error, retrying");
-                        compio::time::sleep(Duration::from_millis(100)).await;
-                        let fresh = self.load_stream_tail(stream_id).await?;
-                        if fresh.extent.sealed {
-                            alloc_count += 1;
-                            if alloc_count > MAX_ALLOC_PER_APPEND {
-                                return Err(anyhow!(
-                                    "too many extent allocations ({alloc_count}) for single append, giving up"
-                                ));
-                            }
-                            // BUG2-IDEMPOTENT-ROLL: pin seal to the captured tail.
-                            let (seal_commit, seal_eid) =
-                                self.seal_commit_watermark(stream_id, &tx).await?;
-                            let (_, new_ext) = self
-                                .alloc_new_extent(stream_id, Some(seal_commit), seal_eid)
-                                .await?;
-                            let new_tail = self.build_stream_tail(new_ext).await?;
-                            let mut tx_clone = tx.clone();
-                            tx_clone
-                                .send(StreamSubmitMsg::ResetTail { tail: new_tail })
-                                .await
-                                .map_err(|_| anyhow!("worker gone mid-retry"))?;
-                        } else {
-                            // Open tail reload. Hand the freshly-loaded tail to
-                            // the worker; the worker's `ResetTail` handler
-                            // decides whether to ZERO `state.commit`:
-                            //   - SAME extent (the common soft-error case — a
-                            //     transient replica failure that did NOT change
-                            //     the tail) → PRESERVE the worker's commit (the
-                            //     authoritative all-replica-acked prefix), only
-                            //     refresh replica addrs. BUG#2 (seed=8): zeroing
-                            //     it here let a later `seal_commit_watermark`
-                            //     report commit=0 and seal the live tail at
-                            //     sealed_length=0, orphaning acked VP/SST data
-                            //     (split child then can't open:
-                            //     stale_vp_offset_past_sealed_length).
-                            //   - DIFFERENT extent (a genuine roll to a fresh,
-                            //     empty open extent) → reset to 0 (correct).
-                            // Putting the same-vs-different decision in the
-                            // worker is load-bearing: only the worker knows its
-                            // current cached tail extent_id (the public API does
-                            // not), so it is the one place that can tell a
-                            // transient failure on the same tail apart from a
-                            // real tail change.
-                            let mut tx_clone = tx.clone();
-                            tx_clone
-                                .send(StreamSubmitMsg::ResetTail { tail: fresh })
-                                .await
-                                .map_err(|_| anyhow!("worker gone mid-retry"))?;
-                        }
-                        continue;
-                    }
-
-                    alloc_count += 1;
-                    if alloc_count > MAX_ALLOC_PER_APPEND {
-                        return Err(anyhow!(
-                            "too many extent allocations ({alloc_count}) for single append, giving up: {e}"
-                        ));
-                    }
-                    // BUG2-IDEMPOTENT-ROLL: pin seal to the captured tail.
-                    let (seal_commit, seal_eid) =
-                        self.seal_commit_watermark(stream_id, &tx).await?;
-                    let (_, new_ext) = self
-                        .alloc_new_extent(stream_id, Some(seal_commit), seal_eid)
-                        .await
-                        .map_err(|alloc_err| {
-                            alloc_err
-                                .context(format!("alloc_new_extent failed after append error: {e}"))
-                        })?;
-                    let new_tail = self.build_stream_tail(new_ext).await?;
-                    let mut tx_clone = tx.clone();
-                    tx_clone
-                        .send(StreamSubmitMsg::ResetTail { tail: new_tail })
-                        .await
-                        .map_err(|_| anyhow!("worker gone mid-retry"))?;
-                    retry = 0;
-                    continue;
-                }
-            }
-        }
-    }
-
-    /// First-use tail initialisation for a stream.  Serialised by a per-
-    /// stream mutex so concurrent first-callers don't each RPC the
-    /// manager.  The first caller loads the tail + queries commit_length
-    /// and sends `ResetTail` + `SeedCursor` to the worker; subsequent
-    /// callers observe `*guard == true` and skip.
-    async fn ensure_tail_initialised(
-        &self,
-        stream_id: u64,
-        tx: &mpsc::Sender<StreamSubmitMsg>,
-    ) -> Result<()> {
-        let lock = self.stream_init_lock(stream_id);
-        let mut guard = lock.lock().await;
-        if *guard {
-            return Ok(());
-        }
+    /// The tail a new writer appends to, with its committed length. If the
+    /// manager's tail is sealed (inherited after a split or a takeover) a
+    /// fresh extent is allocated: waiting for an append to discover the seal
+    /// wedges descendant compaction (note 14).
+    async fn load_tail_for_writer(&self, stream_id: u64) -> Result<(StreamTail, u64)> {
         let tail = self.load_stream_tail(stream_id).await?;
         let (tail, commit_val) = if tail.extent.sealed {
             // First-use / new-owner init: the inherited tail is already sealed,
@@ -3977,19 +3532,7 @@ impl StreamClient {
                 }
             }
         };
-        let mut tx_clone = tx.clone();
-        tx_clone
-            .send(StreamSubmitMsg::ResetTail { tail })
-            .await
-            .map_err(|_| anyhow!("worker gone before init"))?;
-        if commit_val > 0 {
-            tx_clone
-                .send(StreamSubmitMsg::SeedCursor { cursor: commit_val })
-                .await
-                .map_err(|_| anyhow!("worker gone before init"))?;
-        }
-        *guard = true;
-        Ok(())
+        Ok((tail, commit_val))
     }
 
     /// Query commit length from all replicas (min). Called on first append
@@ -4005,7 +3548,7 @@ impl StreamClient {
     /// excludes a member (→ keeps un-acked data). We require every replica
     /// to respond and take the min over all of them; on any miss we return
     /// `Err` so the caller refuses to seed a cursor (NEVER seed a subset
-    /// min — see `ensure_tail_initialised`). A permanently-dead replica is
+    /// min — see `load_tail_for_writer`). A permanently-dead replica is
     /// reconfigured out of the set by the manager seal + operator
     /// fence/recovery lifecycle, after which all remaining members respond.
     async fn current_commit(&self, tail: &StreamTail) -> Result<u64> {
@@ -6556,100 +6099,6 @@ mod pipeline_tests {
         assert!(state.pending_acks.is_empty());
     }
 
-    /// An append that completes AFTER the tail rolled beneath it must fail its
-    /// caller, not be filed against the new extent's prefix.
-    ///
-    /// This is the live wedge. The preemptive roll fires from a successful ack
-    /// without quiescing the worker, so appends already in flight on the old
-    /// extent complete afterwards. `reset_for_new_extent` has set `commit = 0`,
-    /// so such a completion's 16 GiB-scale offset can never join the new
-    /// extent's contiguous prefix: it sits in `pending_acks` holding its
-    /// caller's oneshot, nothing ever removes it, and the partition server's
-    /// Phase 2 — an unbounded `ack_rx.await` — never returns. The partition
-    /// then stops answering anything, indefinitely, past every downstream
-    /// deadline, with the extent nodes idle.
-    ///
-    /// Ablation: drop the stale-extent arm at the top of `apply_completion`
-    /// (or call `state.ack` directly here) and the receiver below stays empty
-    /// forever while `pending_acks` holds one entry.
-    #[test]
-    fn a_completion_from_a_rolled_away_extent_fails_its_caller() {
-        let tail = |eid: u64| StreamTail {
-            extent: ExtentInfo {
-                extent_id: eid,
-                ..Default::default()
-            },
-            replica_addrs: vec!["a".to_string()],
-            replica_node_ids: vec![1],
-        };
-        let ok_frame = |offset: u64, end: u64| {
-            autumn_rpc::Frame::response(
-                0,
-                MSG_APPEND,
-                AppendResp {
-                    code: CODE_OK,
-                    offset,
-                    end,
-                }
-                .encode(),
-            )
-        };
-
-        let mut state = test_state();
-        state.apply_reset_tail(tail(7));
-
-        // Two appends in flight on extent 7, the second beyond the cap.
-        let (o_a, e_a) = state.lease(300);
-        let (o_b, e_b) = state.lease(300);
-        assert_eq!(state.in_flight, 2);
-
-        // A completes and acks; the cap-hitting roll then moves the tail to a
-        // FRESH extent without draining B.
-        state.ack(o_a, e_a, None);
-        state.apply_reset_tail(tail(8));
-        assert_eq!(state.commit, 0, "a fresh extent starts at zero");
-        assert_eq!(state.in_flight, 0, "the reset forgot the in-flight lease");
-
-        // B now completes — on extent 7, which is no longer the tail.
-        let (tx_b, mut rx_b) = oneshot::channel::<Result<AppendResult>>();
-        apply_completion(
-            &mut state,
-            InflightResult {
-                offset: o_b,
-                end: e_b,
-                extent_id: 7,
-                frames: vec![Ok(ok_frame(o_b, e_b))],
-                replica_node_ids: vec![1],
-                ack_tx: tx_b,
-                timing: AppendTiming { inflight_at_launch: 0, first_ns: 0, all_ns: 0 },
-            },
-        );
-
-        let got = rx_b
-            .try_recv()
-            .expect("the caller's sender must not be held")
-            .expect("the caller must be answered, not parked");
-        assert!(
-            got.is_err(),
-            "bytes past the old extent's seal must not ack as success"
-        );
-        assert!(
-            state.pending_acks.is_empty(),
-            "a stale completion must not be filed against the new extent's \
-             prefix — that entry is what holds the caller forever"
-        );
-        assert_eq!(state.commit, 0, "and it must not move the new prefix");
-        // ...and it must not have gone through the failure path, which also
-        // sends Err and leaves `pending_acks` empty — that one would poison the
-        // FRESH extent for the old one's completion.
-        assert!(!state.poisoned, "a stale completion must not poison the new tail");
-        assert_eq!(
-            state.failure_floor,
-            u64::MAX,
-            "a stale completion must not lower the new extent's failure floor"
-        );
-    }
-
     fn test_state() -> StreamAppendState {
         StreamAppendState::new(
             Rc::new(RefCell::new(HashMap::new())),
@@ -6702,154 +6151,76 @@ mod pipeline_tests {
         assert!(rx1.try_recv().unwrap().unwrap().is_ok());
     }
 
+    fn held(rx: &mut oneshot::Receiver<Result<AppendResult>>) -> bool {
+        rx.try_recv().expect("sender alive").is_none()
+    }
+
     /// ENOSPC-1 P1 (the seal-chop bug): a completion ABOVE a failed lease
-    /// must be FAILED to the caller — pre-fix it acked Ok while `commit`
-    /// (the seal watermark) stayed below it, so the roll's seal discarded
-    /// an acked range. Covers both orders: completion-then-failure
-    /// (pending drained) and failure-then-completion (floor check).
+    /// must never be acked — the roll seals at `commit`, below it. It waits in
+    /// `failed` for the roll to answer it. Both orders, and a range below the
+    /// hole still acks.
     #[test]
-    fn completion_above_failed_lease_is_failed_not_acked() {
-        // Order 1: B completes first, then A fails -> B's pending ack
-        // must drain as Err.
+    fn completion_above_failed_lease_is_held_not_acked() {
+        // B completes first, then A fails: B's pending ack moves to `failed`.
         let mut state = test_state();
-        let (a_off, a_end) = state.lease(100); // 0..100   (A)
-        let (b_off, b_end) = state.lease(100); // 100..200 (B)
-        let _ = state.lease(50); // 200..250 keeps A's rewind path off
+        let (a_off, _) = state.lease(100);
+        let (b_off, b_end) = state.lease(100);
         let (mut rx_b, p_b) = ack_payload(b_off, b_end);
         state.ack(b_off, b_end, p_b);
-        assert!(rx_b.try_recv().unwrap().is_none(), "B acked early");
-        state.rewind_or_poison(a_off, a_end - a_off); // A fails (hole)
-        assert!(state.poisoned);
-        let b = rx_b.try_recv().unwrap().expect("B must be resolved");
-        assert!(
-            b.is_err(),
-            "B acked Ok above a hole (would be seal-chopped)"
-        );
+        state.fail_lease(a_off, None, "replica 0 rpc error".to_string());
+        assert!(held(&mut rx_b), "B acked above a hole (would be seal-chopped)");
+        assert_eq!(state.failed.len(), 1, "B waits for the roll");
         assert_eq!(state.commit, 0, "commit must not cover the hole");
+        assert!(state.has_unsettled_failure());
 
-        // Order 2: A fails first, then B completes -> floor check fails B.
+        // A fails first, then B completes: the floor holds B back.
+        let mut state = test_state();
+        let (a_off, _) = state.lease(100);
+        let (b_off, b_end) = state.lease(100);
+        state.fail_lease(a_off, None, "replica 0 rpc error".to_string());
+        let (mut rx_b, p_b) = ack_payload(b_off, b_end);
+        state.ack(b_off, b_end, p_b);
+        assert!(held(&mut rx_b), "late completion above the hole acked");
+        assert_eq!(state.failed.len(), 1);
+
+        // Below the hole still acks; the first cause is kept.
         let mut state = test_state();
         let (a_off, a_end) = state.lease(100);
-        let (b_off, b_end) = state.lease(100);
-        let _ = state.lease(50);
-        state.rewind_or_poison(a_off, a_end - a_off);
-        let (mut rx_b, p_b) = ack_payload(b_off, b_end);
-        state.ack(b_off, b_end, p_b);
-        let b = rx_b.try_recv().unwrap().expect("B must be resolved");
-        assert!(b.is_err(), "late completion above the hole acked Ok");
-
-        // Ranges BELOW the hole still ack normally.
-        let mut state = test_state();
-        let (a_off, a_end) = state.lease(100); // 0..100
-        let (b_off, b_end) = state.lease(100); // 100..200 - will fail
-        let (c_off, c_end) = state.lease(100); // 200..300
-        state.rewind_or_poison(b_off, b_end - b_off); // poison via gap
+        let (b_off, _) = state.lease(100);
+        let (c_off, c_end) = state.lease(100);
+        let (tx_b, mut rx_b) = oneshot::channel();
+        state.fail_lease(b_off, Some(tx_b), "first".to_string());
         let (mut rx_c, p_c) = ack_payload(c_off, c_end);
         state.ack(c_off, c_end, p_c);
-        assert!(rx_c.try_recv().unwrap().unwrap().is_err(), "C above hole");
         let (mut rx_a, p_a) = ack_payload(a_off, a_end);
         state.ack(a_off, a_end, p_a);
-        assert!(
-            rx_a.try_recv().unwrap().unwrap().is_ok(),
-            "A below the hole must still ack"
-        );
+        assert!(rx_a.try_recv().unwrap().unwrap().is_ok(), "A below the hole must ack");
+        assert!(held(&mut rx_b) && held(&mut rx_c), "B and C wait for the roll");
         assert_eq!(state.commit, 100, "commit advances up to the hole only");
+        state.fail_lease(a_off, None, "second".to_string());
+        assert_eq!(state.failure_cause.as_deref(), Some("first"));
     }
 
+    /// A roll that did not help makes the next one wait: 100 ms, doubling to
+    /// 2 s. An ack on the new extent clears it.
     #[test]
-    fn rewind_on_error_most_recent() {
-        let mut state = StreamAppendState::new(
-            Rc::new(RefCell::new(HashMap::new())),
-            mpsc::channel::<FailureReport>(1).0,
-            Duration::from_secs(30),
-        );
-        let (o0, _e0) = state.lease(100);
-        let (o1, _e1) = state.lease(200);
-        assert_eq!(state.lease_cursor, 300);
-        assert_eq!(state.in_flight, 2);
+    fn back_off_doubles_to_the_cap_and_an_ack_clears_it() {
+        let mut state = test_state();
+        let mut seen = Vec::new();
+        for _ in 0..7 {
+            state.back_off();
+            seen.push(state.retry_delay.as_millis());
+        }
+        assert_eq!(seen, [100, 200, 400, 800, 1600, 2000, 2000]);
+        assert!(state.blocked_until.is_some());
 
-        state.rewind_or_poison(o1, 200);
-        assert_eq!(state.lease_cursor, 100);
-        assert_eq!(state.in_flight, 1);
-        assert!(!state.poisoned);
-
-        let (o2, e2) = state.lease(50);
-        assert_eq!(o2, 100);
-        assert_eq!(e2, 150);
-
-        let _ = o0;
-    }
-
-    #[test]
-    fn poison_on_error_mid_sequence() {
-        let mut state = StreamAppendState::new(
-            Rc::new(RefCell::new(HashMap::new())),
-            mpsc::channel::<FailureReport>(1).0,
-            Duration::from_secs(30),
-        );
-        let (o0, _) = state.lease(100);
-        let (_, _) = state.lease(200);
-        assert_eq!(state.in_flight, 2);
-
-        state.rewind_or_poison(o0, 100);
-        assert!(state.poisoned);
-        assert_eq!(state.lease_cursor, 300);
-        assert_eq!(state.in_flight, 1);
-    }
-
-    /// BUG#2 (seed=8) regression: a soft-error tail reload onto the SAME open
-    /// extent must preserve the worker's append-progress state; only a roll to
-    /// a DIFFERENT extent resets it. Zeroing `commit` on a same-extent reload
-    /// let a later `seal_commit_watermark` report commit=0 and seal the live
-    /// tail at sealed_length=0, orphaning acked VP/SST data (split child then
-    /// un-openable: stale_vp_offset_past_sealed_length).
-    #[test]
-    fn reset_tail_same_extent_preserves_commit_and_poison() {
-        let mut state = StreamAppendState::new(
-            Rc::new(RefCell::new(HashMap::new())),
-            mpsc::channel::<FailureReport>(1).0,
-            Duration::from_secs(30),
-        );
-        let tail = |eid: u64| StreamTail {
-            extent: ExtentInfo {
-                extent_id: eid,
-                ..Default::default()
-            },
-            replica_addrs: vec!["a".to_string()],
-            replica_node_ids: vec![1],
-        };
-
-        // Worker on extent 18 with acked data + a marked hole + sealing freeze.
-        state.apply_reset_tail(tail(18));
-        state.commit = 8_657_884;
-        state.lease_cursor = 8_657_884;
-        state.poisoned = true;
-        state.sealing = true;
-
-        // Same-extent reload (transient replica failure) → preserve everything.
-        state.apply_reset_tail(tail(18));
-        assert_eq!(
-            state.commit, 8_657_884,
-            "same-extent reload must preserve commit (the all-replica-acked prefix)"
-        );
-        assert_eq!(state.lease_cursor, 8_657_884);
-        assert!(
-            state.poisoned,
-            "same-extent reload must preserve the hole marker"
-        );
-        assert!(
-            state.sealing,
-            "same-extent reload must preserve the sealing freeze"
-        );
-        assert_eq!(state.tail.as_ref().unwrap().extent.extent_id, 18);
-
-        // Genuine roll to a DIFFERENT (fresh, empty) extent → full reset.
-        state.apply_reset_tail(tail(30));
-        assert_eq!(state.commit, 0, "new extent must reset commit to 0");
-        assert_eq!(state.lease_cursor, 0);
-        assert!(!state.poisoned);
-        assert!(!state.sealing);
-        assert_eq!(state.tail.as_ref().unwrap().extent.extent_id, 30);
+        state.unproven = true;
+        let (o, e) = state.lease(10);
+        state.ack(o, e, None);
+        assert_eq!(state.retry_delay, Duration::ZERO, "an ack ends the backoff");
+        assert!(!state.unproven, "the extent has proven itself");
+        state.back_off();
+        assert_eq!(state.retry_delay.as_millis(), 100, "and the next one starts over");
     }
 }
 
@@ -7501,7 +6872,8 @@ mod worker_lifecycle_tests {
     /// the next append spawns a replacement, and only then does the old
     /// worker finish draining and drop its guard. Removing by key alone
     /// deletes the replacement, so the append after that finds no worker and
-    /// spawns a THIRD one — which starts with `tail = None`.
+    /// spawns a THIRD one while the second still has callers: two workers
+    /// leasing one tail from independent cursors.
     ///
     /// Ablation: drop the generation check in `WorkerRemovalGuard::drop` and
     /// the successor is gone here.
@@ -7529,13 +6901,6 @@ mod worker_lifecycle_tests {
         sc.stream_workers
             .borrow_mut()
             .insert(stream_id, (gen_new, tx_new));
-        // ...and it completes its own init
-        {
-            let lock = sc.stream_init_lock(stream_id);
-            let mut g = lock.try_lock().expect("uncontended");
-            *g = true;
-        }
-
         // the old worker finally drains and exits
         drop(old_guard);
 
@@ -7548,134 +6913,7 @@ mod worker_lifecycle_tests {
             still_there,
             Some(gen_new),
             "the exiting worker removed its live replacement; the next append \
-             will spawn a third worker with no tail and no seeded commit"
-        );
-        // And the flag clear must stay BEHIND the generation check. Clearing
-        // it unconditionally passes every other assertion here while making
-        // the LIVE successor re-initialise underneath itself — two workers
-        // leasing the same extent from independent cursors, which is worse
-        // than the bug being fixed.
-        let successor_still_seeded = {
-            let lock = sc.stream_init_lock(stream_id);
-            let g = lock.try_lock().expect("uncontended");
-            *g
-        };
-        assert!(
-            successor_still_seeded,
-            "a stale worker's guard cleared the LIVE successor's init flag"
-        );
-    }
-
-    /// The "tail is initialised" flag must not outlive the worker it
-    /// initialised.
-    ///
-    /// `ensure_tail_initialised` is what loads the tail and seeds the cursor
-    /// from `current_commit`. A flag left set makes the next worker skip all
-    /// of it and keep `tail = None` — and a worker with no tail reads the
-    /// first `ResetTail` onto the CURRENT tail as a roll to a fresh extent,
-    /// zeroing `commit` on an extent that holds real data.
-    ///
-    /// Ablation: stop clearing `stream_init_locks` in the guard and the flag
-    /// below stays `true`.
-    #[compio::test]
-    async fn a_worker_that_exits_clears_the_tail_initialised_flag() {
-        let sc = client();
-        let stream_id = 37;
-
-        let (tx, _rx) = mpsc::channel::<StreamSubmitMsg>(4);
-        sc.stream_workers.borrow_mut().insert(stream_id, (7, tx));
-        let guard = WorkerRemovalGuard {
-            sc: Rc::downgrade(&sc),
-            stream_id,
-            worker_gen: 7,
-        };
-        // this worker completed its init
-        {
-            let lock = sc.stream_init_lock(stream_id);
-            let mut g = lock.try_lock().expect("uncontended");
-            *g = true;
-        }
-
-        drop(guard);
-
-        let seeded = {
-            let lock = sc.stream_init_lock(stream_id);
-            let g = lock.try_lock().expect("uncontended");
-            *g
-        };
-        assert!(
-            !seeded,
-            "the next worker would skip load_stream_tail + current_commit + \
-             SeedCursor and run with tail=None, which turns the first ResetTail \
-             into a roll and sets commit=0 on a non-empty extent"
-        );
-        assert!(
-            sc.stream_workers.borrow().get(&stream_id).is_none(),
-            "the entry must go too — a dead Sender left in the map makes every \
-             later append fail 'worker gone' instead of spawning a replacement"
-        );
-    }
-
-    /// A worker that reports "no tail set" must fail the append AND forget the
-    /// stream's init flag.
-    ///
-    /// Without the second half the fail-fast is a permanent-fail: re-entry
-    /// reaches the SAME worker and `ensure_tail_initialised` returns early on
-    /// the still-set flag, so every later append on the stream fails too,
-    /// until a split or a restart.
-    ///
-    /// The fixture is a FAKE worker — a registered Sender whose receiver this
-    /// test drains — so the append path runs for real up to the point where
-    /// the worker answers.
-    ///
-    /// Ablation: drop the `stream_init_locks.remove` in the `no tail set` arm
-    /// and the flag below stays `true`.
-    #[compio::test]
-    async fn a_no_tail_worker_fails_the_append_and_forgets_its_init() {
-        let sc = client();
-        let stream_id = 43;
-
-        let (tx, mut rx) = mpsc::channel::<StreamSubmitMsg>(4);
-        sc.stream_workers.borrow_mut().insert(stream_id, (9, tx));
-        // pretend this worker already initialised, which is exactly the state
-        // the lifecycle bug leaves behind
-        {
-            let lock = sc.stream_init_lock(stream_id);
-            let mut g = lock.try_lock().expect("uncontended");
-            *g = true;
-        }
-
-        // the fake worker: answer the first Append the way a tail-less one does
-        compio::runtime::spawn(async move {
-            while let Some(msg) = rx.next().await {
-                if let StreamSubmitMsg::Append { ack_tx, .. } = msg {
-                    let _ = ack_tx.send(Err(anyhow!(
-                        "stream worker: no tail set (public API must send ResetTail before first Append)"
-                    )));
-                }
-            }
-        })
-        .detach();
-
-        let err = sc
-            .append_payload(stream_id, Bytes::from_static(b"x"))
-            .await
-            .expect_err("an append to a tail-less worker must fail, not retry");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("refusing to retry"),
-            "the append must fail fast rather than reload and lease from zero; got {msg}"
-        );
-
-        let still_seeded = {
-            let lock = sc.stream_init_lock(stream_id);
-            let g = lock.try_lock().expect("uncontended");
-            *g
-        };
-        assert!(
-            !still_seeded,
-            "the flag survived, so re-entry would skip init again and every \
-             later append on this stream would fail the same way forever"
+             will spawn a third worker beside it"
         );
     }
 
@@ -7700,7 +6938,7 @@ mod worker_lifecycle_tests {
         let gen_first = sc.stream_workers.borrow().get(&stream_id).map(|(g, _)| *g);
         assert!(gen_first.is_some(), "spawn must register the worker");
 
-        // a split drops the registration; the flag goes with it
+        // a split drops the registration
         sc.invalidate_stream(stream_id);
 
         // the next append spawns the successor, which registers a NEW tag
@@ -7720,7 +6958,7 @@ mod worker_lifecycle_tests {
         assert_eq!(
             survivor, gen_second,
             "the first worker's guard unregistered the LIVE successor; the next \
-             append would spawn a third worker that never runs its init"
+             append would spawn a third worker beside it"
         );
         // And the first worker's OWN registration must be gone — a guard that
         // matches nothing would also leave the successor alone, so presence of
@@ -7736,66 +6974,6 @@ mod worker_lifecycle_tests {
             sc.stream_workers.borrow().get(&stream_id).map(|(g, _)| *g)
         };
         assert_eq!(gen_third, gen_second, "callers must reach the successor");
-    }
-
-    /// What an UNSEEDED worker sends as `header.commit`, pinned on the state
-    /// machine itself.
-    ///
-    /// Note what does NOT happen: nothing zeroes a commit. A fresh worker is
-    /// born at zero, and `SeedCursor` — which rides inside the init a stale
-    /// flag makes it skip — is the only thing that would raise the cursor to
-    /// the extent's committed length. So the hazard is an unseeded worker
-    /// being handed a LIVE tail and leasing from zero — which is what the
-    /// soft-error reload path did after "no tail set", before that arm was
-    /// made fail-fast.
-    ///
-    /// The first half also pins note 22: a same-extent reload must preserve
-    /// append progress, or a seeded worker would regress the same way.
-    #[test]
-    fn an_unseeded_worker_leases_a_live_extent_from_zero() {
-        let new_state = || {
-            let (tx, _rx) = mpsc::channel::<FailureReport>(4);
-            StreamAppendState::new(
-                Rc::new(RefCell::new(HashMap::new())),
-                tx,
-                Duration::from_secs(1),
-            )
-        };
-        let mut state = new_state();
-        let tail = StreamTail {
-            extent: ExtentInfo {
-                extent_id: 269,
-                ..Default::default()
-            },
-            replica_addrs: vec!["127.0.0.1:1".to_string()],
-            replica_node_ids: vec![1],
-        };
-
-        // a seeded worker keeps its progress across a same-extent reload
-        state.apply_reset_tail(tail.clone());
-        state.commit = 1_811_951_208;
-        state.apply_reset_tail(tail.clone());
-        assert_eq!(
-            state.commit, 1_811_951_208,
-            "a same-extent reload must preserve append progress"
-        );
-
-        // A worker that skipped its init: never seeded, handed the live tail
-        // by the soft-error reload. Its lease cursor is still zero, so the
-        // first append it sends carries `header.commit = 0` — against an
-        // extent holding 1.81 GB.
-        let mut unseeded = new_state();
-        unseeded.apply_reset_tail(tail);
-        let (offset, _end) = unseeded.lease(8 * 1024 * 1024);
-        assert_eq!(
-            offset, 0,
-            "an unseeded worker leases from zero, and `header.commit = offset` \
-             is what every replica truncates to"
-        );
-        assert_eq!(
-            unseeded.commit, 0,
-            "and it has no commit of its own to contradict that"
-        );
     }
 }
 

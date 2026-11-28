@@ -1213,7 +1213,7 @@ slots rebuilt instead of referencing the node forever.
 
 INVARIANT (live-writer roll): the tails this sweep targets belong to a SERVING
 partition, so the PS-side roll MUST go through the live stream worker
-(SealCommit quiesce → authoritative seal pinned to that tail → ResetTail) —
+(`RollTail`: drain → authoritative seal pinned to that tail → fresh extent) —
 `StreamClient::seal_and_roll_tail` does this whenever a per-stream worker
 exists. A bare manager probe-seal behind a live writer freezes `sealed_length`
 while the writer (and the ENs, which learn seals only lazily) keep appending
@@ -1525,8 +1525,8 @@ expected behaviour, not a bug to file.
 `sealed_length > 0`) so an authoritative EMPTY seal is unambiguous. "Is-sealed" reads
 use `.sealed`; "is-empty/nothing-to-recover" reads keep `sealed_length`. The failover
 seal is `StreamAllocExtentReq.seal_commit: Option<u32>`: `Some(c)` = authoritative,
-seal at exactly `c` (even 0, no probe — `c` is the writer's quiesced `state.commit`
-from the SealCommit handshake, so no probe promotes a phantom); `None` = probe via
+seal at exactly `c` (even 0, no probe — `c` is the writer's `state.commit`
+with every append drained, so no probe promotes a phantom); `None` = probe via
 `compute_commit_seal` (genuine new-owner takeover only). CoW empty-tail seal: split
 and merge seal the shared old tail even when its captured length is 0 (`!ex.sealed`),
 else both children would append to the same open extent (CoW isolation break).
@@ -2335,7 +2335,7 @@ extents/tick). The other leak shape: an extent that IS a stream member, at
 checkpoint. Nothing else looks at it — GC keys on discard bytes, truncate on the
 head extent, the orphan sweep on non-membership — which is why a 5-node cluster was
 observed holding about 47× its logical size in such extents. The writer punches its own
-abandoned tail on roll-away (`reclaim_abandoned_empty_tail`), but that is
+abandoned tail on roll-away (`settle_rolled_tail`), but that is
 client-side and best-effort; this is the backstop for a failed punch, a writer
 that died between seal and punch, and the backlog on a cluster poisoned before
 that fix. **Candidate gate** (`sealed_empty_sweep_candidates`, pure + unit-tested):

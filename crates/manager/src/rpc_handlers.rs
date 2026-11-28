@@ -2717,8 +2717,8 @@ impl AutumnManager {
             avali = tail.avali;
         } else if let Some(c) = req.seal_commit {
             // AUTHORITATIVE: the writer supplied its OWN all-replica-acked
-            // commit on this tail (captured at a quiesced point via the
-            // SealCommit handshake), or a drained worker commit (preemptive roll, stream note 36).
+            // commit on this tail, taken with every append drained (the
+            // stream worker's roll, stream notes 20 and 36).
             // Seal at EXACTLY `c` and do NOT probe — even when `c == 0` (a tail
             // where nothing was ever all-acked → sealed empty). Under
             // all-replica-ACK every committed member holds >= the writer's
@@ -2783,7 +2783,7 @@ impl AutumnManager {
             // Opt-in trace (`bug2_trace` target): the per-member commit_length probe results
             // that feed the seal min. A `responses` map of all-zero (or empty)
             // while the extent holds acked data pins the under-seal to the
-            // probe path (vs the authoritative SealCommit path).
+            // probe path (vs the writer's authoritative seal).
             tracing::info!(
                 target: "bug2_trace",
                 extent_id = tail.extent_id,
@@ -2837,8 +2837,8 @@ impl AutumnManager {
         // data at offset > 0 is the under-seal that makes a split child
         // un-openable (`stale_vp_offset_past_sealed_length`). `seal_path`
         // distinguishes the three causes: an `authoritative_seal_commit` of 0
-        // means the writer's SealCommit handshake returned a stale/reset
-        // worker's `state.commit=0`; a `probe`-path 0 means every reachable
+        // means the writer's worker had drained to `state.commit=0` on that
+        // tail; a `probe`-path 0 means every reachable
         // committed member reported commit_length 0 at seal time.
         let seal_path = if already_sealed {
             "already_sealed"

@@ -2072,7 +2072,6 @@ pub struct ExtentNode {
     /// (the same corruption shape). This lock serialises both dispatches
     /// on the coordinator: the second one waits, then re-runs the idempotency
     /// guard under the lock and exits as a no-op once the first finishes.
-    /// Pattern mirrors `client.rs::stream_init_locks`.
     ///
     /// **Extended to a general "mutating-op lock"**. In addition
     /// to EC convert, `handle_re_avali` now acquires this lock (its
@@ -3735,6 +3734,10 @@ fn decode_write_shard(frame: &Frame) -> Result<WriteShardReq, &'static str> {
     WriteShardReq::decode_checked(&frame.payload, payload)
 }
 
+/// Test failpoint: this process refuses the next N appends it receives, before
+/// writing them. Only tests set it.
+pub static APPEND_REFUSE_TEST: AtomicU64 = AtomicU64::new(0);
+
 /// An append request: the payload is the frame's value (a raw tail, or frame
 /// values over UCX), checked here against the crc32c after the header.
 ///
@@ -3742,6 +3745,13 @@ fn decode_write_shard(frame: &Frame) -> Result<WriteShardReq, &'static str> {
 /// file it will be written at (`commit`), so the pieces both check the crc and
 /// become the block crcs recorded once the write is durable.
 fn decode_append(frame: &Frame) -> Result<(AppendReq, Vec<extent_cksum::Piece>), &'static str> {
+    if APPEND_REFUSE_TEST.load(Ordering::Relaxed) > 0
+        && APPEND_REFUSE_TEST
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+    {
+        return Err("append refused by the test failpoint");
+    }
     let payload = if !frame.value_parts.is_empty() {
         AppendPayload::Parts(frame.value_parts.iter().map(|p| p.bytes().clone()).collect())
     } else {

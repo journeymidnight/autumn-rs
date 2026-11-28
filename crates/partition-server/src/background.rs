@@ -2303,6 +2303,42 @@ pub(crate) async fn start_write_batch(
     }))
 }
 
+/// Batches reach Phase 3 in seq order, so their log positions must rise with
+/// it: a batch below the previous one would be skipped by the replay that
+/// starts at a vp a rotate recorded past it. Extent ids are allocated
+/// monotonically, so `(extent, offset)` orders the log. Such a batch is
+/// refused as outcome unknown, which reopens the partition.
+pub(crate) fn landed_below_vp(r: &autumn_stream::AppendResult, vp: (u64, u64)) -> Option<anyhow::Error> {
+    if (r.extent_id, r.offset) >= vp {
+        return None;
+    }
+    tracing::error!(
+        extent_id = r.extent_id,
+        offset = r.offset,
+        vp_extent = vp.0,
+        vp_offset = vp.1,
+        "log append landed below the previous batch; refusing it and reopening the partition"
+    );
+    Some(anyhow!(
+        "log append at {}:{} landed below the previous batch at {}:{} ({})",
+        r.extent_id,
+        r.offset,
+        vp.0,
+        vp.1,
+        autumn_stream::APPEND_OUTCOME_UNKNOWN
+    ))
+}
+
+/// A failed log append the partition must reopen for: fenced by a newer owner,
+/// or of unknown outcome — the stream could not seal the tail below it, so it
+/// may sit on some replicas of an open tail, and the reopen's seal settles it.
+/// A write that was not applied (unsent, or sealed out) is just a failed
+/// write; reopening for it would repeat on every write while, say, no new tail
+/// can be allocated.
+pub(crate) fn must_reopen(e: &anyhow::Error) -> bool {
+    is_locked_by_other(e) || autumn_stream::is_append_outcome_unknown(e)
+}
+
 /// fence classifier — the trigger for poison-and-reopen self-heal.
 /// Matches the "LockedByOther" marker emitted by BOTH fence layers: the
 /// EN's native `CODE_LOCKED_BY_OTHER` rejection (append / commit_length)
@@ -2312,19 +2348,10 @@ pub(crate) async fn start_write_batch(
 ///
 /// `{e:#}` (anyhow alternate Display) prints the WHOLE context chain —
 /// plain `{e}` shows only the outermost context, so a `.context(...)`
-/// wrap added along the append path (e.g. client.rs "alloc_new_extent
-/// failed after append error: …") would HIDE the marker and silently
+/// wrap added along the append path (e.g. the stream worker's "append not
+/// applied: no tail to write") would HIDE the marker and silently
 /// downgrade a fence to a generic write error (no poison → no
 /// fresh-epoch reopen).
-/// A failed log append the partition must reopen for: fenced by a newer owner,
-/// or given up after the batch was handed to the stream — then it may sit on
-/// some replicas of an open tail, and the reopen's seal settles it. A failure
-/// before anything was sent is just a failed write; reopening for it would
-/// repeat on every write while, say, no new tail can be allocated.
-pub(crate) fn must_reopen(e: &anyhow::Error) -> bool {
-    is_locked_by_other(e) || autumn_stream::is_append_outcome_unknown(e)
-}
-
 pub(crate) fn is_locked_by_other(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("LockedByOther")
 }
@@ -2336,6 +2363,17 @@ pub(crate) async fn finish_write_batch(
     phase2_result: Result<autumn_stream::AppendResult>,
 ) -> Result<BatchStats> {
     let phase2_elapsed = bd.phase2_started_at.elapsed();
+
+    let phase2_result = phase2_result.and_then(|r| {
+        let vp = {
+            let p = part.borrow();
+            (p.vp_extent_id, p.vp_offset)
+        };
+        match landed_below_vp(&r, vp) {
+            Some(e) => Err(e),
+            None => Ok(r),
+        }
+    });
 
     let result = match phase2_result {
         Ok(result) => result,
@@ -2351,15 +2389,15 @@ pub(crate) async fn finish_write_batch(
                      may not have been applied: {e:#}"
                 )
             } else {
-                format!("log append failed before anything was written; this write was not applied: {e:#}")
+                format!("log append failed and was not applied: {e:#}")
             };
             let mut retry = Vec::new();
             for entry in bd.valid {
                 if reopen {
                     entry.resp.send_outcome_unknown(msg.clone());
                 } else if matches!(entry.resp, crate::WriteResponder::WriteBehind { .. }) {
-                    // Nothing was written, so it can simply go again; its
-                    // writer was answered long ago and will not retry it.
+                    // Not applied, so it can simply go again; its writer
+                    // was answered long ago and will not retry it.
                     retry.push(crate::WriteRequest::put(entry.user_key, entry.value, entry.expires_at, entry.resp));
                 } else {
                     entry.resp.send_unavailable(msg.clone());
@@ -6042,5 +6080,26 @@ mod deletion_trigger_tests {
         assert!(deletions_need_compaction(26_000_000, 13_000_000));
         // Empty partition.
         assert!(!deletions_need_compaction(0, 0));
+    }
+}
+
+#[cfg(test)]
+mod log_order_tests {
+    use super::*;
+
+    fn at(extent_id: u64, offset: u64) -> autumn_stream::AppendResult {
+        autumn_stream::AppendResult { extent_id, offset, end: offset + 10 }
+    }
+
+    /// A batch below the previous one is refused and reopens the partition;
+    /// one at or above it (same extent, or any later extent) passes.
+    #[test]
+    fn a_batch_below_the_previous_one_reopens_the_partition() {
+        let e = landed_below_vp(&at(7, 100), (7, 200)).expect("below on the same extent");
+        assert!(must_reopen(&e), "the refusal must poison the partition: {e:#}");
+        assert!(landed_below_vp(&at(6, 900), (7, 200)).is_some(), "an earlier extent is below");
+        assert!(landed_below_vp(&at(7, 200), (7, 200)).is_none(), "the next batch starts at the vp");
+        assert!(landed_below_vp(&at(8, 0), (7, 200)).is_none(), "a later extent is above");
+        assert!(landed_below_vp(&at(3, 0), (0, 0)).is_none(), "a fresh partition has no vp");
     }
 }

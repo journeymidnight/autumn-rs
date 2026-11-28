@@ -2,9 +2,8 @@
 //! tail extent must be reclaimable, not a permanent leak.
 //!
 //! Failure shape being reproduced: a bulk append fails (e.g. a 5 s
-//! timeout on a 256 MiB SST; here: the tail replica dies), the writer's
-//! retry path runs the SealCommit handshake → worker reports commit=0
-//! (nothing on this tail was ever all-replica-acked) →
+//! timeout on a 256 MiB SST; here: the tail replica dies), the stream worker
+//! drains with commit=0 (nothing on this tail was ever all-replica-acked) →
 //! `alloc_new_extent(stream, Some(0), tail)` seals the abandoned tail at
 //! sealed_length=0 and rolls to a fresh extent. Pre-fix that extent stayed
 //! FOREVER: still a member of the stream (refs=1), invisible to accounting
@@ -16,7 +15,7 @@
 //! real-but-un-acked bytes.
 //!
 //! The test kills the EN hosting a fresh empty tail, appends (forcing the
-//! error → SealCommit(0) → roll path), and asserts the abandoned extent is
+//! error → seal at 0 → roll path), and asserts the abandoned extent is
 //! REMOVED from the stream (punched → refs=0 → physical delete queued),
 //! while the previous extent — sealed with acked data — is preserved.
 
@@ -77,18 +76,18 @@ fn abandoned_empty_rolled_tail_is_reclaimed() {
         let sc = StreamClient::connect(
             &mgr_addr.to_string(),
             "bug-flush-timeout-leak/owner".to_string(),
-            1024, // tiny max_extent_size → first append triggers a preemptive roll
+            1 << 30,
             pool,
         )
         .await
         .expect("StreamClient::connect");
 
-        // Append 1: succeeds, end (1500) ≥ max_extent_size → preemptive roll:
-        // E1 sealed at 1500 (Some(end>0) — holds acked data, must be KEPT),
-        // fresh EMPTY tail E2 allocated; worker now on E2 with commit=0.
+        // Append 1 succeeds; the roll then seals E1 at 1500 (acked data, must
+        // be KEPT) and leaves the worker on a fresh EMPTY tail E2, commit=0.
         let payload = vec![0xcd_u8; 1500];
         let r1 = sc.append(stream_id, &payload).await.expect("first append");
         let e1 = r1.extent_id;
+        sc.seal_and_roll_tail(stream_id).await.expect("roll to a fresh tail");
 
         let info = sc.get_stream_info(stream_id).await.expect("stream_info");
         assert_eq!(
@@ -120,14 +119,16 @@ fn abandoned_empty_rolled_tail_is_reclaimed() {
         }
         compio::time::sleep(Duration::from_millis(300)).await;
 
-        // Append 2: the dead tail forces error → soft retries → hard path →
-        // SealCommit handshake reports (commit=0, E2) →
-        // alloc_new_extent(stream, Some(0), E2): manager seals E2 at
+        // Append 2: the dead tail fails it → the worker drains (commit=0, E2)
+        // → alloc_new_extent(stream, Some(0), E2): the manager seals E2 at
         // sealed_length=0 and rolls a fresh tail E3 on the surviving node.
+        // The append is not applied; the caller's retry lands on E3.
+        let err = sc.append(stream_id, &payload).await.expect_err("the dead tail fails the append");
+        assert!(!autumn_stream::is_append_outcome_unknown(&err), "sealed below it, so not applied: {err:#}");
         let r2 = sc
             .append(stream_id, &payload)
             .await
-            .expect("append after tail-node death must roll to a fresh tail and succeed");
+            .expect("the retry lands on the fresh tail");
         assert_ne!(r2.extent_id, e2, "retry must land on a fresh tail, not the dead one");
 
         // THE BUG (red pre-fix): E2 — sealed EMPTY (not one byte was ever

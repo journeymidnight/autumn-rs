@@ -67,6 +67,41 @@ fn dat_len(dir: &std::path::Path, extent_id: u64) -> Option<u64> {
     dat_path(dir, extent_id).map(|p| std::fs::metadata(p).unwrap().len())
 }
 
+/// The writer's next append as its crash leaves it: on `replicas` only, at
+/// `commit`, under its epoch. A writer still running would seal the tail below
+/// it as soon as a replica failed; only a crash leaves it for the next owner's
+/// probe seal.
+async fn append_on_some_replicas(
+    writer: &StreamClient,
+    replicas: &[std::net::SocketAddr],
+    extent_id: u64,
+    commit: u64,
+    payload: &[u8],
+) {
+    let eversion = writer.get_extent_info(extent_id).await.expect("extent info").eversion;
+    for addr in replicas {
+        let en = RpcClient::connect_as(*addr, autumn_rpc::version_hello::Role::Admin, None)
+            .await
+            .expect("connect extent node");
+        let resp = en
+            .call_prepared(
+                autumn_rpc::extent_rpc::MSG_APPEND,
+                &autumn_rpc::extent_rpc::AppendReq {
+                    extent_id,
+                    eversion,
+                    commit,
+                    owner_epoch: writer.owner_epoch(),
+                    payload: bytes::Bytes::copy_from_slice(payload).into(),
+                }
+                .prepared(),
+            )
+            .await
+            .expect("append");
+        let resp = autumn_rpc::extent_rpc::AppendResp::decode(resp).expect("decode AppendResp");
+        assert_eq!(resp.code, autumn_rpc::extent_rpc::CODE_OK, "append to {addr}");
+    }
+}
+
 #[test]
 fn shorter_replicas_rejoining_after_a_single_replica_seal_are_brought_up() {
     let mgr_addr = pick_addr();
@@ -106,18 +141,14 @@ fn shorter_replicas_rejoining_after_a_single_replica_seal_are_brought_up() {
         let (survivor, lost) = (holders[0], [holders[1], holders[2]]);
 
         // Two replicas' nodes go down; record 2 reaches only the survivor, and
-        // the writer crashes before it can retry, seal or roll.
+        // the writer crashes before it can seal.
         for &i in &lost {
             let (flag, handle) = nodes[i].take().unwrap();
             flag.shutdown();
             handle.join().expect("join extent node");
         }
         let rec2 = vec![0x22_u8; 4096];
-        let attempt = compio::time::timeout(Duration::from_millis(60), first.append(stream_id, &rec2)).await;
-        assert!(
-            !matches!(attempt, Ok(Ok(_))),
-            "record 2 was acked with two of three replicas down"
-        );
+        append_on_some_replicas(&first, &[addrs[survivor]], extent, len1, &rec2).await;
         drop(first);
         let sealed_len = len1 + rec2.len() as u64;
         let start = Instant::now();
@@ -244,8 +275,7 @@ fn a_catch_up_never_copies_from_a_dark_replica() {
         flag.shutdown();
         handle.join().expect("join extent node");
         let rec2 = vec![0x22_u8; 4096];
-        let attempt = compio::time::timeout(Duration::from_millis(60), first.append(log, &rec2)).await;
-        assert!(!matches!(attempt, Ok(Ok(_))), "record 2 was acked with a replica down");
+        append_on_some_replicas(&first, &[addrs[a], addrs[c]], extent, rec1.len() as u64, &rec2).await;
         drop(first);
         let sealed_len = 8192u64;
         let start = Instant::now();
@@ -388,9 +418,7 @@ fn a_fenced_sole_seal_member_is_rebuilt_from_its_own_copy() {
             flag.shutdown();
             handle.join().expect("join extent node");
         }
-        let attempt =
-            compio::time::timeout(Duration::from_millis(60), first.append(stream_id, &rec2)).await;
-        assert!(!matches!(attempt, Ok(Ok(_))), "record 2 was acked with two replicas down");
+        append_on_some_replicas(&first, &[addrs[sole]], extent, rec1.len() as u64, &rec2).await;
         drop(first);
         compio::time::sleep(Duration::from_secs(6)).await;
 

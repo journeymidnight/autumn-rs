@@ -176,27 +176,12 @@ fn ec_2_1_failover_and_recovery() {
             .expect("read pre-EC");
         assert_eq!(read_back, payload, "pre-EC read mismatch");
 
-        // ── Step 2: Seal the extent by allocating a new one ──
-        // StreamAllocExtent seals the current tail and creates a new extent.
-        let seal_resp = mgr
-            .call(
-                MSG_STREAM_ALLOC_EXTENT,
-                rkyv_encode(&StreamAllocExtentReq {
-                    stream_id,
-                    owner_key: client.owner_key().to_string(),
-                    owner_epoch: client.owner_epoch(),
-                    seal_commit: Some(result.end),
-                    exclude_node_ids: vec![],
-                seal_extent_id: 0,
-                }),
-            )
-            .await
-            .unwrap();
-        let seal_info: StreamAllocExtentResp = rkyv_decode(&seal_resp).unwrap();
+        // ── Step 2: Seal the extent and roll to a new one, through the writer ──
+        client.seal_and_roll_tail(stream_id).await.expect("seal and roll");
         assert_eq!(
-            seal_info.code, CODE_OK,
-            "seal failed: {}",
-            seal_info.message
+            get_extent_info(&mgr, first_extent_id).await.sealed_length,
+            result.end,
+            "sealed at the writer's acked length"
         );
 
         let stream_info = get_stream_info(&mgr, stream_id).await;

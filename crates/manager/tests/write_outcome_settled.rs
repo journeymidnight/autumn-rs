@@ -12,9 +12,11 @@
 //! read right after it is refused.
 //!
 //! Three extent nodes and streams of three replicas: with one node down every
-//! append fails on it and no new tail can be allocated, so the writer gives up
-//! with the log tail still open, holding the failed record on the two live
-//! replicas only (`docs/seal_length_design.md` §3, the "shorter" copy).
+//! append fails on it and no new tail can be allocated, so the writer cannot
+//! seal below the failed record and the log tail stays open, holding it on the
+//! two live replicas only (`docs/seal_length_design.md` §3, the "shorter"
+//! copy). With every node up, a refused append is sealed out instead: not
+//! applied, and the partition keeps serving.
 
 mod support;
 
@@ -28,6 +30,10 @@ use support::*;
 
 const PART: u64 = 961;
 const PS_ID: u64 = 81;
+
+/// The extent nodes run in this process and the append failpoint is
+/// process-wide: one cluster at a time.
+static ONE_CLUSTER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The re-executed child PS (`support::ChildPs`).
 #[test]
@@ -165,6 +171,7 @@ impl Cluster {
 /// decides whether the write counts.
 #[test]
 fn a_failed_write_reads_the_same_after_a_crash() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -194,12 +201,51 @@ fn a_failed_write_reads_the_same_after_a_crash() {
     });
 }
 
+/// One replica refuses a log append while every node is up: the stream seals
+/// the tail below the write and moves on, so the write is answered "not
+/// applied", is absent, and the partition keeps serving without a reopen. The
+/// other two replicas hold its bytes past the seal, and it stays absent after
+/// the partition server crashes and the partition replays. Red when the
+/// failure is reported as an unknown outcome (the partition reopens and the
+/// read right after the write is refused).
+#[test]
+fn a_write_sealed_out_by_a_failed_append_is_not_applied_and_the_partition_serves_on() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
+    let c = Cluster::start();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        c.create_partition().await;
+        let ps_addr = pick_addr();
+        let mut ps = ChildPs::spawn(PS_ID, c.mgr, ps_addr, ChildFailpoints::default());
+        assert_eq!(try_put(ps_addr, b"k0", b"v0").await, None, "k0 with every node up");
+
+        use std::sync::atomic::Ordering;
+        autumn_stream::extent_node::APPEND_REFUSE_TEST.store(1, Ordering::Relaxed);
+        let failed = try_put(ps_addr, b"k1", b"v1").await.expect("a refused append fails the write");
+        assert_eq!(autumn_stream::extent_node::APPEND_REFUSE_TEST.load(Ordering::Relaxed), 0);
+        assert!(
+            failed.contains("Unavailable") && failed.contains("was not applied"),
+            "sealed below it, so not applied: {failed}"
+        );
+        assert_eq!(get_once(ps_addr, b"k0").await, Ok(Some(b"v0".to_vec())), "served right after, no reopen");
+        assert_eq!(get_once(ps_addr, b"k1").await, Ok(None), "k1 was not applied");
+        assert_eq!(try_put(ps_addr, b"k2", b"v2").await, None, "the next write lands on the new tail");
+        assert_eq!(get_once(ps_addr, b"k2").await, Ok(Some(b"v2".to_vec())));
+
+        ps.kill();
+        let ps_addr = pick_addr();
+        let _ps = ChildPs::spawn(PS_ID, c.mgr, ps_addr, ChildFailpoints::default());
+        assert_eq!(read(ps_addr, b"k1").await, None, "k1 stays absent after the replay");
+        assert_eq!(read(ps_addr, b"k2").await.as_deref(), Some(&b"v2"[..]));
+    });
+}
+
 /// Once the failed write is settled, the partition must not reopen again for
 /// writes that fail before anything is sent: with one of three nodes down no
 /// new tail can be allocated, so every later write fails that way, and a
 /// reopen per write would take reads down with it.
 #[test]
 fn writes_failing_before_they_are_sent_leave_the_partition_serving() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -232,6 +278,7 @@ fn writes_failing_before_they_are_sent_leave_the_partition_serving() {
 /// Red when such an append is dropped instead of queued again.
 #[test]
 fn a_write_behind_that_failed_unsent_is_appended_again() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -278,6 +325,7 @@ fn a_write_behind_that_failed_unsent_is_appended_again() {
 /// refused before sending anything ends in a plain connection error.
 #[test]
 fn the_sdk_reports_an_unknown_outcome_only_for_a_write_that_may_have_applied() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -305,6 +353,7 @@ fn the_sdk_reports_an_unknown_outcome_only_for_a_write_that_may_have_applied() {
 /// a retry could report a conflict caused by its own first attempt.
 #[test]
 fn the_sdk_stops_a_conditional_write_at_its_first_unknown_outcome() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -329,6 +378,7 @@ fn the_sdk_stops_a_conditional_write_at_its_first_unknown_outcome() {
 /// its ops, even when a later attempt is answered "not applied" per op.
 #[test]
 fn the_sdk_reports_an_unknown_outcome_for_a_batch_that_may_have_applied() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;
@@ -356,6 +406,7 @@ fn the_sdk_reports_an_unknown_outcome_for_a_batch_that_may_have_applied() {
 /// missing replica coming back, a new write, and another crash.
 #[test]
 fn a_replayed_write_survives_the_missing_replica_returning() {
+    let _one = ONE_CLUSTER.lock().unwrap_or_else(|e| e.into_inner());
     let mut c = Cluster::start();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         c.create_partition().await;

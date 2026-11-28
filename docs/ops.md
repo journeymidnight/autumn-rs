@@ -2831,9 +2831,12 @@ child PS; the debug part-* thread overflows its default 2 MiB stack).
 ## Write outcomes and the tail seal on open
 
 Design: `docs/seal_length_design.md`. A partition seals its open tails (the
-copies that answer decide the length) before it replays them; a write whose log
-append was sent and given up is answered `OutcomeUnknown` and the partition
-reopens, which settles it; once read, the answer never changes. A copy left out
+copies that answer decide the length) before it replays them. A failed log
+append is not retried by the stream layer: its tail is sealed below it and the
+write is answered `Unavailable` ("not applied", the SDK retries it); when that
+seal cannot be made — below, no node is left for a new tail — the write is
+answered `OutcomeUnknown` and the partition reopens, which settles it; once
+read, the answer never changes. A copy left out
 of a seal is caught up by `re_avali` when its node is back (whole-extent copy).
 
 Three extent nodes and three replicas, so one node down leaves no room for a
@@ -2842,6 +2845,7 @@ new tail:
 ```bash
 export AUTUMN_DATA_ROOT=/tmp/autumn-outcome AUTUMN_EXTENT_BASE_PORT=20000
 ./scripts/cluster.sh reset 3
+target/release/autumn-op --cluster-secret-file $AUTUMN_DATA_ROOT/cluster.secret --manager 127.0.0.1:9001 namespace-create --name mem
 AC=(target/release/autumn-client --manager 127.0.0.1:9001 --namespace mem/demo)
 echo v0 | "${AC[@]}" put k0 /dev/stdin            # ok
 ./scripts/cluster.sh stop-node 3
@@ -2863,6 +2867,43 @@ copies only the missing tail: past the last acknowledged commit a copy left out
 may hold bytes that differ from the sealed content, so its prefix is not
 trusted. The length check behind "nothing copied" has the same blind spot (an open
 issue, not reproduced; see `docs/seal_length_design.md`).
+
+## Failed appends: seal, roll, back off
+
+A failed append on a stream (a replica timed out, refused, or is gone) makes
+the stream's writer drain its other appends, seal the tail at what was acked,
+and continue on a fresh extent that avoids the failing node. The appends past
+the seal are answered "not applied" and retried by the SDK; nothing below the
+caller retries them. If the fresh extent fails before anything is acked on it,
+the next roll waits — 100 ms, doubling to 2 s, reset by the first ack — and
+appends meanwhile are answered "not applied" without being sent.
+
+What the logs say:
+
+| line | where | meaning, action |
+|---|---|---|
+| `rolled tail after a failed append` (WARN; `stream_id`, `from`, `to`, `commit`, `cause`) | PS | One per failure, per stream. Expected when a node goes away. The same stream repeating it every ~2 s means rolling does not help: check `autumn-op list-node-states` and the PS's own network. |
+| `tail roll failed` (WARN) | PS | The seal or the new tail could not be made (manager unreachable, too few nodes). Log appends that had failed on the tail are outcome unknown and the partition reopens; appends after it are answered "not applied" until a roll succeeds. |
+| `append not applied: stream N is waiting … after a failed extent; not sent` | client error text | The backoff above. Clears by itself once an append succeeds. |
+| `reclaimed rolled-away tail sealed empty` (INFO) | PS | A tail that failed before anything was acked was punched out of its stream. |
+| `rolled tail is not sealed at the writer's commit` (ERROR) | PS | The manager kept another seal on the tail the writer rolled; appends acked on it past that seal are not in it. Must not appear: keep the PS and manager logs and report it. |
+| `log append landed below the previous batch` (ERROR) | PS | Must never appear: the batch was refused (outcome unknown) and the partition reopened. Keep the PS log around it and report it. |
+
+Manual check — four extent nodes, three replicas, so a stopped node leaves room
+for new tails:
+
+```bash
+export AUTUMN_DATA_ROOT=/tmp/autumn-roll AUTUMN_EXTENT_BASE_PORT=20000
+./scripts/cluster.sh reset 4
+target/release/autumn-op --cluster-secret-file $AUTUMN_DATA_ROOT/cluster.secret --manager 127.0.0.1:9001 namespace-create --name mem
+AC=(target/release/autumn-client --manager 127.0.0.1:9001 --namespace mem/demo)
+for i in $(seq 1 400); do echo v$i | "${AC[@]}" put k$i /dev/stdin || echo FAIL $i; sleep 0.05; done &
+sleep 3; ./scripts/cluster.sh stop-node 4; wait          # no FAIL lines: the SDK retried the not-applied writes
+grep -c "rolled tail after a failed append" /tmp/autumn-rs-logs/ps.log   # >= 1 per partition with a tail on node 4
+grep -c "landed below the previous batch" /tmp/autumn-rs-logs/ps.log     # 0
+"${AC[@]}" get k400                                      # v400
+./scripts/cluster.sh clean; rm -rf "$AUTUMN_DATA_ROOT"
+```
 
 ## Read route-around for Suspected nodes
 
@@ -3175,9 +3216,9 @@ procedure above stands unchanged.
 - **Open tails**: recovery only rebuilds sealed extents, so the manager's drain
   sweep (every 2 s tick, 30 s per-partition cooldown) asks the owning PS to
   seal + roll any OPEN tail with a fenced replica (`MSG_ROLL_TAILS`). On a
-  SERVING partition the roll quiesces the live stream writer first (SealCommit
-  handshake) and seals at its exact all-replica-acked commit, then redirects
-  the writer onto a fresh tail on healthy nodes — so a busy partition drains
+  SERVING partition the roll goes through the live stream writer: it drains
+  its appends in flight and seals at its exact all-replica-acked commit, then
+  writes on a fresh tail on healthy nodes — so a busy partition drains
   without losing acked writes (a bare probe-seal behind a live writer was the
   cause of the split-child `stale_vp_offset_past_sealed_length` wedge / silent
   stale-read family; regression `system_roll_tails_live_writer`). With no live
@@ -3899,7 +3940,7 @@ A peer that closes its connection or dies fails every request on the endpoint �
 a send UCX was reading from caller memory, a value being received, a stream
 read — and the endpoint is closed (`FORCE`) when its connection is dropped.
 The callers log what their requests got (`rpc client reader exited ...
-Connection reset by remote peer`, `append soft-error`); the endpoint's own
+Connection reset by remote peer`, `rolled tail after a failed append`); the endpoint's own
 report is at debug (`RUST_LOG=autumn_transport=debug`, `ucx endpoint failed`).
 
 Tests (RoCE host):

@@ -26,8 +26,8 @@ extent gets no next append, so whatever divergence it had at the seal stays.
 
 | path | when | `sealed_length` | `avali` bits |
 |---|---|---|---|
-| **authoritative** (`seal_commit = Some(c)`) | the writer that owns the stream seals its own tail: rolling over, or rolling past a failed append (`SealCommit` handshake → `alloc_new_extent`) | exactly `c`, the writer's acknowledged length; no replica is asked | all set: every replica acknowledged `c`, so every replica holds at least `c` |
-| **probe** (`seal_commit = None`, `MSG_SEAL_TAIL`) | an owner without a commit of its own: **every partition open** seals its open tails this way, after the takeover fence and before replay; also a roll with no live writer (`seal_and_roll_tail`) and an open tail whose commit cannot be read from every replica (`ensure_tail_initialised`) | the **minimum over the replicas that answer** (`compute_commit_seal`), catching-up replicas excluded; one answer is enough | set for the replicas that answered; a replica that did not answer is left unset |
+| **authoritative** (`seal_commit = Some(c)`) | the writer that owns the stream seals its own tail: rolling over, or rolling past a failed append (the stream worker drains its appends in flight, then `alloc_new_extent`) | exactly `c`, the writer's acknowledged length; no replica is asked | all set: every replica acknowledged `c`, so every replica holds at least `c` |
+| **probe** (`seal_commit = None`, `MSG_SEAL_TAIL`) | an owner without a commit of its own: **every partition open** seals its open tails this way, after the takeover fence and before replay; also a roll with no live writer (`seal_and_roll_tail`) and an open tail whose commit cannot be read from every replica (`load_tail_for_writer`) | the **minimum over the replicas that answer** (`compute_commit_seal`), catching-up replicas excluded; one answer is enough | set for the replicas that answered; a replica that did not answer is left unset |
 
 Both are in `crates/manager/src/rpc_handlers.rs` (`handle_stream_alloc_extent`,
 `handle_seal_tail`, `probe_commit_seal`, `compute_commit_seal`).
@@ -147,15 +147,27 @@ outcome is **unknown**, not failed: the system guarantees only that once the
 seal is recorded, the answer never changes.
 
 So a partition never answers a write as failed while its records may sit on
-an open tail. When the stream client gives up on a log append it had already
-sent (the alloc after an append error failed, or the roll limit was hit; the
-error carries `APPEND_OUTCOME_UNKNOWN`), the tail is still open, and the
-partition poisons itself and reopens without serving anything more; the open
-seals the tail before replay, which settles the batch. The batch's writers are
-answered `OutcomeUnknown` (status 9, batch code `CODE_OUTCOME_UNKNOWN`), or lose
-the connection when the partition's thread exits; writes queued but never sent
-are answered `Unavailable` ("not applied"). A failure before anything was sent
-is answered `Unavailable` and the partition keeps serving.
+an open tail. The stream layer does not retry a failed append. Its worker
+drains the appends in flight, seals the tail at its own acknowledged length
+and moves to a fresh extent; reading that seal back decides the answer:
+
+- **sealed at the writer's length** — the failed appends lie past the seal and
+  are certainly not applied. The batch's writers are answered `Unavailable`
+  ("not applied") and the partition keeps serving on the new extent; the SDK
+  retries the write with a new seq.
+- **not sealed there** (the manager could not be reached, or another seal is in
+  place; the error carries `APPEND_OUTCOME_UNKNOWN`) — the partition poisons
+  itself and reopens without serving anything more; the open seals the tail
+  before replay, which settles the batch. Its writers are answered
+  `OutcomeUnknown` (status 9, batch code `CODE_OUTCOME_UNKNOWN`), or lose the
+  connection when the partition's thread exits.
+
+A batch whose log position comes back below the previous batch's is refused the
+same way (outcome unknown, reopen) instead of being applied: a rotate may
+already have recorded a vp past its position, and replay, which starts there,
+would skip it.
+A failure before anything was sent is answered `Unavailable` and the partition
+keeps serving.
 
 The SDK follows HBase's client. It retries a put, a delete or a batch op on
 both answers — sending one again leaves the same key in the same state, whether

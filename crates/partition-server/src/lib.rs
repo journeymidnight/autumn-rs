@@ -1116,7 +1116,7 @@ pub(crate) struct PartitionData {
     /// lost-update — `system_gc_inflight_wal_put`). A hash collision only costs a
     /// spurious GC-round abort (safe, retried). Maintained on the hot write path.
     inflight_write_keys: HashMap<u64, u32>,
-    /// Write-behind appends whose batch failed before anything was written:
+    /// Write-behind appends whose batch failed and was not applied:
     /// queued again by the next write request (or a freeze drain), not
     /// relaunched on their own, so an append that keeps failing that way does
     /// not spin the loop.
