@@ -1337,7 +1337,9 @@ moved the worker back onto an old extent (re-leasing acked offsets: replicas
 truncated, callers parked forever) or sealed the new tail at 0 (then
 reclaimed with acked data on it). Tests: `tests/append_order.rs` (capacity
 rolls under pipelined appends: none hangs, all read back, in order),
-`tests/append_failure.rs`.
+`tests/append_failure.rs`, `tests/late_append_frame.rs` (a frame held on an
+evicted connection reaches its replica after later appends: with a same-extent
+retry it truncated acked bytes there; now the extent is sealed below it first).
 
 **`roll_tail`** — the one place the tail moves, for a failure, a full extent
 (`lease_cursor >= max_extent_size`, checked before the next lease) and
