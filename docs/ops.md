@@ -2104,6 +2104,20 @@ extent, stop its nodes, truncate each replica's `extent-<id>.dat`, start the
 nodes again on the same dirs, `autumn-op gc <PART>`; the extent must still be
 listed. Automated: `cargo test -p autumn-manager --test system_gc_truncated_replica`.
 
+One partial record at the sealed end is not refused when every replica holds
+it: it is an append a node was writing when it lost power, never acked. The
+open logs `replay: the sealed log extent ends in part of a record on every
+replica` and GC `GC: the extent ends in part of a record on every replica`;
+both carry on, and nothing needs doing. If one replica's copy of those bytes
+reads as a whole record, the others' length field is damaged: the open reads
+from that copy and reports the rest corrupt, as for any rot. With only one
+copy answering, that copy's word is taken: a length field rotted on it drops
+that record and everything after it in the extent. A log stream bootstrapped
+with `--log-ec` is the exception: once the extent is EC-converted, the open
+fails with `WAL-FAILSTOP: N leftover byte(s) at the committed end` and GC
+refuses the extent. Automated:
+`cargo test -p autumn-manager --test system_wal_torn_tail`.
+
 Unattended, the same thing happens through `auto-policy start gc-only`: the
 advisory needs the debt sustained over 5 buckets (~5 min at the
 default 60 s bucket), logs `GC primary=<PART> ... reason='gc_debt_bytes>...

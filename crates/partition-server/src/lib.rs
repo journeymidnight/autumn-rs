@@ -9530,6 +9530,43 @@ fn select_clean_replica_chunk(
     (clean, corrupt)
 }
 
+/// A sealed log extent can end in part of a record that was never acked: an
+/// append in flight when a node lost power (an extent node loads its length
+/// from the file), kept by the open's seal. True when every eligible replica
+/// that answers holds a partial record over `[start, end)`, so the bytes
+/// belong to no complete record anywhere and replay and GC end at `start`.
+/// One replica holding a whole record there means that copy is the one to
+/// trust, and self-heal decides.
+pub(crate) async fn unacked_torn_tail(part_sc: &StreamClient, eid: u64, start: u64, end: u64) -> bool {
+    let Ok(ex) = part_sc.get_extent_info(eid).await else {
+        return false;
+    };
+    if !ex.sealed || ex.ec_converted || end != ex.sealed_length || start >= end {
+        return false;
+    }
+    let n = ex.replicates.len() + ex.parity.len();
+    let any_avali = ex.avali != 0;
+    let mut copies: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for idx in 0..n {
+        if any_avali && idx < 32 && (ex.avali & (1u32 << idx)) == 0 {
+            continue;
+        }
+        if let Ok((bytes, _end, _node)) = part_sc.read_committed_from_replica(eid, idx, start, end - start).await {
+            copies.push(bytes.to_vec());
+        }
+    }
+    all_copies_torn(&copies, (end - start) as usize)
+}
+
+/// Pure core of `unacked_torn_tail`: at least one copy, and every copy is
+/// exactly `want` bytes that start a record and do not finish it.
+fn all_copies_torn(copies: &[Vec<u8>], want: usize) -> bool {
+    !copies.is_empty()
+        && copies
+            .iter()
+            .all(|c| c.len() == want && matches!(decode_records_chunk(c), Ok((recs, 0)) if recs.is_empty()))
+}
+
 async fn recover_partition(
     _part_id: u64,
     rg: &Range,
@@ -10020,11 +10057,30 @@ async fn recover_partition(
                 // node_ids for A5 isolation. Only if NO clean replica exists (or the
                 // extent is OPEN / EC, not self-healable) do we fail the open loud.
                 let decoded = decode_records_chunk(&buf);
-                let need_heal = short
-                    || match &decoded {
-                        Ok((_recs, consumed)) => is_final && *consumed < buf.len(),
-                        Err(_) => true,
-                    };
+                let mut torn_tail = false;
+                if let Ok((_recs, consumed)) = &decoded {
+                    if !short && is_final && *consumed < buf.len() {
+                        let start = buf_base + *consumed as u64;
+                        let end = buf_base + buf.len() as u64;
+                        torn_tail = unacked_torn_tail(part_sc, eid, start, end).await;
+                        if torn_tail {
+                            tracing::warn!(
+                                part_id = _part_id,
+                                extent_id = eid,
+                                offset = start,
+                                bytes = end - start,
+                                "replay: the sealed log extent ends in part of a record on every \
+                                 replica (an append never acked); replay ends before it"
+                            );
+                        }
+                    }
+                }
+                let need_heal = !torn_tail
+                    && (short
+                        || match &decoded {
+                            Ok((_recs, consumed)) => is_final && *consumed < buf.len(),
+                            Err(_) => true,
+                        });
                 let (records, consumed) = if !need_heal {
                     decoded.expect("need_heal=false implies Ok")
                 } else {
@@ -10177,7 +10233,7 @@ async fn recover_partition(
                 active.add_log_bytes(log_rec_bytes);
                 active.add_wal_dead(eid, log_rec_dead);
             }
-            carry = buf[consumed..].to_vec();
+            carry = if torn_tail { Vec::new() } else { buf[consumed..].to_vec() };
             // Advance by the full window `buf` covers (= the committed bytes for
             // this chunk). When a chunk was self-healed, `buf` was replaced by
             // the clean replica's `want_full`-length copy, so this advances past
@@ -10187,13 +10243,9 @@ async fn recover_partition(
             cur_off = buf_base + buf.len() as u64;
             if is_final {
                 // Reached the committed end (committed_end-clamped reads).
-                // need_heal already routed an is_final leftover through self-heal
-                // / fail-loud above, so `carry` is empty here; the check is
-                // belt-and-braces. WAL-FAILSTOP:
-                // a non-empty carry at the committed end is NOT a legit crash-tail
-                // (the committed boundary lands on a record boundary; uncommitted
-                // partial tails are clamped out), so discarding it would drop
-                // committed data.
+                // An is_final leftover went through the torn-tail check and
+                // self-heal / fail-loud above, so `carry` is empty here; the
+                // check is belt-and-braces.
                 if !carry.is_empty() {
                     return Err(anyhow::anyhow!(
                         "WAL-FAILSTOP: {} leftover byte(s) at the committed end of \
@@ -12180,6 +12232,22 @@ mod tests {
         assert_eq!(recs.len(), 1, "only A decodes; B's chopped tail is carry");
         assert!(consumed < want_p, "leftover carried to next chunk");
         assert!(corrupt.is_empty(), "non-final leftover is not corruption");
+    }
+
+    /// A tail is a torn unacked append only when every copy that answered
+    /// holds a record start that does not finish.
+    #[test]
+    fn a_tail_is_torn_only_when_every_copy_is_partial() {
+        let r = encode_record(1, b"k1", b"value-1", 0);
+        let half = r[..r.len() / 2].to_vec();
+        let want = half.len();
+        assert!(all_copies_torn(&[half.clone(), half.clone(), half.clone()], want));
+        assert!(all_copies_torn(&[half[..3].to_vec()], 3), "a torn header too");
+        // A copy holding a whole record in the window: its length prefix was
+        // not rotted, so the others' leftover is not a torn append.
+        assert!(!all_copies_torn(&[half.clone(), r.clone()], want));
+        assert!(!all_copies_torn(&[half.clone(), half[..want - 1].to_vec()], want), "a short copy");
+        assert!(!all_copies_torn(&[], want), "no copy answered");
     }
 
     // ── Memtable tests ported from Go skiplist tests ─────────────────────────

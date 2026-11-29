@@ -4341,7 +4341,17 @@ pub(crate) async fn run_gc(
         rate_ctrl.account_gc(chunk_len).await;
     }
 
-    ensure_gc_scan_complete(extent_id, cur, sealed_length, carry.len())?;
+    // A record the seal cut on every replica was never acked: nothing can
+    // point into it.
+    let trailing = if !carry.is_empty()
+        && crate::unacked_torn_tail(&part_sc, extent_id, sealed_length - carry.len() as u64, sealed_length).await
+    {
+        tracing::warn!(extent_id, bytes = carry.len(), "GC: the extent ends in part of a record on every replica (never acked)");
+        0
+    } else {
+        carry.len()
+    };
+    ensure_gc_scan_complete(extent_id, cur, sealed_length, trailing)?;
 
     // Last batch: once `flush_gc_batch` returns, every live value is in the
     // log on all replicas and in the memtable, or was found dead; the punch

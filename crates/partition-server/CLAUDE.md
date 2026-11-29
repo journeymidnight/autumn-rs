@@ -3681,11 +3681,31 @@ sequence → silent data loss.
   it can't parse (could reclaim still-live VP data).
 - **Committed-end carry check**: a record whose LENGTH field is bit-flipped LARGER reports
   as `Incomplete` (the `bytes.len() < total` check precedes the CRC check), escaping the
-  `Corrupt` arm. But replay reads are committed-clamped (`read_committed_bytes_from_extent`)
-  and the committed boundary always lands on a record boundary (commit advances by whole
-  all-replica-ACKed records), so a **non-empty carry at the committed end** can only be a
-  length-corrupt / lagging-truncated committed record, never a legit crash-tail.
-  `recover_partition` `Err`s on it instead of discarding.
+  `Corrupt` arm. Replay reads are committed-clamped (`read_committed_bytes_from_extent`),
+  so a **non-empty carry at the committed end** is either such a record or a torn
+  unacked append (below); anything else goes to self-heal, and with no clean copy the
+  open fails instead of discarding.
+- **Torn unacked append at a sealed end** (`unacked_torn_tail`, pure core
+  `all_copies_torn`): an extent node loads an extent's length from its file size, so
+  after a power loss a replica can end in part of an append that was never acked
+  (acks follow fsync), and the open's seal over reachable replicas (min) keeps that
+  prefix. When the carry at the end of a SEALED replicated extent is, on every
+  eligible replica that answers, a record start that does not finish, nothing was
+  acked there: replay ends before it (the tail cursor stays at the sealed end) and
+  marks no replica corrupt, and `run_gc` counts the extent fully scanned. One copy
+  holding a whole record there means the others' length prefix rotted, and
+  self-heal picks that copy. One answering copy is enough, as one is enough for
+  the open's seal. Limits, accepted: with one copy answering, a length prefix
+  rotted to run past the sealed end reads as torn wherever its record is, and
+  that record and every record after it are dropped, as RocksDB's default
+  point-in-time WAL recovery and Kafka's log recovery truncate at the first bad
+  record; GC then punches the extent the same way. An EC-converted extent (a log
+  stream with `--log-ec`) is not read per copy: its open still fails
+  (`WAL-FAILSTOP: N leftover byte(s)`) and GC still refuses it.
+  `crates/manager/tests/system_wal_torn_tail.rs` (the shortest replica half a record
+  past the acked ones, the other two the whole record; open, GC reclaims the
+  extent, reopen; red at the open without the replay check, red at the GC without
+  the GC one).
 
 Trigger is power-loss / bit-rot class (a process kill loses nothing un-fsynced + leaves
 the dirent). The test-only `decode_records_full` keeps the old skip (not on any
