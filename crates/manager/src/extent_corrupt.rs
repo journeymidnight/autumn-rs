@@ -34,9 +34,10 @@ pub(crate) fn extent_corrupt_key(extent_id: u64) -> String {
     format!("{EXTENT_CORRUPT_PREFIX}{extent_id}")
 }
 
-/// What `extentCorrupt/<id>` holds for the bitmap memory has: nothing for an
-/// empty one (the key is deleted when the last bit clears).
-fn corrupt_bytes(bits: u32) -> Option<Vec<u8>> {
+/// What a per-extent slot bitmap key (`extentCorrupt/<id>`, `extentRepair/<id>`)
+/// holds for the bitmap memory has: nothing for an empty one (the key is
+/// deleted when the last bit clears).
+pub(crate) fn corrupt_bytes(bits: u32) -> Option<Vec<u8>> {
     (bits != 0).then(|| bits.to_le_bytes().to_vec())
 }
 

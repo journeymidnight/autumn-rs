@@ -412,7 +412,8 @@ impl AutumnManager {
                     .iter()
                     .map(|(id, bits)| (extent_repair_key(*id), bits.to_le_bytes().to_vec()))
                     .collect();
-                if let Err(e) = etcd.put_and_delete_txn(puts, vec![]).await {
+                let cmp = merged.iter().map(|(id, _)| self.repair_was(*id)).collect();
+                if let Err(e) = etcd.put_delete_txn_compare(puts, vec![], cmp).await {
                     return Err((done, e));
                 }
             }
@@ -450,7 +451,8 @@ impl AutumnManager {
                     .filter(|(_, bits)| *bits == 0)
                     .map(|(id, _)| extent_repair_key(*id))
                     .collect();
-                if let Err(e) = etcd.put_and_delete_txn(puts, deletes).await {
+                let cmp = next.iter().map(|(id, _)| self.repair_was(*id)).collect();
+                if let Err(e) = etcd.put_delete_txn_compare(puts, deletes, cmp).await {
                     return Err((done, e));
                 }
             }
@@ -484,10 +486,11 @@ impl AutumnManager {
         }
         if let Some(etcd) = &self.etcd {
             let key = extent_repair_key(extent_id);
+            let cmp = vec![self.repair_was(extent_id)];
             if next == 0 {
-                etcd.put_and_delete_txn(vec![], vec![key]).await?;
+                etcd.put_delete_txn_compare(vec![], vec![key], cmp).await?;
             } else {
-                etcd.put_and_delete_txn(vec![(key, next.to_le_bytes().to_vec())], vec![])
+                etcd.put_delete_txn_compare(vec![(key, next.to_le_bytes().to_vec())], vec![], cmp)
                     .await?;
             }
         }
@@ -508,11 +511,18 @@ impl AutumnManager {
             return Ok(());
         }
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(vec![], vec![extent_repair_key(extent_id)])
+            let cmp = vec![self.repair_was(extent_id)];
+            etcd.put_delete_txn_compare(vec![], vec![extent_repair_key(extent_id)], cmp)
                 .await?;
         }
         self.extent_repair_slots.borrow_mut().remove(&extent_id);
         Ok(())
+    }
+
+    /// The compare for writing `extent_id`'s request: what memory holds.
+    fn repair_was(&self, extent_id: u64) -> autumn_etcd::proto::Compare {
+        let bits = self.extent_repair_slots.borrow().get(&extent_id).copied().unwrap_or(0);
+        Self::compare_was(&extent_repair_key(extent_id), crate::extent_corrupt::corrupt_bytes(bits))
     }
 
     pub(crate) fn install_replayed_repair_slots(&self, decoded: HashMap<u64, u32>) {

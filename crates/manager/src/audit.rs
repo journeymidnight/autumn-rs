@@ -47,7 +47,7 @@ impl AutumnManager {
         // In-memory mode (no etcd): nothing to persist, but we still
         // increment seq so unit-test ordering matches production.
         if let Some(etcd) = &self.etcd {
-            if let Err(e) = etcd.put_msgs_txn(vec![(key, value)]).await {
+            if let Err(e) = etcd.put_new(vec![(key, value)]).await {
                 tracing::warn!(
                     op = entry.op,
                     node_id = entry.node_id,
@@ -152,7 +152,7 @@ impl AutumnManager {
                 Err(_) => return,
             }
         };
-        let mut to_delete: Vec<String> = Vec::new();
+        let mut to_delete: Vec<(String, i64)> = Vec::new();
         for kv in &raw.kvs {
             let key = match std::str::from_utf8(&kv.key) {
                 Ok(s) => s.to_string(),
@@ -164,14 +164,16 @@ impl AutumnManager {
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0);
             if ts_part > 0 && ts_part < cutoff_ns {
-                to_delete.push(key);
+                to_delete.push((key, kv.mod_revision));
             }
         }
         if to_delete.is_empty() {
             return;
         }
         for chunk in to_delete.chunks(64) {
-            let _ = etcd.put_and_delete_txn(Vec::new(), chunk.to_vec()).await;
+            if let Err(e) = etcd.delete_listed(chunk.to_vec()).await {
+                tracing::warn!(error = %e, "audit retention: a batch was not deleted; next pass");
+            }
         }
     }
 }

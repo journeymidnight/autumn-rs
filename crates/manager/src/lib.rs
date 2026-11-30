@@ -702,6 +702,23 @@ impl EtcdMirror {
         .await
     }
 
+    /// Puts of keys that must not exist yet (an appended log row).
+    async fn put_new(&self, kvs: Vec<(String, Vec<u8>)>) -> Result<(), AppError> {
+        let cmp = kvs.iter().map(|(k, _)| AutumnManager::compare_was(k, None)).collect();
+        self.put_delete_txn_compare(kvs, vec![], cmp).await
+    }
+
+    /// Deletes of keys as a listing read them: each compared with the
+    /// `mod_revision` the listing saw.
+    async fn delete_listed(&self, keys: Vec<(String, i64)>) -> Result<(), AppError> {
+        let cmp = keys
+            .iter()
+            .map(|(k, rev)| autumn_etcd::Cmp::mod_revision(k.as_bytes(), *rev))
+            .collect();
+        self.put_delete_txn_compare(vec![], keys.into_iter().map(|(k, _)| k).collect(), cmp)
+            .await
+    }
+
     /// `put_delete_txn_cas` with arbitrary compares.
     async fn put_delete_txn_compare(
         &self,
@@ -1186,6 +1203,10 @@ pub struct AutumnManager {
     /// `autoPolicy/config`? Set during replay, read by `apply_auto_policy_default`
     /// (which runs from the bin after flags are set) to decide whether to seed.
     pub(crate) auto_policy_had_persisted_config: Rc<Cell<bool>>,
+    /// The bytes `autoPolicy/config` and `autoPolicy/cooldowns` hold, as
+    /// replayed or last written: what each write compares with (the decoded
+    /// state does not re-encode to them — replay clamps it).
+    pub(crate) auto_policy_persisted: Rc<RefCell<(Option<Vec<u8>>, Option<Vec<u8>>)>>,
     /// per-node sliding-window of push-based failure reports from
     /// PSes. Eviction window = `report_disk_failure_window`; quorum
     /// threshold = `report_disk_failure_quorum` distinct
@@ -1370,6 +1391,7 @@ impl AutumnManager {
             ))),
             auto_policy_default: Rc::new(RefCell::new(None)),
             auto_policy_had_persisted_config: Rc::new(Cell::new(false)),
+            auto_policy_persisted: Rc::new(RefCell::new((None, None))),
             recent_failure_reports: Rc::new(RefCell::new(HashMap::new())),
             node_states: Rc::new(RefCell::new(crate::node_state::NodeStateTracker::new(
                 Duration::from_secs(params.node_suspected_timeout_secs.get()),
@@ -1986,8 +2008,11 @@ impl AutumnManager {
         if let Some(etcd) = &self.etcd {
             let cds = self.auto_policy.borrow().to_cooldowns();
             let value = rkyv_encode(&cds).to_vec();
-            etcd.put_msgs_txn(vec![("autoPolicy/cooldowns".to_string(), value)])
+            let key = "autoPolicy/cooldowns";
+            let cmp = vec![Self::compare_was(key, self.auto_policy_persisted.borrow().1.clone())];
+            etcd.put_delete_txn_compare(vec![(key.to_string(), value.clone())], vec![], cmp)
                 .await?;
+            self.auto_policy_persisted.borrow_mut().1 = Some(value);
         }
         Ok(())
     }
@@ -2095,8 +2120,15 @@ impl AutumnManager {
         };
         let persist = if let Some(etcd) = &self.etcd {
             let value = rkyv_encode(&cfg).to_vec();
-            etcd.put_msgs_txn(vec![("autoPolicy/config".to_string(), value)])
-                .await
+            let key = "autoPolicy/config";
+            let cmp = vec![Self::compare_was(key, self.auto_policy_persisted.borrow().0.clone())];
+            let written = etcd
+                .put_delete_txn_compare(vec![(key.to_string(), value.clone())], vec![], cmp)
+                .await;
+            if written.is_ok() {
+                self.auto_policy_persisted.borrow_mut().0 = Some(value);
+            }
+            written
         } else {
             Ok(())
         };
@@ -3657,6 +3689,10 @@ impl AutumnManager {
         // election in the CONSTRUCTOR, before the bin has called
         // `set_auto_policy_default`, so the flag isn't set yet.
         self.auto_policy_had_persisted_config.set(had_persisted_config);
+        *self.auto_policy_persisted.borrow_mut() = (
+            autopolicy_config_kv.kvs.first().map(|kv| kv.value.clone()),
+            autopolicy_cooldowns_kv.kvs.first().map(|kv| kv.value.clone()),
+        );
         if let Some(kv) = autopolicy_cooldowns_kv.kvs.first() {
             let cds: MgrAutoPolicyCooldowns =
                 rkyv_decode(&kv.value).map_err(Self::replay_decode_err)?;
@@ -4911,7 +4947,11 @@ impl AutumnManager {
     async fn persist_extent(&self, extent: &ExtentRecord) -> Result<(), AppError> {
         if let Some(etcd) = &self.etcd {
             let value = crate::persist::encode(extent);
-            etcd.put_msgs_txn(vec![(format!("extents/{}", extent.extent_id), value)])
+            etcd.put_delete_txn_compare(
+                vec![(format!("extents/{}", extent.extent_id), value)],
+                vec![],
+                vec![Self::extent_absent(extent.extent_id)],
+            )
                 .await?;
         }
         Ok(())

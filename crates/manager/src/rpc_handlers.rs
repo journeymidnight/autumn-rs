@@ -626,8 +626,10 @@ impl AutumnManager {
         let _admin = self.principal_admin_lock.lock().await;
         let key = format!("{}{}", crate::PRINCIPAL_PREFIX, req.principal);
         if let Some(etcd) = &self.etcd {
+            let was = self.principal_accounts.borrow().get(&req.principal).map(crate::persist::encode);
+            let cmp = vec![Self::compare_was(&key, was)];
             if let Err(err) = etcd
-                .put_msgs_txn(vec![(key, crate::persist::encode(&acct))])
+                .put_delete_txn_compare(vec![(key, crate::persist::encode(&acct))], vec![], cmp)
                 .await
             {
                 return Ok(rkyv_encode(&PrincipalCreateResp {
@@ -661,7 +663,9 @@ impl AutumnManager {
         let _admin = self.principal_admin_lock.lock().await;
         let key = format!("{}{}", crate::PRINCIPAL_PREFIX, req.principal);
         if let Some(etcd) = &self.etcd {
-            if let Err(err) = etcd.put_and_delete_txn(Vec::new(), vec![key]).await {
+            let was = self.principal_accounts.borrow().get(&req.principal).map(crate::persist::encode);
+            let cmp = vec![Self::compare_was(&key, was)];
+            if let Err(err) = etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await {
                 return Self::code_resp(Self::err_to_code(&err), err.to_string());
             }
         }
@@ -730,8 +734,10 @@ impl AutumnManager {
         };
         let key = format!("{}{}", crate::NAMESPACE_PREFIX, req.name);
         if let Some(etcd) = &self.etcd {
+            let was = self.namespaces.borrow().get(&req.name).map(crate::persist::encode);
+            let cmp = vec![Self::compare_was(&key, was)];
             if let Err(err) = etcd
-                .put_msgs_txn(vec![(key, crate::persist::encode(&row))])
+                .put_delete_txn_compare(vec![(key, crate::persist::encode(&row))], vec![], cmp)
                 .await
             {
                 return Ok(rkyv_encode(&NamespaceCreateResp {
@@ -767,7 +773,9 @@ impl AutumnManager {
         }
         let key = format!("{}{}", crate::NAMESPACE_PREFIX, req.name);
         if let Some(etcd) = &self.etcd {
-            if let Err(err) = etcd.put_and_delete_txn(Vec::new(), vec![key]).await {
+            let was = self.namespaces.borrow().get(&req.name).map(crate::persist::encode);
+            let cmp = vec![Self::compare_was(&key, was)];
+            if let Err(err) = etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await {
                 return Self::code_resp(Self::err_to_code(&err), err.to_string());
             }
         }

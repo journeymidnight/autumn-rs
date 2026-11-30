@@ -200,9 +200,10 @@ impl AutumnManager {
 
         if let Some(etcd) = &self.etcd {
             let key = format!("{PREFIX}{}", req.key);
+            let cmp = vec![Self::compare_was(&key, old.get(&req.key).map(crate::persist::encode))];
             let written = match new.get(&req.key) {
-                Some(row) => etcd.put_msgs_txn(vec![(key, crate::persist::encode(row))]).await,
-                None => etcd.put_and_delete_txn(Vec::new(), vec![key]).await,
+                Some(row) => etcd.put_delete_txn_compare(vec![(key, crate::persist::encode(row))], vec![], cmp).await,
+                None => etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await,
             };
             if let Err(err) = written {
                 if is_manager {

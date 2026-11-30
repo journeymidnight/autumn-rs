@@ -1612,6 +1612,15 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   (`concurrent_presplit_recordings_keep_both_points`,
   `an_expiring_maintenance_does_not_remove_a_fence`; red without the lock /
   without lock and compare).
+- **Keys a lock already serializes compare as well.** `extentRepair/<id>`,
+  `managerMembers/<id>`, `walDrop/`, `runtimeConfig/`, `principals/` and
+  `namespaces/` compare with memory's row (absent when it has none). The
+  `autoPolicy/` keys compare with the bytes replay read or the last write
+  wrote (`auto_policy_persisted`): replay clamps the config, so the decoded
+  state does not re-encode to them. Audit and op-log rows are created absent;
+  retention and rotation delete each row at the `mod_revision` their listing
+  saw. A compare that fails after an uncertain outcome the fence could not
+  settle stays failed until the next leader's replay.
 - **Partition-layer records (`psNodes/`, `partitions/`, `regions/`) go through
   `commit_partition_layer`.** Rebalance, PS registration, partition upsert and PS
   eviction place regions with `rebalance_regions`, which works on the whole

@@ -76,7 +76,7 @@ impl AutumnManager {
             self.op_log_seq.set(seq);
             puts.push((op_log_key(ts_ns, seq), rkyv_encode(rec).to_vec()));
         }
-        if let Err(e) = etcd.put_msgs_txn(puts).await {
+        if let Err(e) = etcd.put_new(puts).await {
             tracing::warn!(
                 records = recs.len(),
                 error = %e,
@@ -180,17 +180,20 @@ impl AutumnManager {
             return;
         }
         // Keys are lexically ordered by timestamp, so the oldest sort first.
-        let mut keys: Vec<String> = listed
+        let mut keys: Vec<(String, i64)> = listed
             .kvs
             .iter()
-            .filter_map(|kv| String::from_utf8(kv.key.clone()).ok())
+            .filter_map(|kv| Some((String::from_utf8(kv.key.clone()).ok()?, kv.mod_revision)))
             .collect();
         keys.sort();
         let drop_n = keys.len().saturating_sub(cap);
-        let doomed: Vec<String> = keys.into_iter().take(drop_n).collect();
-        if let Err(e) = etcd.put_and_delete_txn(Vec::new(), doomed).await {
-            tracing::warn!(error = %e, dropped = drop_n, "op-log rotation could not delete");
-            return;
+        let doomed: Vec<(String, i64)> = keys.into_iter().take(drop_n).collect();
+        // Each delete carries a compare: batches stay under etcd's ops cap.
+        for (i, batch) in doomed.chunks(64).enumerate() {
+            if let Err(e) = etcd.delete_listed(batch.to_vec()).await {
+                tracing::warn!(error = %e, dropped = i * 64, planned = drop_n, "op-log rotation could not delete");
+                return;
+            }
         }
         tracing::debug!(dropped = drop_n, cap, "op-log rotated");
     }

@@ -239,10 +239,23 @@ impl AutumnManager {
         if puts.is_empty() {
             return Ok(());
         }
-        etcd.put_msgs_txn(
+        let cmp = {
+            let s = self.store.inner.borrow();
+            puts.iter()
+                .map(|(id, _)| {
+                    Self::compare_was(
+                        &format!("{MANAGER_MEMBERS_PREFIX}{id}"),
+                        s.manager_members.get(id).map(crate::persist::encode),
+                    )
+                })
+                .collect()
+        };
+        etcd.put_delete_txn_compare(
             puts.iter()
                 .map(|(id, m)| (format!("{MANAGER_MEMBERS_PREFIX}{id}"), crate::persist::encode(m)))
                 .collect(),
+            vec![],
+            cmp,
         )
         .await?;
         let mut s = self.store.inner.borrow_mut();
@@ -261,12 +274,16 @@ impl AutumnManager {
             ));
         };
         let _members = self.manager_member_lock.lock().await;
-        if !self.store.inner.borrow().manager_members.contains_key(&id) {
+        let Some(was) = self.store.inner.borrow().manager_members.get(&id).map(crate::persist::encode) else {
             return Err(AppError::NotFound(format!("manager {id} is not a member")));
-        }
+        };
+        let member_key = format!("{MANAGER_MEMBERS_PREFIX}{id}");
         let removed = etcd
             .txn_fenced(
-                vec![autumn_etcd::Cmp::create_revision(alive_key(id).as_bytes(), 0)],
+                vec![
+                    autumn_etcd::Cmp::create_revision(alive_key(id).as_bytes(), 0),
+                    autumn_etcd::Cmp::value(member_key.as_bytes(), was.as_slice()),
+                ],
                 vec![autumn_etcd::Op::delete(
                     format!("{MANAGER_MEMBERS_PREFIX}{id}").as_bytes(),
                 )],
@@ -275,7 +292,8 @@ impl AutumnManager {
             .await?;
         if !removed {
             return Err(AppError::Precondition(format!(
-                "manager {id} is running (it holds {}); stop it before removing it",
+                "manager {id} is running (it holds {}) or its member record changed; \
+                 stop it, or retry",
                 alive_key(id)
             )));
         }

@@ -228,10 +228,13 @@ impl AutumnManager {
                     by: req.by.clone(),
                     at: Self::epoch_seconds(),
                 };
+                let was = self.wal_drops.borrow().get(&at).map(crate::persist::encode);
                 let written = match &self.etcd {
-                    Some(etcd) => etcd
-                        .put_msgs_txn(vec![(key(req.extent_id, req.offset), crate::persist::encode(&row))])
-                        .await,
+                    Some(etcd) => {
+                        let k = key(req.extent_id, req.offset);
+                        let cmp = vec![Self::compare_was(&k, was)];
+                        etcd.put_delete_txn_compare(vec![(k, crate::persist::encode(&row))], vec![], cmp).await
+                    }
                     None => Ok(()),
                 };
                 (row, written)
@@ -246,7 +249,9 @@ impl AutumnManager {
                 };
                 let written = match &self.etcd {
                     Some(etcd) => {
-                        etcd.put_and_delete_txn(Vec::new(), vec![key(req.extent_id, req.offset)]).await
+                        let k = key(req.extent_id, req.offset);
+                        let cmp = vec![Self::compare_was(&k, Some(crate::persist::encode(&row)))];
+                        etcd.put_delete_txn_compare(Vec::new(), vec![k], cmp).await
                     }
                     None => Ok(()),
                 };
@@ -279,17 +284,19 @@ impl AutumnManager {
         // After a confirmation in flight: it would otherwise land on a
         // deleted extent and stay listed.
         let _guard = self.wal_drop_lock.lock().await;
-        let offsets: Vec<u64> = self
+        let rows: Vec<(u64, Vec<u8>)> = self
             .wal_drops
             .borrow()
             .range((extent_id, 0)..=(extent_id, u64::MAX))
-            .map(|(k, _)| k.1)
+            .map(|(k, r)| (k.1, crate::persist::encode(r)))
             .collect();
-        if offsets.is_empty() {
+        if rows.is_empty() {
             return Ok(());
         }
+        let offsets: Vec<u64> = rows.iter().map(|(o, _)| *o).collect();
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(Vec::new(), offsets.iter().map(|o| key(extent_id, *o)).collect())
+            let cmp = rows.iter().map(|(o, was)| Self::compare_was(&key(extent_id, *o), Some(was.clone()))).collect();
+            etcd.put_delete_txn_compare(Vec::new(), offsets.iter().map(|o| key(extent_id, *o)).collect(), cmp)
                 .await?;
         }
         let mut drops = self.wal_drops.borrow_mut();
