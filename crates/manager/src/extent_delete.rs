@@ -647,21 +647,15 @@ impl AutumnManager {
     /// in-memory shadow). The `recoveryTasks/` legacy key does NOT need
     /// cleanup here — Delete never wrote to it.
     async fn release_delete_marker(&self, extent_id: u64) {
-        if let Some(etcd) = &self.etcd {
-            if let Err(e) = etcd
-                .put_and_delete_txn(Vec::new(), vec![Self::extent_inflight_key(extent_id)])
-                .await
-            {
-                tracing::warn!(
-                    extent_id,
-                    error = %e,
-                    "failed to clear Delete inflight marker; \
-                     will retry on next loop iteration if state is consistent"
-                );
-                return;
-            }
+        // Compared with the marker as it stands: its record and revision.
+        if let Err(e) = self.remove_extent_inflight_marker(extent_id).await {
+            tracing::warn!(
+                extent_id,
+                error = %e,
+                "failed to clear Delete inflight marker; \
+                 will retry on next loop iteration if state is consistent"
+            );
         }
-        self.commit_extent_inflight_release(extent_id);
     }
 
     /// Resolve every replica node-id of `extent` to a shard-routed
@@ -711,7 +705,9 @@ impl AutumnManager {
         if let Some(etcd) = &self.etcd {
             let key = extent_delete_retry_key(extent_id);
             let value = autumn_rpc::manager_rpc::rkyv_encode(&entry).to_vec();
-            etcd.put_msgs_txn(vec![(key, value)]).await?;
+            let was = self.failed_deletes.borrow().get(&extent_id).map(|e| rkyv_encode(e).to_vec());
+            let cmp = vec![Self::compare_was(&key, was)];
+            etcd.put_delete_txn_compare(vec![(key, value)], vec![], cmp).await?;
         }
         self.failed_deletes.borrow_mut().insert(extent_id, entry);
         Ok(())
@@ -756,6 +752,9 @@ impl AutumnManager {
 
             for mut entry in due {
                 let extent_id = entry.extent_id;
+                // The entry as this tick read it: a hand-off that replaced it
+                // during the deletes below fails the compare and is kept.
+                let was = rkyv_encode(&entry).to_vec();
                 let mut still_pending = Vec::new();
                 let addrs = std::mem::take(&mut entry.pending_targets);
                 for addr in addrs {
@@ -773,27 +772,21 @@ impl AutumnManager {
                         attempts = entry.attempts + 1,
                         "persisted-retry delete finally acked on every replica",
                     );
-                    self.failed_deletes.borrow_mut().remove(&extent_id);
                     if let Some(etcd) = &self.etcd {
                         let key = extent_delete_retry_key(extent_id);
-                        if let Err(e) = etcd.put_and_delete_txn(Vec::new(), vec![key]).await {
+                        let cmp = vec![Self::compare_was(&key, Some(was))];
+                        if let Err(e) = etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await {
+                            // Kept as it stands; the next tick tries again
+                            // (the deletes it repeats are idempotent).
                             tracing::warn!(
                                 extent_id,
                                 error = %e,
                                 "failed to clear retry etcd key; will re-clear next tick"
                             );
-                            // Re-insert so the next tick retries clearing.
-                            self.failed_deletes.borrow_mut().insert(
-                                extent_id,
-                                MgrExtentDeleteRetry {
-                                    extent_id,
-                                    pending_targets: Vec::new(),
-                                    attempts: entry.attempts.saturating_add(1),
-                                    last_attempt_at: now,
-                                },
-                            );
+                            continue;
                         }
                     }
+                    self.failed_deletes.borrow_mut().remove(&extent_id);
                     continue;
                 }
                 entry.pending_targets = still_pending;
@@ -802,12 +795,14 @@ impl AutumnManager {
                 if let Some(etcd) = &self.etcd {
                     let key = extent_delete_retry_key(extent_id);
                     let value = autumn_rpc::manager_rpc::rkyv_encode(&entry).to_vec();
-                    if let Err(e) = etcd.put_msgs_txn(vec![(key, value)]).await {
+                    let cmp = vec![Self::compare_was(&key, Some(was))];
+                    if let Err(e) = etcd.put_delete_txn_compare(vec![(key, value)], vec![], cmp).await {
                         tracing::warn!(
                             extent_id,
                             error = %e,
-                            "failed to update retry etcd key; in-memory still updated"
+                            "failed to update retry etcd key; kept as it stands"
                         );
+                        continue;
                     }
                 }
                 self.failed_deletes.borrow_mut().insert(extent_id, entry);

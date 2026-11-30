@@ -5143,7 +5143,10 @@ impl AutumnManager {
                 Self::persist_kv_entry("streams", stream.stream_id, stream),
                 Self::persist_kv_entry("extents", extent.extent_id, extent),
             ];
-            let cmp = vec![Self::extent_absent(extent.extent_id)];
+            let cmp = vec![
+                Self::compare_was(&format!("streams/{}", stream.stream_id), None),
+                Self::extent_absent(extent.extent_id),
+            ];
             etcd.put_delete_txn_compare(kvs, vec![], cmp).await?;
         }
         Ok(())

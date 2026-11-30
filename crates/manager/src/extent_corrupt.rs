@@ -34,6 +34,12 @@ pub(crate) fn extent_corrupt_key(extent_id: u64) -> String {
     format!("{EXTENT_CORRUPT_PREFIX}{extent_id}")
 }
 
+/// What `extentCorrupt/<id>` holds for the bitmap memory has: nothing for an
+/// empty one (the key is deleted when the last bit clears).
+fn corrupt_bytes(bits: u32) -> Option<Vec<u8>> {
+    (bits != 0).then(|| bits.to_le_bytes().to_vec())
+}
+
 /// What isolating the reported replicas of one extent would do.
 ///
 /// Extracted so the two evidence sources — a partition server that failed a WAL
@@ -225,18 +231,16 @@ impl AutumnManager {
         if bits == 0 {
             return Ok(());
         }
-        let merged = self.corrupt_slots_of(extent_id) | bits;
+        let was = self.corrupt_slots_of(extent_id);
+        let merged = was | bits;
         if let Some(etcd) = &self.etcd {
             let key = extent_corrupt_key(extent_id);
-            etcd.put_and_delete_txn(vec![(key, merged.to_le_bytes().to_vec())], vec![])
+            let cmp = vec![Self::compare_was(&key, corrupt_bytes(was))];
+            etcd.put_delete_txn_compare(vec![(key, merged.to_le_bytes().to_vec())], vec![], cmp)
                 .await?;
         }
-        // OR, not overwrite: another report may have landed during the write.
-        *self
-            .extent_corrupt_slots
-            .borrow_mut()
-            .entry(extent_id)
-            .or_insert(0) |= merged;
+        // The compare held: no other write of the key landed since `was`.
+        self.extent_corrupt_slots.borrow_mut().insert(extent_id, merged);
         Ok(())
     }
 
@@ -261,19 +265,22 @@ impl AutumnManager {
         cleared_mask: u32,
         baseline: Vec<u8>,
     ) -> Result<u32, AppError> {
-        let merged = self.corrupt_slots_of(updated.extent_id) | cleared_mask;
+        let marked_was = self.corrupt_slots_of(updated.extent_id);
+        let merged = marked_was | cleared_mask;
         if let Some(etcd) = &self.etcd {
             let key = format!("extents/{}", updated.extent_id);
-            etcd.put_delete_txn_cas(
+            let mark_key = extent_corrupt_key(updated.extent_id);
+            let cmp = vec![
+                autumn_etcd::Cmp::value(key.as_bytes(), baseline.as_slice()),
+                Self::compare_was(&mark_key, corrupt_bytes(marked_was)),
+            ];
+            etcd.put_delete_txn_compare(
                 vec![
-                    (key.clone(), crate::persist::encode(updated)),
-                    (
-                        extent_corrupt_key(updated.extent_id),
-                        merged.to_le_bytes().to_vec(),
-                    ),
+                    (key, crate::persist::encode(updated)),
+                    (mark_key, merged.to_le_bytes().to_vec()),
                 ],
                 vec![],
-                vec![(key, baseline)],
+                cmp,
             )
             .await?;
         }
@@ -298,10 +305,11 @@ impl AutumnManager {
         }
         if let Some(etcd) = &self.etcd {
             let key = extent_corrupt_key(extent_id);
+            let cmp = vec![Self::compare_was(&key, corrupt_bytes(cur))];
             if next == 0 {
-                etcd.put_and_delete_txn(vec![], vec![key]).await?;
+                etcd.put_delete_txn_compare(vec![], vec![key], cmp).await?;
             } else {
-                etcd.put_and_delete_txn(vec![(key, next.to_le_bytes().to_vec())], vec![])
+                etcd.put_delete_txn_compare(vec![(key, next.to_le_bytes().to_vec())], vec![], cmp)
                     .await?;
             }
         }
@@ -316,18 +324,15 @@ impl AutumnManager {
 
     /// Drop an extent's marks when the extent itself is gone.
     pub(crate) async fn forget_corrupt_slots(&self, extent_id: u64) -> Result<(), AppError> {
-        let had = self
-            .extent_corrupt_slots
-            .borrow_mut()
-            .remove(&extent_id)
-            .is_some();
-        if !had {
+        let Some(was) = self.extent_corrupt_slots.borrow().get(&extent_id).copied() else {
             return Ok(());
-        }
+        };
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(vec![], vec![extent_corrupt_key(extent_id)])
-                .await?;
+            let key = extent_corrupt_key(extent_id);
+            let cmp = vec![Self::compare_was(&key, corrupt_bytes(was))];
+            etcd.put_delete_txn_compare(vec![], vec![key], cmp).await?;
         }
+        self.extent_corrupt_slots.borrow_mut().remove(&extent_id);
         Ok(())
     }
 

@@ -1,7 +1,7 @@
-//! Every write of an `extents/<id>` record rewrites the whole record. One
-//! writer's etcd write is held in flight (`FENCED_TXN_TEST_HOLD_*`) while
-//! another writer of that record commits; released, it must not undo that
-//! writer.
+//! Every manager etcd write compares the key it writes with the value it was
+//! decided on. One writer's etcd write is held in flight
+//! (`FENCED_TXN_TEST_HOLD_*`) while another writer of that key commits;
+//! released, it must not undo that writer.
 //!
 //! - Isolating a corrupt replica while a split adds a reference to the extent.
 //!   Overwritten with the isolation's older copy, etcd says one reference
@@ -21,6 +21,10 @@
 //!   a split and written after it: the same, from the region record.
 //! - A split whose etcd write takes more than a second: the next split of the
 //!   same partition compares against what the first one wrote.
+//! - Two presplit recordings on one namespace: the second's points were
+//!   overwritten by the first's union.
+//! - A maintenance override expiring while the node is fenced: the expiry's
+//!   delete removed the fence.
 //!
 //! Spawns `etcd` from `$PATH`.
 
@@ -180,8 +184,20 @@ fn hold_next_write_of(extent: u64) -> u64 {
     before
 }
 
+/// Arms the hold for the next etcd write of `key` (by prefix).
+fn hold_next_write_of_key(key: &str) -> u64 {
+    *PREFIX.lock().unwrap() = key.to_string();
+    let before = PARKED.load(Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+    before
+}
+
 async fn wait_parked(before: u64, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_parked_for(before, what, Duration::from_secs(10)).await
+}
+
+async fn wait_parked_for(before: u64, what: &str, within: Duration) {
+    let deadline = Instant::now() + within;
     while PARKED.load(Ordering::Relaxed) == before {
         assert!(Instant::now() < deadline, "{what}: the write never reached the hold");
         compio::time::sleep(Duration::from_millis(5)).await;
@@ -492,5 +508,87 @@ fn a_split_slower_than_a_second_does_not_block_the_next() {
         let again = MultiModifySplitReq { mid_key: b"f".to_vec(), ..split_req(&c) };
         let r: CodeResp = rkyv_decode(&mgr.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&again)).await.unwrap()).unwrap();
         assert_eq!(r.code, CODE_OK, "the next split: {}", r.message);
+    });
+}
+
+#[test]
+fn concurrent_presplit_recordings_keep_both_points() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        let r: NamespaceCreateResp = rkyv_decode(
+            &mgr.call(MSG_NAMESPACE_CREATE, rkyv_encode(&NamespaceCreateReq { name: "ns".into(), presplit: vec![] }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(r.code, CODE_OK, "namespace create: {}", r.message);
+        let record = |points: &[&[u8]]| {
+            let (m, req) = (mgr.clone(), NamespaceSetPresplitReq { name: "ns".into(), points: points.iter().map(|p| p.to_vec()).collect() });
+            compio::runtime::spawn(async move {
+                let resp = m.call(MSG_NAMESPACE_SET_PRESPLIT, rkyv_encode(&req)).await.expect("set presplit");
+                rkyv_decode::<CodeResp>(&resp).expect("decode")
+            })
+        };
+        let before = PARKED.load(Ordering::Relaxed);
+        *PREFIX.lock().unwrap() = "namespace/ns".into();
+        ARMED.store(true, Ordering::Relaxed);
+        let first = record(&[b"ns/a"]);
+        wait_parked(before, "the first recording").await;
+        let second = record(&[b"ns/b"]);
+        compio::time::sleep(Duration::from_millis(300)).await;
+        ARMED.store(false, Ordering::Relaxed);
+        let (first, second) = (first.await.expect("first"), second.await.expect("second"));
+        assert_eq!((first.code, second.code), (CODE_OK, CODE_OK), "{} / {}", first.message, second.message);
+
+        let points = |mgr: Rc<RpcClient>| async move {
+            let resp = mgr.call(MSG_NAMESPACE_LIST, bytes::Bytes::new()).await.expect("list");
+            let r: NamespaceListResp = rkyv_decode(&resp).expect("decode");
+            r.namespaces.into_iter().find(|n| n.name == "ns").expect("ns").presplit
+        };
+        let both = vec![b"ns/a".to_vec(), b"ns/b".to_vec()];
+        assert_eq!(points(mgr.clone()).await, both, "the leader's own view");
+        let mgr2 = after_failover(&c).await;
+        assert_eq!(points(mgr2).await, both, "etcd lost a recording");
+    });
+}
+
+#[test]
+fn an_expiring_maintenance_does_not_remove_a_fence() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        let node = extent(&mgr, c.extent).await.expect("extent").replicates[0];
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let req = SetNodeMaintenanceReq { node_id: node, reason: "test".into(), set_by: "test".into(), expire_at: now + 2 };
+        let r: CodeResp = rkyv_decode(&mgr.call(MSG_SET_NODE_MAINTENANCE, rkyv_encode(&req)).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "maintenance: {}", r.message);
+
+        // The expiry (the recovery tick, every 2 s) is held before its delete.
+        let before = hold_next_write_of_key(&format!("node_override/{node}"));
+        wait_parked_for(before, "the expiry", Duration::from_secs(20)).await;
+        let req = FenceNodeReq { node_id: node, reason: "test".into(), set_by: "test".into(), force: true };
+        let m = mgr.clone();
+        let fence = compio::runtime::spawn(async move {
+            let resp = m.call(MSG_FENCE_NODE, rkyv_encode(&req)).await.expect("fence");
+            rkyv_decode::<CodeResp>(&resp).expect("decode")
+        });
+        compio::time::sleep(Duration::from_millis(300)).await;
+        ARMED.store(false, Ordering::Relaxed);
+        let r = fence.await.expect("fence task");
+        assert_eq!(r.code, CODE_OK, "fence: {}", r.message);
+        // Give a refused expiry its next tick: the fence has no expiry.
+        compio::time::sleep(Duration::from_secs(3)).await;
+
+        let kind = |mgr: Rc<RpcClient>| async move {
+            let resp = mgr.call(MSG_LIST_NODE_STATES, bytes::Bytes::new()).await.expect("node states");
+            let r: ListNodeStatesResp = rkyv_decode(&resp).expect("decode");
+            r.nodes.into_iter().find(|n| n.node_id == node).expect("node").operator_override.map(|o| o.kind)
+        };
+        assert_eq!(kind(mgr.clone()).await, Some(NODE_OVERRIDE_FENCED), "the leader's own view");
+        let mgr2 = after_failover(&c).await;
+        assert_eq!(kind(mgr2).await, Some(NODE_OVERRIDE_FENCED), "etcd lost the fence");
     });
 }

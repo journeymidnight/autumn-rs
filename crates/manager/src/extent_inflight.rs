@@ -248,11 +248,11 @@ impl AutumnManager {
             let extra_cmp = vec![Cmp::create_revision(key.as_bytes(), 0)];
             let put_op = autumn_etcd::Op::put(key.as_bytes(), &value);
             let mut puts = vec![put_op];
+            let mut extra_cmp = extra_cmp;
             if let Some(record) = &recovery {
-                puts.push(autumn_etcd::Op::put(
-                    crate::recovery_attempt::key(extent_id),
-                    crate::persist::encode(record),
-                ));
+                let key = crate::recovery_attempt::key(extent_id);
+                extra_cmp.push(Cmp::create_revision(key.as_bytes(), 0));
+                puts.push(autumn_etcd::Op::put(key, crate::persist::encode(record)));
             }
             match etcd.txn_fenced_revision(extra_cmp, puts).await? {
                 Some(rev) => rev as u64,
@@ -611,8 +611,20 @@ impl AutumnManager {
                 })
             })
             .collect();
+        // Each marker as judged stale: the hand-offs below await, and a marker
+        // taken again meanwhile is not the one judged.
+        let stale: Vec<_> = stale
+            .into_iter()
+            .filter_map(|(eid, kind, age)| match self.snapshot_inflight(eid, kind) {
+                Ok(snapshot) => Some((eid, kind, age, snapshot)),
+                Err(e) => {
+                    tracing::warn!(extent_id = eid, op = ?kind, error = %e, "stale inflight marker not swept");
+                    None
+                }
+            })
+            .collect();
         let mut released = 0usize;
-        for (eid, kind, age_secs) in stale {
+        for (eid, kind, age_secs, snapshot) in stale {
             // ConvertToEc is not released by age: a long encode is slow, not
             // stuck. Events cancel it (an abnormal target, the attempt's own
             // report).
@@ -651,13 +663,11 @@ impl AutumnManager {
                     continue;
                 }
             }
-            // Atomic etcd delete under leader fence. On error, log and
-            // skip — next tick will retry.
-            if let Some(etcd) = &self.etcd {
-                if let Err(e) = etcd
-                    .put_and_delete_txn(Vec::new(), vec![Self::extent_inflight_key(eid)])
-                    .await
-                {
+            // Deleted compared with that marker. On error, log and skip —
+            // next tick will retry.
+            {
+                let delete = vec![autumn_etcd::Op::delete(Self::extent_inflight_key(eid))];
+                if let Err(e) = self.commit_inflight_txn(&snapshot, vec![], delete).await {
                     tracing::warn!(
                         extent_id = eid,
                         op = ?kind,

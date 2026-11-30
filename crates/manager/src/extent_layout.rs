@@ -50,20 +50,17 @@ impl AutumnManager {
     /// unbounded growth on a long-lived cluster, and the key would outlive
     /// every trace of what it described.
     pub(crate) async fn forget_payload_location(&self, extent_id: u64) -> Result<(), AppError> {
-        let had = self
-            .extent_payload_location
-            .borrow_mut()
-            .remove(&extent_id)
-            .is_some();
-        if !had {
+        let Some(was) = self.extent_payload_location.borrow().get(&extent_id).copied() else {
             // Never persisted (the overwhelmingly common `InDat` case) — no key
             // to delete, so skip the round-trip.
             return Ok(());
-        }
+        };
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(Vec::new(), vec![extent_layout_key(extent_id)])
-                .await?;
+            let key = extent_layout_key(extent_id);
+            let cmp = vec![Self::compare_was(&key, Some(vec![was.as_byte()]))];
+            etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await?;
         }
+        self.extent_payload_location.borrow_mut().remove(&extent_id);
         Ok(())
     }
 

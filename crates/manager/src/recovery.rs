@@ -1247,7 +1247,7 @@ impl AutumnManager {
                 None => return Err(AppError::NotFound(format!("extent {}", task.extent_id))),
             }
         };
-        self.commit_inflight_extent(&snapshot, baseline, updated_extent.clone(), vec![])
+        self.commit_inflight_extent(&snapshot, baseline, updated_extent.clone(), vec![], vec![])
             .await?;
         drop(_lifecycle);
         // Op-ledger: the extent layout is repaired — close the recovery entry
@@ -1974,10 +1974,26 @@ impl AutumnManager {
                 }
             })
             .collect();
+        if expired.is_empty() {
+            return;
+        }
+        // With every other writer of the overrides: a fence or a new
+        // maintenance set since is not deleted with the expired one.
+        let _lifecycle = self.node_lifecycle_lock.lock().await;
         for id in expired {
+            let was = match self.node_overrides.borrow().get(&id) {
+                Some(o) if o.kind == NODE_OVERRIDE_MAINTENANCE && o.expire_at > 0 && o.expire_at <= now => {
+                    autumn_rpc::manager_rpc::rkyv_encode(o).to_vec()
+                }
+                _ => continue,
+            };
             let key = format!("{}{}", crate::NODE_OVERRIDE_PREFIX, id);
             if let Some(etcd) = &self.etcd {
-                let _ = etcd.put_and_delete_txn(Vec::new(), vec![key]).await;
+                let cmp = vec![Self::compare_was(&key, Some(was))];
+                if let Err(e) = etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await {
+                    tracing::warn!(node_id = id, error = %e, "expired maintenance override not cleared; next tick");
+                    continue;
+                }
             }
             self.node_overrides.borrow_mut().remove(&id);
             tracing::info!(node_id = id, "Maintenance override expired; auto-cleared");
@@ -2718,8 +2734,7 @@ impl crate::AutumnManager {
                     match s.extents.get(&updated.extent_id) {
                         Some(live) if live.eversion == eversion => {
                             s.extents.insert(updated.extent_id, updated.clone());
-                            // OR, not overwrite: a concurrent report of another slot may
-                            // have recorded its bit while this write was in flight.
+                            // The compared write held: etcd has exactly these bits.
                             *self
                                 .extent_corrupt_slots
                                 .borrow_mut()
@@ -2755,11 +2770,14 @@ impl crate::AutumnManager {
                         if let Err(e) =
                             self.mark_slots_corrupt(extent_id, 1u32 << slot).await
                         {
+                            // A concurrent write of the marks (a clear, another
+                            // finding) won the compare: check the copy again.
                             tracing::warn!(
                                 extent_id = extent_id,
                                 error = %e,
                                 "could not record why an already-dark slot is dark"
                             );
+                            return RotFinding::Stale;
                         }
                     }
                 }
@@ -3347,7 +3365,7 @@ impl crate::AutumnManager {
 
     /// Delete `extent_id`'s marker (etcd first, then memory); its kind, or
     /// `None` when there was none.
-    async fn remove_extent_inflight_marker(
+    pub(crate) async fn remove_extent_inflight_marker(
         &self,
         extent_id: u64,
     ) -> Result<Option<crate::extent_inflight::ExtentOpKind>, AppError> {
@@ -3454,14 +3472,14 @@ impl crate::AutumnManager {
             extent_id,
             crate::extent_inflight::ExtentOpKind::ConvertToEc,
         )?;
+        let layout_key = crate::extent_layout::extent_layout_key(extent_id);
+        let layout_was = self.extent_payload_location.borrow().get(&extent_id).map(|l| vec![l.as_byte()]);
         self.commit_inflight_extent(
             &snapshot,
             baseline,
             updated,
-            vec![autumn_etcd::Op::put(
-                crate::extent_layout::extent_layout_key(extent_id),
-                [PayloadLocation::InShardFile.as_byte()],
-            )],
+            vec![autumn_etcd::Op::put(layout_key.clone(), [PayloadLocation::InShardFile.as_byte()])],
+            vec![Self::compare_was(&layout_key, layout_was)],
         )
         .await?;
         self.commit_payload_location(extent_id, PayloadLocation::InShardFile);

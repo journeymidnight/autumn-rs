@@ -61,10 +61,14 @@ impl AutumnManager {
             let key = Self::extent_inflight_key(snapshot.extent_id);
             comparisons.push(Cmp::mod_revision(&key, snapshot.nonce as i64));
             comparisons.push(Cmp::value(&key, &snapshot.record));
-            if let Some(record) = &snapshot.recovery_record {
-                let key = crate::recovery_attempt::key(snapshot.extent_id);
-                comparisons.push(Cmp::mod_revision(&key, snapshot.nonce as i64));
-                comparisons.push(Cmp::value(&key, record));
+            let key = crate::recovery_attempt::key(snapshot.extent_id);
+            match &snapshot.recovery_record {
+                Some(record) => {
+                    comparisons.push(Cmp::mod_revision(&key, snapshot.nonce as i64));
+                    comparisons.push(Cmp::value(&key, record));
+                }
+                // Only a Recovery marker has one; the delete is of nothing.
+                None => comparisons.push(Cmp::create_revision(&key, 0)),
             }
             if !etcd.txn_fenced(comparisons, operations, vec![]).await? {
                 return Err(AppError::Precondition(
@@ -96,12 +100,15 @@ impl AutumnManager {
         baseline: Vec<u8>,
         updated: ExtentRecord,
         mut extra_operations: Vec<autumn_etcd::proto::RequestOp>,
+        // Compares on the keys of `extra_operations`.
+        extra_comparisons: Vec<autumn_etcd::proto::Compare>,
     ) -> Result<(), AppError> {
         let extent_id = snapshot.extent_id;
         let key = format!("extents/{extent_id}");
         extra_operations.push(Op::put(&key, crate::persist::encode(&updated)));
         extra_operations.push(Op::delete(Self::extent_inflight_key(extent_id)));
         let mut comparisons = vec![Cmp::value(&key, &baseline)];
+        comparisons.extend(extra_comparisons);
         if snapshot.recovery_record.is_some() {
             let task = self
                 .extent_inflight_payload_recovery(extent_id)

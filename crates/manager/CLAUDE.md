@@ -1595,6 +1595,23 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   touching the store, (2) persist to etcd, (3) apply to memory. A crash between (1)
   and (2) leaves etcd and memory consistent. Any new persistent-state handler MUST
   follow this.
+- **The per-extent side records and other shared keys compare too.**
+  `extentCorrupt/<id>` (mark, clear, forget, and the mark the isolation
+  writes) compares with the bitmap memory holds (none for an empty one) and
+  sets memory to what it wrote; forgetting is etcd-first. `extentDeleteRetry/<id>`
+  compares with the entry as read (the retry loop keeps an entry a hand-off
+  replaced during its deletes). `extent_inflight/<id>` deletes (the delete
+  loop's release, the stale sweep) go through `commit_inflight_txn` with a
+  snapshot taken before any await, and a marker's `recoveryAttempt/<id>` is
+  created absent and, for a marker without one, deleted absent.
+  `extentLayout/<id>` compares on the EC flip and on forget. The maintenance
+  expiry takes `node_lifecycle_lock` and compares the override it saw, so a
+  fence set meanwhile stays; a namespace's presplit record takes
+  `namespace_admin_lock` and compares the row. A new stream's record is
+  created absent. `tests/etcd_write_races.rs`
+  (`concurrent_presplit_recordings_keep_both_points`,
+  `an_expiring_maintenance_does_not_remove_a_fence`; red without the lock /
+  without lock and compare).
 - **Partition-layer records (`psNodes/`, `partitions/`, `regions/`) go through
   `commit_partition_layer`.** Rebalance, PS registration, partition upsert and PS
   eviction place regions with `rebalance_regions`, which works on the whole
@@ -1618,7 +1635,7 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   (`mirror_partition_snapshot`, deleted): cloned between a split's etcd write and
   its memory apply, it wrote the pre-split range back, and after the next
   leader's replay two partitions covered the same keys.
-  `tests/extent_record_races_etcd.rs` (`a_late_partition_upsert_does_not_undo_a_split`:
+  `tests/etcd_write_races.rs` (`a_late_partition_upsert_does_not_undo_a_split`:
   red with every record written; `a_late_rebalance_does_not_undo_a_split`: the
   split waits for the held rebalance and splits the moved partition, red
   without the lock; `a_split_slower_than_a_second_does_not_block_the_next`: red
@@ -1745,7 +1762,7 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   again, a scrub finding is checked again, and the stream client retries the
   allocation (a transient conflict, `retry_manager_call`), which then finds
   the tail sealed.
-  `tests/extent_record_races_etcd.rs` (real etcd, the write held by
+  `tests/etcd_write_races.rs` (real etcd, the write held by
   `FENCED_TXN_TEST_HOLD_*`; each case red without its compare).
 
 ## Background-loop resilience

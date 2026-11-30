@@ -820,12 +820,16 @@ impl AutumnManager {
         }
         let req: NamespaceSetPresplitReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
+        // Serialized with create and delete; the row is compared with what was
+        // read, so a union is never written over another one.
+        let _admin = self.namespace_admin_lock.lock().await;
         // Build the updated row WITHOUT touching the live map: etcd is written
         // first and memory only commits on success, same discipline as
         // `handle_namespace_create`. Mutating in place and then failing to
         // persist would leave memory claiming boundaries that a leader failover
         // (which replays from etcd) would silently forget — merge would then
         // start allowing what this leader refuses.
+        let was = self.namespaces.borrow().get(&req.name).map(crate::persist::encode);
         let mut updated = match self.namespaces.borrow().get(&req.name) {
             Some(row) => row.clone(),
             None => {
@@ -845,8 +849,9 @@ impl AutumnManager {
         updated.presplit.sort();
         if let Some(etcd) = &self.etcd {
             let key = format!("{}{}", crate::NAMESPACE_PREFIX, req.name);
+            let cmp = vec![Self::compare_was(&key, was)];
             if let Err(err) = etcd
-                .put_msgs_txn(vec![(key, crate::persist::encode(&updated))])
+                .put_delete_txn_compare(vec![(key, crate::persist::encode(&updated))], vec![], cmp)
                 .await
             {
                 return Ok(rkyv_encode(&CodeResp {
@@ -1163,8 +1168,7 @@ impl AutumnManager {
                 }
             }
             s.extents.insert(updated.extent_id, updated.clone());
-            // OR, not overwrite: a concurrent report of another slot may
-            // have recorded its bit while this write was in flight.
+            // The compared write held: etcd has exactly these bits.
             *self
                 .extent_corrupt_slots
                 .borrow_mut()
