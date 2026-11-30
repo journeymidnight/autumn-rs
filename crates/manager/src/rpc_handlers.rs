@@ -1429,6 +1429,7 @@ impl AutumnManager {
             // etcd-first — mirror (node + optional uuid adoption)
             // BEFORE the in-memory apply; a crash mid-mirror leaves the new
             // leader routing to the OLD layout, never a half-applied new one.
+            let node_was = existing_node.clone();
             let has_location = !req.addr.is_empty();
             let addr_changed = has_location && existing_node.address != req.addr;
             let ports_changed = has_location && existing_node.shard_ports != req.shard_ports;
@@ -1446,7 +1447,7 @@ impl AutumnManager {
                 if adopt {
                     existing_node.node_uuid = req.node_uuid.clone();
                 }
-                if let Err(err) = self.mirror_register_node(&existing_node, &[]).await {
+                if let Err(err) = self.mirror_register_node(&existing_node, Some(&node_was), &[]).await {
                     return Ok(rkyv_encode(&RegisterNodeResp {
                         code: Self::err_to_code(&err),
                         message: err.to_string(),
@@ -1522,7 +1523,7 @@ impl AutumnManager {
             (node, disk_infos, uuid_map, node_id)
         };
 
-        if let Err(err) = self.mirror_register_node(&node, &disk_infos).await {
+        if let Err(err) = self.mirror_register_node(&node, None, &disk_infos).await {
             return Ok(rkyv_encode(&RegisterNodeResp {
                 code: Self::err_to_code(&err),
                 message: err.to_string(),
@@ -3912,7 +3913,7 @@ impl AutumnManager {
     //
     // Single-txn etcd commit — crash mid-merge means no state
     // change. Inflight checks + verify-at-apply on
-    // pre_bump_eversion. The leader fence is already applied via put_and_delete_txn.
+    // pre_bump_eversion. The leader fence is already applied via fenced txn.
     /// The merge txn with no source fence, for unit tests of the txn itself.
     #[cfg(test)]
     pub(crate) async fn handle_multi_modify_merge(&self, payload: Bytes) -> HandlerResult {
@@ -6954,7 +6955,8 @@ impl AutumnManager {
         let key = format!("{}{}", crate::NODE_OVERRIDE_PREFIX, req.node_id);
         let value = rkyv_encode(&ovr).to_vec();
         if let Some(etcd) = &self.etcd {
-            if let Err(err) = etcd.put_msgs_txn(vec![(key, value)]).await {
+            let cmp = vec![self.node_override_was(&key, req.node_id)];
+            if let Err(err) = etcd.put_delete_txn_compare(vec![(key, value)], vec![], cmp).await {
                 self.append_audit(MgrAuditEntry {
                     op: AUDIT_OP_SET_NODE_MAINTENANCE,
                     node_id: req.node_id,
@@ -6984,6 +6986,14 @@ impl AutumnManager {
         Self::code_resp(CODE_OK, String::new())
     }
 
+    fn node_override_was(&self, key: &str, node_id: u64) -> autumn_etcd::proto::Compare {
+        Self::compare_was(key, self.node_overrides.borrow().get(&node_id).map(|o| rkyv_encode(o).to_vec()))
+    }
+
+    fn decommissioned_was(&self, key: &str, node_id: u64) -> autumn_etcd::proto::Compare {
+        Self::compare_was(key, self.decommissioned.borrow().get(&node_id).map(|o| rkyv_encode(o).to_vec()))
+    }
+
     pub async fn handle_clear_node_override(&self, payload: Bytes) -> HandlerResult {
         let _lifecycle = self.node_lifecycle_lock.lock().await;
         if let Err(err) = self.ensure_leader() {
@@ -6998,8 +7008,12 @@ impl AutumnManager {
         // could never rejoin under its old identity).
         let tomb_key = format!("{}{}", crate::DECOMMISSIONED_PREFIX, req.node_id);
         if let Some(etcd) = &self.etcd {
+            let cmp = vec![
+                self.node_override_was(&key, req.node_id),
+                self.decommissioned_was(&tomb_key, req.node_id),
+            ];
             if let Err(err) = etcd
-                .put_and_delete_txn(Vec::new(), vec![key, tomb_key])
+                .put_delete_txn_compare(Vec::new(), vec![key, tomb_key], cmp)
                 .await
             {
                 self.append_audit(MgrAuditEntry {
@@ -7112,7 +7126,8 @@ impl AutumnManager {
         let key = format!("{}{}", crate::NODE_OVERRIDE_PREFIX, req.node_id);
         let value = rkyv_encode(&ovr).to_vec();
         if let Some(etcd) = &self.etcd {
-            etcd.put_msgs_txn(vec![(key, value)]).await?;
+            let cmp = vec![self.node_override_was(&key, req.node_id)];
+            etcd.put_delete_txn_compare(vec![(key, value)], vec![], cmp).await?;
         }
         self.node_overrides.borrow_mut().insert(req.node_id, ovr);
         // Do NOT bump partition owner-lock revisions when
@@ -7348,10 +7363,21 @@ impl AutumnManager {
             .unwrap_or_default();
         let disk_keys: Vec<String> = disk_ids.iter().map(|d| format!("disks/{}", d)).collect();
         if let Some(etcd) = &self.etcd {
+            let mut cmp = vec![
+                self.decommissioned_was(&tomb_key, req.node_id),
+                self.node_override_was(&override_key, req.node_id),
+            ];
+            {
+                let s = self.store.inner.borrow();
+                cmp.push(Self::compare_was(&node_key, s.nodes.get(&req.node_id).map(crate::persist::encode)));
+                for (did, k) in disk_ids.iter().zip(&disk_keys) {
+                    cmp.push(Self::compare_was(k, s.disks.get(did).map(Self::disk_record_was)));
+                }
+            }
             let mut deletes = vec![override_key.clone(), node_key.clone()];
             deletes.extend(disk_keys.iter().cloned());
             if let Err(e) = etcd
-                .put_and_delete_txn(vec![(tomb_key, tomb_val)], deletes)
+                .put_delete_txn_compare(vec![(tomb_key, tomb_val)], deletes, cmp)
                 .await
             {
                 return Err((Self::err_to_code(&e), e.to_string(), vec![], vec![]));
@@ -7454,7 +7480,7 @@ impl AutumnManager {
     // Design: `docs/fs_lease_design.md`. Manager is the single
     // decision-maker; writer leases are persisted to etcd while reader
     // leases stay in-memory only. Every etcd write routes through
-    // `put_msgs_txn` / `put_and_delete_txn` so the leader fence
+    // compared fenced txns so the leader fence
     // travels with it.
 
     pub async fn handle_acquire_lease(&self, payload: Bytes) -> HandlerResult {
@@ -7537,7 +7563,8 @@ impl AutumnManager {
                     let key = format!("{}{}", crate::INODE_LEASES_PREFIX, req.ino);
                     let value = rkyv_encode(&record).to_vec();
                     if let Some(etcd) = &self.etcd {
-                        if let Err(e) = etcd.put_msgs_txn(vec![(key, value)]).await {
+                        let cmp = vec![Self::compare_was(&key, self.inode_lease_records.borrow().get(&req.ino).cloned())];
+                        if let Err(e) = etcd.put_delete_txn_compare(vec![(key, value.clone())], vec![], cmp).await {
                             // Precise revert that
                             // also rewinds the force-revoke
                             // version bump + DROPS the deferred
@@ -7557,6 +7584,9 @@ impl AutumnManager {
                                 message: e.to_string(),
                                 lease: None,
                             }));
+                        }
+                        if self.etcd.as_ref().map(|e| e.term()) == term {
+                            self.inode_lease_records.borrow_mut().insert(req.ino, value);
                         }
                     }
                 }
@@ -7696,7 +7726,9 @@ impl AutumnManager {
         if let crate::inode_lease::ReleaseOutcome::WriterClosed { .. } = preview {
             let key = format!("{}{}", crate::INODE_LEASES_PREFIX, req.ino);
             if let Some(etcd) = &self.etcd {
-                if let Err(e) = etcd.put_and_delete_txn(vec![], vec![key]).await {
+                let cmp = vec![Self::compare_was(&key, self.inode_lease_records.borrow().get(&req.ino).cloned())];
+                let term = self.lease_term();
+                if let Err(e) = etcd.put_delete_txn_compare(vec![], vec![key], cmp).await {
                     // Etcd failed; leave the in-memory writer in
                     // place + surface the error so the client
                     // retries. The TTL revoke loop is the eventual
@@ -7706,6 +7738,9 @@ impl AutumnManager {
                         message: e.to_string(),
                         new_version: None,
                     }));
+                }
+                if self.lease_term() == term {
+                    self.inode_lease_records.borrow_mut().remove(&req.ino);
                 }
             }
         }
@@ -7781,49 +7816,53 @@ impl AutumnManager {
                 // deadline. Other shapes (reader heartbeat,
                 // writer-not-me cases) leave etcd alone.
                 //
-                // The etcd write is awaited after the in-memory renewal, so
-                // a release or a force-preempt can land in between;
-                // `refresh_writer_record` writes only while the stored
-                // record is still this writer's at this version.
-                if writer_present {
-                    let is_writer = {
-                        let reg = self.inode_leases.borrow();
-                        let me = crate::inode_lease::ClientKey::from_wire(&req.client);
-                        // Only a WRITE holder has a record to refresh.
-                        reg.inodes
-                            .get(&req.ino)
-                            .filter(|s| s.writer_kind == crate::inode_lease::WriterKind::Write)
-                            .and_then(|s| s.writer.as_ref().map(|w| w == &me))
-                            .unwrap_or(false)
-                    };
-                    if is_writer {
-                        let record = self
-                            .inode_leases
-                            .borrow()
-                            .writer_record(req.ino)
-                            .expect("writer just heartbeated successfully");
-                        let key = format!("{}{}", crate::INODE_LEASES_PREFIX, req.ino);
-                        {
-                            use std::sync::atomic::Ordering::Relaxed;
-                            let hold = &crate::HEARTBEAT_REFRESH_TEST_HOLD;
-                            if hold.compare_exchange(1, 2, Relaxed, Relaxed).is_ok() {
-                                while hold.load(Relaxed) == 2 {
-                                    compio::time::sleep(Duration::from_millis(5)).await;
-                                }
+                // The write takes the inode's turn, so no grant or release
+                // commits around it, and looks again whether this client
+                // still writes the inode: a release or a force-preempt may
+                // have landed since the renewal.
+                let is_writer = || {
+                    let reg = self.inode_leases.borrow();
+                    let me = crate::inode_lease::ClientKey::from_wire(&req.client);
+                    // Only a WRITE holder has a record to refresh.
+                    reg.inodes
+                        .get(&req.ino)
+                        .filter(|s| s.writer_kind == crate::inode_lease::WriterKind::Write)
+                        .and_then(|s| s.writer.as_ref().map(|w| w == &me))
+                        .unwrap_or(false)
+                };
+                if writer_present && is_writer() {
+                    {
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let hold = &crate::HEARTBEAT_REFRESH_TEST_HOLD;
+                        if hold.compare_exchange(1, 2, Relaxed, Relaxed).is_ok() {
+                            while hold.load(Relaxed) == 2 {
+                                compio::time::sleep(Duration::from_millis(5)).await;
                             }
                         }
-                        if let Some(etcd) = &self.etcd {
-                            match etcd.refresh_writer_record(&key, &record).await {
+                    }
+                    let turn = match &self.etcd {
+                        Some(_) => self.take_inode_turn(req.ino).await,
+                        None => None,
+                    };
+                    if let (Some(etcd), Some(_turn)) = (&self.etcd, turn) {
+                        let term = self.lease_term();
+                        let record = is_writer()
+                            .then(|| self.inode_leases.borrow().writer_record(req.ino))
+                            .flatten();
+                        if let Some(record) = record {
+                            let key = format!("{}{}", crate::INODE_LEASES_PREFIX, req.ino);
+                            let value = rkyv_encode(&record).to_vec();
+                            let was = self.inode_lease_records.borrow().get(&req.ino).cloned();
+                            match etcd.refresh_writer_record(&key, &value, was).await {
                                 Ok(true) => {
-                                    // Refresh landed; failover-safe.
+                                    if self.lease_term() == term {
+                                        self.inode_lease_records.borrow_mut().insert(req.ino, value);
+                                    }
                                 }
                                 Ok(false) => {
-                                    // Released or taken over since the
-                                    // renewal: the record belongs to
-                                    // whoever changed it.
-                                    tracing::debug!(
+                                    tracing::warn!(
                                         ino = req.ino,
-                                        "heartbeat lease refresh skipped: the record changed hands"
+                                        "heartbeat lease refresh skipped: the record is not the one this leader wrote"
                                     );
                                 }
                                 Err(e) => {

@@ -477,7 +477,7 @@ SDKs stamp the cached epoch on every data-plane request; the PS rejects with
 vp_head replay correctness; `splice_streams_without_new_tail` for row+meta;
 `apply_merge_mutations`). Phases: (1) inflight checks + adjacency + `alloc_ids(1)` +
 `select_nodes` for the new tail `E_new` + eversion/CAS-baseline snapshot; (1.5)
-`alloc_extent_on_node` per replica; (2) single fenced `put_and_delete_txn` (all puts
+`alloc_extent_on_node` per replica; (2) single fenced txn (all puts
 + victim deletes — the linearization point); (3) verify-at-apply + apply.
 
 `handle_merge_partitions` wraps that txn with a TiKV-PrepareMerge-style freeze-drain
@@ -667,7 +667,7 @@ also carries the PS's `/metrics` address, kept in memory only in
 `MetadataState::ps_metrics_addrs` like the slot caps, shown as the overview's
 `ps_servers[].metrics_addr` and listed by `autumn-op info --file-sd`);
 `ps_liveness_check_loop` (2 s) evicts a PS not seen in 10 s — fenced
-`put_and_delete_txn(delete psNodes/<id>)` then `rebalance_regions`. On eviction
+a fenced delete of `psNodes/<id>` then `rebalance_regions`. On eviction
 `handle_heartbeat_ps` returns `CODE_NOT_FOUND` so the PS re-registers +
 `sync_regions_once` (silent `CODE_OK` would leave it invisible as `ps=unknown`).
 `replay_from_etcd` replaces `ps_last_heartbeat` with `now` for every replayed PS
@@ -866,7 +866,7 @@ Invariants:
 - **I1** leader-only writes (leader fence on every `txn_fenced`).
 - **I2** every acquire has a matching release OR `replay_from_etcd` reclaims it.
 - **I3** the release is bundled into the op's apply-done etcd txn
-  (`put_and_delete_txn(extents/<id>, deletes=[extent_inflight/<id>])`) — atomic, no
+  (one fenced txn: `extents/<id>` put, `extent_inflight/<id>` delete) — atomic, no
   separate-round-trip leak window.
 - **I4** replay populates the in-memory shadow BEFORE the dispatch loops spawn
   (ordered in `new_with_etcd`).
@@ -1612,6 +1612,14 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   (`concurrent_presplit_recordings_keep_both_points`,
   `an_expiring_maintenance_does_not_remove_a_fence`; red without the lock /
   without lock and compare).
+- **Nodes, owner locks and inode leases compare too; a debug build checks it.**
+  `nodes/<id>` compares with memory's record (absent for a new node, each new disk
+  absent); `node_override/<id>` and `decommissioned/<id>` with memory's override and
+  tombstone; a removed node's `disks/<id>` with the registered record — `online`
+  changes in memory only (`disk_record_was`). Owner locks and inode leases are in
+  their own bullets. In a debug build `fenced_txn` asserts every put and delete has
+  a compare on its own key and that no delete is a range; leader election and
+  presence write through the raw client, not `fenced_txn`.
 - **Keys a lock already serializes compare as well.** `extentRepair/<id>`,
   `managerMembers/<id>`, `walDrop/`, `runtimeConfig/`, `principals/` and
   `namespaces/` compare with memory's row (absent when it has none). The
@@ -1705,19 +1713,20 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   `stream_punch_holes`, `truncate`, `multi_modify_split`, merge) — missing it allows
   split-brain.
 - **`owner_epoch` bumps on EVERY acquire.** `acquire_owner_epoch` rewrites
-  `ownerLocks/<key>` with an unconditional leader-fenced PUT and returns the fresh
-  `mod_revision`; `replay_from_etcd` reads `mod_revision` to match (replay and acquire
+  `ownerLocks/<key>` (compared with the `mod_revision` memory holds; when another
+  acquire committed first it reads the key and tries again, up to 8 times) and
+  returns the fresh `mod_revision`; `replay_from_etcd` reads `mod_revision` to match (replay and acquire
   MUST stay in lock-step or post-failover `ensure_owner_epoch` rejects every live
   owner). Newest-acquirer-wins: each PS incarnation acquires once at startup and keeps
   the epoch for its lifetime; per-partition StreamClients inherit it. A stable per-key
   epoch cannot support A→B→A failback and lets two live processes share an epoch (no
   mutual fencing). Memory-mode mirrors this. The in-memory epoch takes the MAX of
-  what it holds and the acquire's revision: the etcd client re-sends a request
-  after its timeout on a new connection while the old connection still delivers
-  the other acquire's reply, so two acquires of one key can be answered out of
-  commit order (`tests/owner_epoch_etcd_reorder.rs`, with toxiproxy holding the
-  replies: memory read 11 with etcd at 12 — the real owner fenced, the fenced
-  one accepted — until the next leader replayed). `handle_acquire_owner_lock`
+  what it holds and the acquire's revision: after a timeout the etcd client
+  moves to a new connection while the old one still delivers its replies, so an
+  acquire answered on the old one can arrive after a later one
+  (`tests/owner_epoch_etcd_reorder.rs`, with toxiproxy holding the replies:
+  without the MAX memory reads 9 with etcd at 11 — the real owner fenced, the
+  fenced one accepted — until the next leader replays). `handle_acquire_owner_lock`
   is leader-gated like every other writer: the fence alone let an acquire
   commit between winning the leader key and finishing replay, and replay then
   wrote its older `ownerLocks/` snapshot over the epoch.
@@ -2580,11 +2589,12 @@ Invariants (enforced by code structure):
   are memory-only. Failover rehydrates writers (`install_persisted_writer`, clamping the
   deadline to the TTL against clock skew); reader-set loss is benign (daemons invalidate
   everything on subscribe reconnect).
-  A writer heartbeat refreshes its record (`refresh_writer_record`) only while the
-  stored record is still that writer's at that version: the etcd write is awaited after
-  the in-memory renewal, and a release or a force-preempt landing in between must stand.
-  A CAS on the value read alone took a record replaced before the read as its baseline
-  and wrote the old writer back (`heartbeat_refresh_never_overwrites_the_next_writers_record`).
+  Every write of a record compares with `inode_lease_records`, the bytes the key
+  holds as replayed or last written (a record's `expires_at` comes from a clock, so it
+  cannot be re-encoded). A writer heartbeat refreshes its record under the inode's
+  turn, after looking again whether the client still holds the inode for WRITE: a
+  release, a force-preempt or a REPLACE holder landing between the renewal and the
+  write must stand (`tests/bug_lease_1_r2_heartbeat_cas.rs`).
   Every grant of the writer slot (WRITE, REPLACE, EXCLUSIVE), a writer close and the
   TTL sweep of one inode take turns (`InodeTurns`, per leader term and inode): a grant
   changes memory before its etcd write, so without them a late grant or sweep delete

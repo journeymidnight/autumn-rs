@@ -655,7 +655,7 @@ impl AutumnManager {
             // our acquire), the EN was ALREADY running `run_recovery_task`
             // with no corresponding manager ledger entry. apply_recovery_done
             // (which validates state from the ledger) would later be
-            // missing the I3 atomic put_and_delete_txn's delete target,
+            // missing the I3 atomic fenced txn's delete target,
             // and the ledger invariants drift.
             //
             // Now: acquire first; on success → RPC; if RPC fails or EN
@@ -790,7 +790,7 @@ impl AutumnManager {
             }
 
             // Both acquire AND RPC succeeded. Marker stays in place
-            // until apply_recovery_done's atomic put_and_delete_txn
+            // until apply_recovery_done's atomic fenced txn
             // releases it (invariant I3).
             //
             // Op-ledger: the EN accepted the rebuild, so this extent's recovery
@@ -1202,7 +1202,7 @@ impl AutumnManager {
 
         // etcd-first: compute updated_extent from a clone under
         // read-only borrow. The borrow_mut block previously mutated
-        // s.extents[task.extent_id] in place, then the etcd put_and_delete_txn
+        // s.extents[task.extent_id] in place, then the etcd fenced txn
         // below ran. If etcd failed (NotLeader / fence break), the in-memory
         // mutation had already advanced ex.replicates / eversion / avali —
         // a window where reads observed the new state but etcd had the old.
@@ -3416,7 +3416,7 @@ impl crate::AutumnManager {
         // etcd-first: compute `updated` from a clone under
         // read-only borrow. The borrow_mut block previously mutated
         // s.extents[extent_id] in place (ec_converted=true, replicates,
-        // parity, avali, eversion), then the etcd put_and_delete_txn
+        // parity, avali, eversion), then the etcd fenced txn
         // ran. If etcd failed (NotLeader / fence break), in-memory had
         // the new EC-converted shape but etcd still showed the pre-EC
         // shape — replay rolled in-memory back later, but in the

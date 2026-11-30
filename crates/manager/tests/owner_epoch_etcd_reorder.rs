@@ -1,10 +1,10 @@
 //! Two acquires of one owner key whose etcd replies arrive out of commit
 //! order: the manager's in-memory epoch must still end at the newest one.
 //!
-//! The etcd client re-sends a request after a timeout on a fresh connection,
-//! and the old connection's pending replies are still delivered. So acquire A
-//! (held, times out, re-sent, commits LAST) can be answered before acquire B
-//! (held, released, committed in between). Spawns `etcd` and
+//! After a timeout the etcd client moves to a fresh connection, and the old
+//! connection's pending replies are still delivered. So acquire Y (commits,
+//! reply held on the old connection) can be answered after acquire X, which
+//! found Y's commit by its compare and committed after it on the new one. Spawns `etcd` and
 //! `toxiproxy-server` from `$PATH`.
 
 mod support;
@@ -116,55 +116,51 @@ fn a_late_reply_from_the_old_etcd_connection_does_not_lower_the_owner_epoch() {
         toxi.add_toxic("etcd", "latency", "hold", false, &[("latency", "5000"), ("jitter", "0")])
             .expect("toxic add");
 
-        let mgr_a = admin(mgr_addr).await;
-        let mgr_b = admin(mgr_addr).await;
+        let mgr_c = admin(mgr_addr).await;
+        let mgr_y = admin(mgr_addr).await;
         let t0 = std::time::Instant::now();
-        let a_answered = std::rc::Rc::new(std::cell::Cell::new(false));
-        let a_flag = a_answered.clone();
-        let a = compio::runtime::spawn(async move {
-            let r = acquire(&mgr_a, OWNER_KEY).await;
-            eprintln!("A answered at {:?}: epoch {}", t0.elapsed(), r.owner_epoch);
-            a_flag.set(true);
+        // C (another key) times out first and moves the client onto etcd
+        // directly; it is only there for that.
+        let c_answered = std::rc::Rc::new(std::cell::Cell::new(false));
+        let c_flag = c_answered.clone();
+        let c = compio::runtime::spawn(async move {
+            let r = acquire(&mgr_c, "partition/778").await;
+            c_flag.set(true);
             r
         });
-        compio::time::sleep(Duration::from_millis(600)).await;
-        let b = compio::runtime::spawn(async move {
-            let r = acquire(&mgr_b, OWNER_KEY).await;
-            eprintln!("B answered at {:?}: epoch {}", t0.elapsed(), r.owner_epoch);
+        compio::time::sleep(Duration::from_millis(500)).await;
+        // Y commits at once; its reply is held until the toxic goes.
+        let y = compio::runtime::spawn(async move {
+            let r = acquire(&mgr_y, OWNER_KEY).await;
+            eprintln!("Y answered at {:?}: epoch {}", t0.elapsed(), r.owner_epoch);
             r
         });
-        // t=1.0 s: A times out, reconnects past the proxy, re-sends and is
-        // answered (the newest commit). B's deadline is t=1.6 s.
-        compio::time::sleep(Duration::from_millis(600)).await;
-        eprintln!("removing the hold at {:?}", t0.elapsed());
-        // Without this the held reply could land first and memory would end
-        // at A's revision even unfixed.
-        assert!(a_answered.get(), "harness timing: A's re-send was not answered before the release");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !c_answered.get() {
+            assert!(std::time::Instant::now() < deadline, "C never answered");
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // X goes to etcd directly: its compare finds Y's commit, it reads the
+        // key and commits after it — and is answered first.
+        let x = acquire(&mgr, OWNER_KEY).await;
+        eprintln!("X answered at {:?}: epoch {}; removing the hold", t0.elapsed(), x.owner_epoch);
+        assert_eq!(x.code, CODE_OK, "{}", x.message);
         toxi.remove_toxic("etcd", "hold").expect("toxic remove");
-        // B's held reply arrives now, carrying the older revision.
-        let a = a.await.expect("a");
-        let b = b.await.expect("b");
-        assert_eq!(a.code, CODE_OK, "{}", a.message);
-        assert_eq!(b.code, CODE_OK, "{}", b.message);
+        // Y's held reply arrives now, carrying the older revision.
+        let y = y.await.expect("y");
+        c.await.expect("c");
+        assert_eq!(y.code, CODE_OK, "{}", y.message);
         assert!(
-            a.owner_epoch > b.owner_epoch,
-            "the reorder did not happen (a={} b={}); the timing assumptions are off",
-            a.owner_epoch,
-            b.owner_epoch
+            x.owner_epoch > y.owner_epoch,
+            "the reorder did not happen (x={} y={}); the timing assumptions are off",
+            x.owner_epoch,
+            y.owner_epoch
         );
-
-        // etcd holds A's re-sent commit as the key's latest...
+        // etcd holds X's commit as the key's latest...
         let etcd = autumn_etcd::EtcdClient::connect(&etcd_url).await.expect("etcd");
         let kv = etcd.get(format!("ownerLocks/{OWNER_KEY}")).await.expect("get");
-        eprintln!(
-            "first={} a={} b={} etcd: header_rev={} mod_rev={} version={} create_rev={} memory={}",
-            first.owner_epoch, a.owner_epoch, b.owner_epoch,
-            kv.header.as_ref().map(|h| h.revision).unwrap_or(-1),
-            kv.kvs[0].mod_revision, kv.kvs[0].version, kv.kvs[0].create_revision,
-            memory_epoch(&mgr).await
-        );
-        assert_eq!(kv.kvs[0].mod_revision, a.owner_epoch);
+        assert_eq!(kv.kvs[0].mod_revision, x.owner_epoch);
         // ...and the manager must agree, or it fences the real owner.
-        assert_eq!(memory_epoch(&mgr).await, a.owner_epoch);
+        assert_eq!(memory_epoch(&mgr).await, x.owner_epoch);
     });
 }

@@ -1,11 +1,10 @@
 //! Heartbeat etcd refresh must NOT
 //! resurrect a released record.
 //!
-//! A writer heartbeat renews in memory, then refreshes its etcd record.
-//! Between the two, a concurrent release can delete the record; a blind put
-//! would resurrect it, so the refresh goes through `refresh_writer_record`.
-//! The race is driven by deleting the record behind the manager after
-//! acquire: the in-memory heartbeat still renews, so the refresh path runs.
+//! A writer heartbeat renews in memory, then refreshes its etcd record under
+//! the inode's turn, compared with the record this leader last wrote, and
+//! only while the client still holds the inode for WRITE. A release, a
+//! preempt or a deletion behind the manager in between must stand.
 
 mod support;
 
@@ -20,8 +19,9 @@ use autumn_manager::{AutumnManager, HEARTBEAT_REFRESH_TEST_HOLD};
 use autumn_rpc::client::RpcClient;
 use autumn_rpc::manager_rpc::{
     rkyv_decode, rkyv_encode, AcquireLeaseReq, AcquireLeaseResp, HeartbeatLeaseReq,
-    HeartbeatLeaseResp, MgrClientId, MgrInodeLeaseRecord, CODE_OK, LEASE_CLIENT_KIND_FUSE,
-    LEASE_MODE_WRITE, MSG_ACQUIRE_LEASE, MSG_HEARTBEAT_LEASE,
+    HeartbeatLeaseResp, MgrClientId, MgrInodeLeaseRecord, ReleaseLeaseReq, ReleaseLeaseResp, CODE_OK,
+    LEASE_CLIENT_KIND_FUSE, LEASE_MODE_REPLACE, LEASE_MODE_WRITE, MSG_ACQUIRE_LEASE,
+    MSG_HEARTBEAT_LEASE, MSG_RELEASE_LEASE,
 };
 use support::{pick_addr, start_etcd};
 
@@ -48,13 +48,17 @@ fn start_etcd_manager(mgr_addr: SocketAddr, etcd_endpoint: String) {
 }
 
 async fn acquire_writer(mgr: &RpcClient, writer: &MgrClientId, ino: u64) {
+    acquire(mgr, writer, ino, LEASE_MODE_WRITE).await
+}
+
+async fn acquire(mgr: &RpcClient, writer: &MgrClientId, ino: u64, mode: u8) {
     let resp = mgr
         .call(
             MSG_ACQUIRE_LEASE,
             rkyv_encode(&AcquireLeaseReq {
                 client: writer.clone(),
                 ino,
-                mode: LEASE_MODE_WRITE,
+                mode,
                 force: false,
             }),
         )
@@ -110,7 +114,7 @@ fn heartbeat_refresh_never_resurrects_a_deleted_record() {
 }
 
 /// A force-preempt that is granted while the old writer's heartbeat sits
-/// between its in-memory renewal and its etcd read: the refresh must leave
+/// between its in-memory renewal and its etcd write: the refresh must leave
 /// the new writer's record alone.
 #[test]
 fn heartbeat_refresh_never_overwrites_the_next_writers_record() {
@@ -170,6 +174,62 @@ fn heartbeat_refresh_never_overwrites_the_next_writers_record() {
             stored_writer(&aux.get(key.as_bytes()).await.unwrap().kvs[0].value),
             new.uuid,
             "the old writer's heartbeat overwrote the new writer's record"
+        );
+    });
+}
+
+/// The writer releases while its heartbeat sits between the renewal and the
+/// write, and a REPLACE holder (never persisted) takes the inode: the
+/// refresh must not write a record for it.
+#[test]
+fn heartbeat_refresh_does_not_persist_the_next_holder() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (_etcd_guard, etcd_endpoint) = start_etcd().await;
+        let mgr_addr = pick_addr();
+        start_etcd_manager(mgr_addr, etcd_endpoint.clone());
+        compio::time::sleep(Duration::from_secs(2)).await;
+
+        let aux = autumn_etcd::EtcdClient::connect(&etcd_endpoint).await.unwrap();
+        let old = MgrClientId {
+            kind: LEASE_CLIENT_KIND_FUSE,
+            uuid: [0xa3; 16],
+            host: "old".to_string(),
+        };
+        let next = MgrClientId {
+            kind: LEASE_CLIENT_KIND_FUSE,
+            uuid: [0xb4; 16],
+            host: "next".to_string(),
+        };
+        let ino = 5700u64;
+        let key = format!("inode_leases/{ino}");
+        let mgr = RpcClient::connect(mgr_addr).await.expect("connect");
+        acquire_writer(&mgr, &old, ino).await;
+
+        HEARTBEAT_REFRESH_TEST_HOLD.store(1, Ordering::Relaxed);
+        let hb_mgr = RpcClient::connect(mgr_addr).await.expect("connect");
+        let hb_client = old.clone();
+        let hb = compio::runtime::spawn(async move { heartbeat(&hb_mgr, &hb_client, ino).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while HEARTBEAT_REFRESH_TEST_HOLD.load(Ordering::Relaxed) != 2 {
+            assert!(std::time::Instant::now() < deadline, "heartbeat never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let resp = mgr
+            .call(MSG_RELEASE_LEASE, rkyv_encode(&ReleaseLeaseReq { client: old.clone(), ino }))
+            .await
+            .unwrap();
+        let rel: ReleaseLeaseResp = rkyv_decode(&resp).unwrap();
+        assert_eq!(rel.code, CODE_OK, "{}", rel.message);
+        assert!(aux.get(key.as_bytes()).await.unwrap().kvs.is_empty());
+        acquire(&mgr, &next, ino, LEASE_MODE_REPLACE).await;
+
+        HEARTBEAT_REFRESH_TEST_HOLD.store(0, Ordering::Relaxed);
+        hb.await.expect("heartbeat task");
+        assert!(
+            aux.get(key.as_bytes()).await.unwrap().kvs.is_empty(),
+            "the old writer's heartbeat wrote a record for the next holder"
         );
     });
 }

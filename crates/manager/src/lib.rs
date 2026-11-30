@@ -332,25 +332,6 @@ impl EtcdMirror {
         Ok(self.fenced_txn(extra_cmp, success).await?.is_some())
     }
 
-    /// A fenced txn with NO extra_cmp returned `succeeded == false` even
-    /// though the fence held — only possible on a server-side anomaly.
-    fn empty_extra_cmp_err() -> AppError {
-        AppError::Internal("etcd txn rejected with empty extra_cmp".to_string())
-    }
-
-    /// `txn_fenced_revision` with no extra compare: the commit revision of an
-    /// unconditional fenced put.
-    async fn txn_fenced_put_revision(
-        &self,
-        success: Vec<autumn_etcd::proto::RequestOp>,
-    ) -> Result<i64, AppError> {
-        // No extra_cmp, so a held fence with `succeeded == false` is a
-        // server-side anomaly rather than a business CAS refusal.
-        self.txn_fenced_revision(vec![], success)
-            .await?
-            .ok_or_else(Self::empty_extra_cmp_err)
-    }
-
     /// `txn_fenced` + the txn's COMMIT REVISION. `Ok(None)` is the soft CAS
     /// refusal (`extra_cmp` failed under a held fence), matching
     /// `txn_fenced`'s `Ok(false)`.
@@ -400,6 +381,24 @@ impl EtcdMirror {
         extra_cmp: Vec<autumn_etcd::proto::Compare>,
         success: Vec<autumn_etcd::proto::RequestOp>,
     ) -> Result<Option<i64>, AppError> {
+        // Every write is a compare-and-set on the key it writes.
+        #[cfg(debug_assertions)]
+        for op in &success {
+            use autumn_etcd::proto::RequestOpInner as Op;
+            let key = match &op.request {
+                Some(Op::RequestPut(p)) => &p.key,
+                Some(Op::RequestDeleteRange(d)) => {
+                    debug_assert!(d.range_end.is_empty(), "fenced range delete");
+                    &d.key
+                }
+                _ => continue,
+            };
+            debug_assert!(
+                extra_cmp.iter().any(|c| &c.key == key),
+                "fenced write of {} without a compare on it",
+                String::from_utf8_lossy(key)
+            );
+        }
         let mut compare = Vec::with_capacity(1 + extra_cmp.len());
         compare.push(autumn_etcd::Cmp::mod_revision(LEADER_KEY.as_bytes(), 0));
         compare.extend(extra_cmp);
@@ -590,44 +589,6 @@ impl EtcdMirror {
         }
     }
 
-    async fn put_msgs_txn(&self, kvs: Vec<(String, Vec<u8>)>) -> Result<(), AppError> {
-        if kvs.is_empty() {
-            return Ok(());
-        }
-        let ops = kvs
-            .into_iter()
-            .map(|(k, v)| autumn_etcd::Op::put(k.as_bytes(), &v))
-            .collect::<Vec<_>>();
-        match self.txn_fenced(vec![], ops, vec![]).await? {
-            true => Ok(()),
-            false => Err(Self::empty_extra_cmp_err()),
-        }
-    }
-
-    async fn put_and_delete_txn(
-        &self,
-        puts: Vec<(String, Vec<u8>)>,
-        deletes: Vec<String>,
-    ) -> Result<(), AppError> {
-        if puts.is_empty() && deletes.is_empty() {
-            return Ok(());
-        }
-        let mut ops = Vec::with_capacity(puts.len() + deletes.len());
-        ops.extend(
-            puts.into_iter()
-                .map(|(k, v)| autumn_etcd::Op::put(k.as_bytes(), &v)),
-        );
-        ops.extend(
-            deletes
-                .into_iter()
-                .map(|k| autumn_etcd::Op::delete(k.as_bytes())),
-        );
-        match self.txn_fenced(vec![], ops, vec![]).await? {
-            true => Ok(()),
-            false => Err(Self::empty_extra_cmp_err()),
-        }
-    }
-
     /// Put+delete txn with an optional single-key value-CAS. `cas =
     /// Some((key, baseline))` prepends `Cmp::value(key) == baseline` to the
     /// fenced compare. The fenced txn returning `Ok(false)` means the
@@ -639,47 +600,18 @@ impl EtcdMirror {
     /// path: conflicting ops proceed concurrently and only a genuine conflict
     /// retries (the per-stream-lock attempt blocked alloc behind slow GC/split
     /// under kill and lost writes).
-    /// Refresh a writer's lease record for its heartbeat, only while the
-    /// stored record is still that writer's at that version. Between the
-    /// in-memory renewal and this write, a release can delete the record and
-    /// a force-preempt can replace it with the next writer's; either must
-    /// stand. Comparing against the stored value alone is not enough: a
-    /// record replaced before the read becomes the baseline and is
-    /// overwritten. The CAS on the read value covers a change between the
-    /// read and the txn.
-    ///
-    /// `Ok(false)`: the record is gone or no longer this writer's — skip;
-    /// memory stays authoritative. `Err`: etcd / not-leader failure.
+    /// Refresh a writer's lease record for its heartbeat. The caller holds
+    /// the inode's turn and has seen the writer still hold it; `was` is what
+    /// the key holds. `Ok(false)`: it holds something else (a deletion
+    /// behind the manager) — skip; memory stays authoritative.
     async fn refresh_writer_record(
         &self,
         key: &str,
-        record: &autumn_rpc::manager_rpc::MgrInodeLeaseRecord,
+        value: &[u8],
+        was: Option<Vec<u8>>,
     ) -> Result<bool, AppError> {
-        let resp = self
-            .client
-            .get(key.as_bytes())
-            .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let Some(kv) = resp.kvs.first() else {
-            return Ok(false);
-        };
-        let stored: autumn_rpc::manager_rpc::MgrInodeLeaseRecord = match autumn_rpc::manager_rpc::rkyv_decode(&kv.value) {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!(key, error = %e, "undecodable lease record; heartbeat leaves it alone");
-                return Ok(false);
-            }
-        };
-        if stored.writer.kind != record.writer.kind
-            || stored.writer.uuid != record.writer.uuid
-            || stored.version != record.version
-        {
-            return Ok(false);
-        }
-        let extra_cmp = vec![autumn_etcd::Cmp::value(key.as_bytes(), kv.value.as_slice())];
-        let value = rkyv_encode(record).to_vec();
-        let ops = vec![autumn_etcd::Op::put(key.as_bytes(), &value)];
-        self.txn_fenced(extra_cmp, ops, vec![]).await
+        let ops = vec![autumn_etcd::Op::put(key.as_bytes(), value)];
+        self.txn_fenced(vec![AutumnManager::compare_was(key, was)], ops, vec![]).await
     }
 
     async fn put_delete_txn_cas(
@@ -1266,6 +1198,10 @@ pub struct AutumnManager {
     pub(crate) inode_leases: crate::inode_lease::SharedRegistry,
     /// Orders the lease operations that write `inode_leases/<ino>`.
     pub(crate) inode_lease_turns: crate::inode_lease::InodeTurns,
+    /// The bytes each `inode_leases/<ino>` holds, as replayed or last
+    /// written: what the next write of it compares with. A record's
+    /// `expires_at` is derived from a clock, so it cannot be re-encoded.
+    pub(crate) inode_lease_records: Rc<RefCell<HashMap<u64, Vec<u8>>>>,
     /// the manager's Ed25519 signing keyring (KDC private
     /// material), loaded once from `--auth-signing-key-file`. `None` = authz
     /// disabled (opt-in; fuse/kvcache/dev unaffected). Set at startup only.
@@ -1417,6 +1353,7 @@ impl AutumnManager {
                 ),
             )),
             inode_lease_turns: Default::default(),
+            inode_lease_records: Default::default(),
             // authz OFF unless the binary loads a signing-key file.
             authz_keyring: Rc::new(RefCell::new(None)),
             principal_accounts: Rc::new(RefCell::new(HashMap::new())),
@@ -3765,6 +3702,7 @@ impl AutumnManager {
             // aborts — a stale writer that a subsequent merge-replay never clears.)
             let mut writers: Vec<autumn_rpc::manager_rpc::MgrInodeLeaseRecord> =
                 Vec::with_capacity(inode_leases_raw.kvs.len());
+            let mut records = HashMap::with_capacity(inode_leases_raw.kvs.len());
             for kv in &inode_leases_raw.kvs {
                 let id = Self::parse_id_from_key(INODE_LEASES_PREFIX, &kv.key).map_err(|e| {
                     Self::replay_decode_err(format!(
@@ -3788,9 +3726,11 @@ impl AutumnManager {
                     )));
                 }
                 writers.push(rec);
+                records.insert(id, kv.value.clone());
             }
             // All records valid — now commit to the registry.
             self.inode_leases.borrow_mut().replace_with_persisted(writers, Instant::now());
+            *self.inode_lease_records.borrow_mut() = records;
         }
 
         Ok(())
@@ -4039,6 +3979,7 @@ impl AutumnManager {
     }
 
     async fn acquire_owner_epoch(&self, owner_key: &str) -> Result<i64, AppError> {
+        const OWNER_LOCK_ATTEMPTS: u32 = 8;
         if owner_key.is_empty() {
             return Ok(0);
         }
@@ -4073,7 +4014,28 @@ impl AutumnManager {
             static ACQUIRE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let value = format!("{}#{}", self.instance_id, ACQUIRE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
             let put_op = autumn_etcd::Op::put(key.as_bytes(), value.as_bytes());
-            let rev = etcd.txn_fenced_put_revision(vec![put_op]).await?;
+            // Compared with the revision memory holds — the key's last write.
+            // Another acquire may have committed with its reply still in
+            // flight: the key is then read and the put tried again.
+            let mut seen = self.store.inner.borrow().owner_epochs.get(owner_key).copied();
+            let mut attempts = 0;
+            let rev = loop {
+                let cmp = match seen {
+                    Some(r) => autumn_etcd::Cmp::mod_revision(key.as_bytes(), r),
+                    None => autumn_etcd::Cmp::create_revision(key.as_bytes(), 0),
+                };
+                if let Some(rev) = etcd.txn_fenced_revision(vec![cmp], vec![put_op.clone()]).await? {
+                    break rev;
+                }
+                attempts += 1;
+                if attempts == OWNER_LOCK_ATTEMPTS {
+                    return Err(AppError::Precondition(format!(
+                        "{key} changed under {OWNER_LOCK_ATTEMPTS} acquires in a row; retry"
+                    )));
+                }
+                let read = etcd.client.get(key.as_bytes()).await.map_err(|e| AppError::Internal(e.to_string()))?;
+                seen = read.kvs.first().map(|kv| kv.mod_revision);
+            };
 
             let mut s = self.store.inner.borrow_mut();
             // Two acquires of one key can be answered out of commit order: a
@@ -5140,9 +5102,12 @@ impl AutumnManager {
         (format!("{prefix}/{id}"), crate::persist::encode(record))
     }
 
+    /// `was`: the node's record as memory holds it, `None` for a new node;
+    /// `disks` are new and created absent.
     async fn mirror_register_node(
         &self,
         node: &NodeRecord,
+        was: Option<&NodeRecord>,
         disks: &[crate::persist::records::DiskRecord],
     ) -> Result<(), AppError> {
         if let Some(etcd) = &self.etcd {
@@ -5150,12 +5115,21 @@ impl AutumnManager {
             // inside the persisted `NodeRecord` — no separate index kv.
             let mut kvs = Vec::with_capacity(1 + disks.len());
             kvs.push(Self::persist_kv_entry("nodes", node.node_id, node));
+            let mut cmp = vec![Self::compare_was(&kvs[0].0, was.map(crate::persist::encode))];
             for disk in disks {
-                kvs.push(Self::persist_kv_entry("disks", disk.disk_id, disk));
+                let kv = Self::persist_kv_entry("disks", disk.disk_id, disk);
+                cmp.push(Self::compare_was(&kv.0, None));
+                kvs.push(kv);
             }
-            etcd.put_msgs_txn(kvs).await?;
+            etcd.put_delete_txn_compare(kvs, vec![], cmp).await?;
         }
         Ok(())
+    }
+
+    /// What `disks/<id>` holds for a disk memory has: the registered record.
+    /// `online` changes in memory only (df), never in etcd.
+    pub(crate) fn disk_record_was(disk: &crate::persist::records::DiskRecord) -> Vec<u8> {
+        crate::persist::encode(&crate::persist::records::DiskRecord { online: true, ..disk.clone() })
     }
 
     /// Writes the stream record if etcd still holds `baseline` (the record it

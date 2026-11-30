@@ -19,7 +19,7 @@
 //! Layer rules — every change here must respect:
 //! - Single-threaded compio (Rc/RefCell, !Send).
 //! - Leader fence on every etcd write (handlers call
-//!   `put_msgs_txn` / `put_and_delete_txn` which carry the fence).
+//!   compared fenced txns which carry the fence).
 //! - Plan §6 invariants (manager is the only lease decision-maker;
 //!   writer Release happens AFTER flush; cache is version-tagged on
 //!   the CLIENT; subscribe-drop invalidates everything).
@@ -1239,7 +1239,7 @@ use crate::AutumnManager;
 
 impl AutumnManager {
     /// The leader term inode-lease turns are taken in (0 without etcd).
-    fn lease_term(&self) -> i64 {
+    pub(crate) fn lease_term(&self) -> i64 {
         self.etcd.as_ref().map_or(0, |e| e.term())
     }
 
@@ -1258,8 +1258,7 @@ impl AutumnManager {
     /// queued by `LeaseRegistry::tick`. Reader expiries are silent.
     ///
     /// Follows the background-loop invariants: every await is
-    /// bounded (`sleep` + the bounded etcd `put_msgs_txn` /
-    /// `put_and_delete_txn` calls); the loop runs under
+    /// bounded (`sleep` + the bounded fenced etcd txns); the loop runs under
     /// `spawn_supervised` (panic → log + restart).
     pub(crate) async fn inode_lease_revoke_loop(self) {
         loop {
@@ -1316,7 +1315,16 @@ impl AutumnManager {
                 .map(|p| format!("{}{ino}", crate::INODE_LEASES_PREFIX, ino = p.ino))
                 .collect();
             if let Some(etcd) = &self.etcd {
-                if let Err(e) = etcd.put_and_delete_txn(vec![], keys).await {
+                let term = self.lease_term();
+                let cmp = {
+                    let records = self.inode_lease_records.borrow();
+                    plans
+                        .iter()
+                        .zip(&keys)
+                        .map(|(p, k)| Self::compare_was(k, records.get(&p.ino).cloned()))
+                        .collect()
+                };
+                if let Err(e) = etcd.put_delete_txn_compare(vec![], keys, cmp).await {
                     tracing::warn!(
                         error = %e,
                         planned = plans.len(),
@@ -1325,6 +1333,12 @@ impl AutumnManager {
                     // Reader expiry still runs (no etcd write).
                     self.inode_leases.borrow_mut().tick_reader_expiry(now);
                     continue;
+                }
+                if self.lease_term() == term {
+                    let mut records = self.inode_lease_records.borrow_mut();
+                    for p in &plans {
+                        records.remove(&p.ino);
+                    }
                 }
             }
 
