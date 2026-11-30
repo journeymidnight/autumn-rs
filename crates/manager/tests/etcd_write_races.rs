@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use autumn_manager::{
     AutumnManager, FENCED_TXN_TEST_HOLD_ARMED as ARMED, FENCED_TXN_TEST_HOLD_PREFIX as PREFIX,
+    FENCED_TXN_TEST_LOSE_N as LOSE_N, FENCED_TXN_TEST_LOSE_PREFIX as LOSE_PREFIX,
     FENCED_TXN_TEST_PARKED as PARKED,
 };
 use autumn_rpc::client::RpcClient;
@@ -55,6 +56,7 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     ARMED.store(false, Ordering::Relaxed);
     PREFIX.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    LOSE_N.store(0, Ordering::Relaxed);
     g
 }
 
@@ -590,5 +592,37 @@ fn an_expiring_maintenance_does_not_remove_a_fence() {
         assert_eq!(kind(mgr.clone()).await, Some(NODE_OVERRIDE_FENCED), "the leader's own view");
         let mgr2 = after_failover(&c).await;
         assert_eq!(kind(mgr2).await, Some(NODE_OVERRIDE_FENCED), "etcd lost the fence");
+    });
+}
+
+/// The third attempt of a write whose first two outcomes were lost commits,
+/// and its reply is lost too: the manager must find that out and answer OK,
+/// or memory stays behind etcd and every later compare on the key fails.
+#[test]
+fn a_third_lost_reply_is_settled_like_the_first_two() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (_etcd, endpoint) = start_etcd().await;
+        let addr = pick_addr();
+        let _stop = start_etcd_manager(addr, endpoint.clone());
+        let mgr = leader(addr).await;
+        *LOSE_PREFIX.lock().unwrap() = "namespace/lost".into();
+        LOSE_N.store(3, Ordering::Relaxed);
+        let create = |name: &str| {
+            let req = rkyv_encode(&NamespaceCreateReq { name: name.into(), presplit: vec![] });
+            let mgr = mgr.clone();
+            async move { rkyv_decode::<NamespaceCreateResp>(&mgr.call(MSG_NAMESPACE_CREATE, req).await.unwrap()).unwrap() }
+        };
+        let r = create("lost").await;
+        assert_eq!(LOSE_N.load(Ordering::Relaxed), 0, "the failpoint was not reached three times");
+        let etcd = autumn_etcd::EtcdClient::connect(&endpoint).await.unwrap();
+        assert!(!etcd.get(b"namespace/lost").await.unwrap().kvs.is_empty(), "the third attempt did not commit");
+        assert_eq!(r.code, CODE_OK, "a committed create answered: {}", r.message);
+        let resp = mgr
+            .call(MSG_NAMESPACE_DELETE, rkyv_encode(&NamespaceDeleteReq { name: "lost".into() }))
+            .await
+            .unwrap();
+        let d: CodeResp = rkyv_decode(&resp).unwrap();
+        assert_eq!(d.code, CODE_OK, "memory agrees with etcd: {}", d.message);
     });
 }

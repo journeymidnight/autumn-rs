@@ -237,6 +237,36 @@ pub static FENCED_TXN_TEST_HOLD_PREFIX: std::sync::Mutex<String> = std::sync::Mu
 #[doc(hidden)]
 pub static FENCED_TXN_TEST_PARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only failpoint: while `FENCED_TXN_TEST_LOSE_N` is `n > 0`, the next
+/// fenced txn putting or deleting a key under `FENCED_TXN_TEST_LOSE_PREFIX`
+/// loses its outcome `n` times — the first `n - 1` attempts are not sent, the
+/// last is sent and its reply dropped. Always compiled; production pays one
+/// relaxed load per attempt.
+#[doc(hidden)]
+pub static FENCED_TXN_TEST_LOSE_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+#[doc(hidden)]
+pub static FENCED_TXN_TEST_LOSE_PREFIX: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// `None`: send as usual. `Some(sent)`: report an unknown outcome, after
+/// sending the txn when `sent`.
+fn fenced_txn_test_lose(success: &[autumn_etcd::proto::RequestOp]) -> Option<bool> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if FENCED_TXN_TEST_LOSE_N.load(Relaxed) == 0 {
+        return None;
+    }
+    let prefix = FENCED_TXN_TEST_LOSE_PREFIX.lock().unwrap_or_else(|e| e.into_inner());
+    use autumn_etcd::proto::RequestOpInner as Op;
+    let hit = success.iter().any(|op| match &op.request {
+        Some(Op::RequestPut(p)) => p.key.starts_with(prefix.as_bytes()),
+        Some(Op::RequestDeleteRange(d)) => d.key.starts_with(prefix.as_bytes()),
+        _ => false,
+    });
+    if !hit {
+        return None;
+    }
+    Some(FENCED_TXN_TEST_LOSE_N.fetch_sub(1, Relaxed) == 1)
+}
+
 async fn fenced_txn_test_hold(success: &[autumn_etcd::proto::RequestOp]) {
     use std::sync::atomic::Ordering::Relaxed;
     if !FENCED_TXN_TEST_HOLD_ARMED.load(Relaxed) {
@@ -359,8 +389,9 @@ impl EtcdMirror {
     /// revision is past the one this attempt carried (`bump_fence`; the old
     /// copy's compare can never hold again), read the keys the txn wrote
     /// under the fence (`read_back`; all of them hold our values → it had
-    /// committed, and its revision is theirs), else send it once more under
-    /// the new fence. Before this the client re-sent blindly: the second copy
+    /// committed, and its revision is theirs), else send it again under the
+    /// new fence — every unknown outcome, the last too, so an error never
+    /// stands for a txn that landed. Before this the client re-sent blindly: the second copy
     /// of a value-CAS'd write refused its own first copy, the handler kept
     /// memory as it was, and every later CAS on that record failed until the
     /// next leader replayed (`tests/etcd_resend_after_timeout.rs`).
@@ -412,7 +443,19 @@ impl EtcdMirror {
             let sent_rev = self.fence_rev.get();
             txn.compare[0] = autumn_etcd::Cmp::mod_revision(LEADER_KEY.as_bytes(), sent_rev);
             fenced_txn_test_hold(&txn.success).await;
-            match self.client.txn_ref(&txn).await {
+            let sent = match fenced_txn_test_lose(&txn.success) {
+                None => self.client.txn_ref(&txn).await,
+                Some(send) => {
+                    if send {
+                        self.client.txn_ref(&txn).await.map_err(|e| AppError::Internal(e.to_string()))?;
+                    }
+                    Err(anyhow::Error::new(autumn_etcd::UncertainOutcome {
+                        path: "/etcdserverpb.KV/Txn".to_string(),
+                        cause: "test failpoint".to_string(),
+                    }))
+                }
+            };
+            match sent {
                 Ok(resp) if resp.succeeded => return Ok(Some(Self::commit_revision(&resp)?)),
                 Ok(_) => match self.diagnose_fence(sent_rev, term).await? {
                     Fence::Held => return Ok(None),
@@ -420,13 +463,14 @@ impl EtcdMirror {
                 },
                 Err(e) if e.downcast_ref::<autumn_etcd::UncertainOutcome>().is_some() => {
                     uncertain += 1;
-                    if uncertain > 2 {
-                        return Err(AppError::Internal("etcd txn did not land in two attempts".to_string()));
-                    }
                     tracing::warn!(error = %e, uncertain, "fenced txn outcome unknown; settling it");
                     self.bump_fence(sent_rev, term).await?;
                     if let Some(rev) = self.read_back(&txn.success, term).await? {
                         return Ok(Some(rev));
+                    }
+                    // Settled as not committed: no copy of it can commit now.
+                    if uncertain == 3 {
+                        return Err(AppError::Internal("etcd txn did not land in three attempts".to_string()));
                     }
                 }
                 Err(e) => return Err(AppError::Internal(e.to_string())),
@@ -3143,34 +3187,20 @@ impl AutumnManager {
     }
 
     /// Replay a `node_override`-shaped etcd prefix (`MgrNodeOverride` values
-    /// keyed by node id) into `out`: clear, then per key parse the id (fail-loud
-    /// via `?`) and rkyv-decode the value — a malformed payload is SKIPPED with a
-    /// WARN (these are per-node localizable, so a bad one is dropped, not fatal —
-    /// unlike core metadata, which fails loud via
-    /// `replay_decode_persist_id_map`).
-    /// `label` names the prefix in the skip warning. Shared by `node_override/`
-    /// and `decommissioned/`.
+    /// keyed by node id) into `out`. An undecodable value refuses the replay,
+    /// as for every other record: skipped, memory would say "none" while etcd
+    /// holds the key, and every write of it compares with "none". Shared by
+    /// `node_override/` and `decommissioned/`.
     fn replay_node_override_map(
         kvs: &[autumn_etcd::proto::KeyValue],
         prefix: &str,
-        label: &str,
         out: &mut HashMap<u64, MgrNodeOverride>,
     ) -> Result<()> {
         out.clear();
         for kv in kvs {
             let id = Self::parse_id_from_key(prefix, &kv.key)?;
-            let ovr: MgrNodeOverride = match rkyv_decode(&kv.value) {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        node_id = id,
-                        error = %e,
-                        "skipping malformed {} entry",
-                        label
-                    );
-                    continue;
-                }
-            };
+            let ovr: MgrNodeOverride = rkyv_decode(&kv.value)
+                .map_err(|e| Self::replay_decode_err(format!("{prefix}{id} payload: {e}")))?;
             out.insert(id, ovr);
         }
         Ok(())
@@ -3359,13 +3389,11 @@ impl AutumnManager {
         Self::replay_node_override_map(
             &node_override_raw.kvs,
             NODE_OVERRIDE_PREFIX,
-            "node_override",
             &mut self.node_overrides.borrow_mut(),
         )?;
         Self::replay_node_override_map(
             &decommissioned_raw.kvs,
             DECOMMISSIONED_PREFIX,
-            "decommissioned",
             &mut self.decommissioned.borrow_mut(),
         )?;
         // replay the KDC principal account DB. String-keyed (principal

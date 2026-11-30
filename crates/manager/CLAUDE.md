@@ -1474,6 +1474,9 @@ carries one override: `set_node_maintenance` refuses a `Fenced` node.
 **Operator overrides (etcd-persisted, `node_override/`).** `mgr_fence_node` /
 `mgr_set_node_maintenance` / `mgr_clear_node_override` / `mgr_remove_node`.
 `MgrNodeOverride` (keyed by node_id, carrying `node_uuid`) is the cleanup trigger.
+An undecodable override or tombstone refuses the replay
+(`tests/node_override_replay_failclosed.rs`): every write of these keys compares
+with memory, so a skipped one would leave that node unchangeable.
 `mgr_fence_node`: precheck unless `--force` (`check_capacity_for_fence`: every extent
 on the node needs a recovery target under `recovery_candidate_order`'s own filters —
 not `occupied`, not fenced/maintenance/suspected — one of them with df-reported room
@@ -1694,8 +1697,11 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   fence (`read_back`; a successor leader's identical bytes must not pass for
   ours): every put key holding our value and every deleted key absent means it
   had committed, and a put key's `mod_revision` is its revision; (3) otherwise
-  sends it once more under the new fence (two uncertain outcomes end in
-  `Internal`; a "fence moved" retry is not an attempt). `fence_rev` only moves
+  sends it again under the new fence. Every unknown outcome is settled this way,
+  the last too: three settled as not committed end in `Internal`, so a caller
+  never sees an error for a txn that landed
+  (`a_third_lost_reply_is_settled_like_the_first_two`, via `FENCED_TXN_TEST_LOSE_N`);
+  a "fence moved" retry is not an attempt. `fence_rev` only moves
   forward (`advance_fence`). Legitimate txns in flight across a bump fail their
   compare and take the "fence moved" retry above. `acquire_owner_epoch`
   writes a per-attempt value (`instance_id#seq`) because the read-back compares
