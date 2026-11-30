@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use autumn_common::metrics::{duration_to_ns, ns_to_ms};
 use autumn_params::ps::PsParams;
-use autumn_rpc::manager_rpc::{self, rkyv_decode, rkyv_encode, MgrRange as Range};
+use autumn_rpc::manager_rpc::{self, MgrRange as Range};
 use autumn_rpc::partition_rpc::{self, SstLocation, TableLocations, *};
 use autumn_rpc::{Frame, FrameDecoder, HandlerResult, StatusCode};
 #[cfg(test)]
@@ -10569,8 +10569,7 @@ pub(crate) fn select_checkpoint_records(
         .find(|r| r.kind != CHECKPOINT_KIND_NORMAL && r.kind != CHECKPOINT_KIND_FREEZE)
     {
         return Err(anyhow!(
-            "checkpoint record of kind {} (vp {}:{}): written before 0.3.0 or by a newer \
-             build; run `autumn-convert checkpoint-kind` with every PS stopped",
+            "checkpoint record of kind {} (vp {}:{}), which no release wrote in this form",
             r.kind,
             r.vp_extent_id,
             r.vp_offset
@@ -10634,57 +10633,87 @@ mod select_checkpoint_records_tests {
     }
 }
 
-/// The last complete record of a meta extent: `None` when there is none (an
-/// empty extent, or only an append torn before it was acked: its length
-/// prefix runs past the end), `Err` when that record does not decode. An
-/// older record never stands in for it.
-pub(crate) fn decode_last_table_checkpoint(data: &[u8]) -> Result<Option<TableLocations>> {
-    let mut last = None;
-    let mut buf = data;
-    while buf.len() >= 4 {
-        let msg_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let Some(payload) = buf.get(4..4 + msg_len) else {
-            break;
-        };
-        last = Some(payload);
-        buf = &buf[4 + msg_len..];
-    }
-    last.map(|p| {
-        rkyv_decode::<TableLocations>(p)
-            .map_err(|e| anyhow!("the last checkpoint record ({} bytes) does not decode: {e}", p.len()))
-    })
-    .transpose()
+/// What one copy of a meta extent says its last checkpoint is, and how far
+/// that copy reads (`autumn_rpc::checkpoint_record` has the rules). `Err`: the
+/// copy cannot say — its last complete record is damaged, or a damaged record
+/// hides what follows. An older record never stands in.
+struct MetaCopy {
+    checkpoint: Option<TableLocations>,
+    /// The extent's length, or where this copy's torn tail starts.
+    end: usize,
+    torn_tail: bool,
 }
 
-/// The last record of meta extent `eid`. When the copy read does not decode,
-/// the first copy on another replica that does.
+fn read_meta_copy(data: &[u8]) -> Result<MetaCopy> {
+    use autumn_rpc::checkpoint_record as rec;
+    let last = rec::last_record(data).map_err(|d| anyhow!(rec::describe(&d)))?;
+    let checkpoint = last.payload.map(rec::decode_payload).transpose().map_err(|e| anyhow!(e))?;
+    Ok(MetaCopy { checkpoint, end: last.end, torn_tail: last.torn_tail })
+}
+
+/// The last record of meta extent `eid`, read over the extent's committed
+/// length. A copy that reads to the extent's end is the answer. A copy that
+/// is short of the committed length, cannot say, or ends in a torn append is
+/// not taken alone: every full copy is read, and the one that reads furthest
+/// is the answer (a torn tail has no check of its own, and a copy that holds
+/// a whole record there shows it was not torn).
 pub(crate) async fn read_last_checkpoint(
     sc: &StreamClient,
     eid: u64,
 ) -> Result<Option<TableLocations>> {
-    let (payload, _) = sc.read_bytes_from_extent(eid, 0, 0).await?;
-    let why = match decode_last_table_checkpoint(&payload) {
-        Ok(t) => return Ok(t),
-        Err(e) => e,
+    let (payload, end) = sc.read_committed_bytes_from_extent(eid, 0, u64::MAX).await?;
+    let first = if (payload.len() as u64) < end {
+        Err(anyhow!("the copy read holds {} of its {end} bytes", payload.len()))
+    } else {
+        read_meta_copy(&payload)
+    };
+    let why = match &first {
+        Ok(copy) if !copy.torn_tail => return Ok(first?.checkpoint),
+        Ok(copy) => format!("the copy read ends in a torn append at offset {}", copy.end),
+        Err(e) => format!("{e:#}"),
     };
     let found = sc
-        .read_range_copies(eid, 0, payload.len() as u64)
+        .read_range_copies(eid, 0, end)
         .await
-        .with_context(|| format!("meta extent {eid}: {why:#}; no other copy could be read"))?;
+        .with_context(|| format!("meta extent {eid}: {why}; no other copy could be read"))?;
     let mut tried = Vec::new();
+    let mut cannot_say = Vec::new();
+    // The copy read first stands unless another reads further.
+    let mut best: Option<(MetaCopy, Option<autumn_stream::CopySource>)> = first.ok().map(|c| (c, None));
     for copy in found.copies {
         tried.push(copy.source);
-        if let Ok(Some(t)) = decode_last_table_checkpoint(&copy.bytes) {
-            tracing::error!(
-                extent_id = eid,
-                served_from = ?copy.source,
-                first_read = %format_args!("{why:#}"),
-                "meta extent checkpoint failed to decode; read from another copy"
-            );
-            return Ok(Some(t));
+        match read_meta_copy(&copy.bytes) {
+            Ok(c) if best.as_ref().is_none_or(|(b, _)| c.end > b.end) => best = Some((c, Some(copy.source))),
+            Ok(_) => {}
+            Err(e) => cannot_say.push((copy.source, format!("{e:#}"))),
         }
     }
-    Err(why.context(format!("meta extent {eid}: no copy decodes (tried {tried:?})")))
+    let Some((copy, source)) = best else {
+        return Err(anyhow!(
+            "meta extent {eid}: no copy can say what its last checkpoint is: {why} \
+             (tried {tried:?}: {cannot_say:?}; short {:?})",
+            found.short
+        ));
+    };
+    match source {
+        Some(source) => tracing::error!(
+            extent_id = eid,
+            served_from = ?source,
+            first_read = %why,
+            short = ?found.short,
+            cannot_say = ?cannot_say,
+            "meta extent: the copy read first is not the extent's last checkpoint; read from another copy"
+        ),
+        // No copy reads further than the torn tail the first one showed.
+        None if !cannot_say.is_empty() || !found.short.is_empty() => tracing::error!(
+            extent_id = eid,
+            short = ?found.short,
+            cannot_say = ?cannot_say,
+            "meta extent: copies of it are damaged or short; the checkpoint is the copy read first's"
+        ),
+        None => {}
+    }
+    Ok(copy.checkpoint)
 }
 
 pub(crate) fn in_range(rg: &Range, key: &[u8]) -> bool {
@@ -10755,10 +10784,7 @@ pub(crate) async fn save_table_locs_raw(
     if kind == CHECKPOINT_KIND_FREEZE {
         cut_before_newest_record(stream_client, meta_stream_id).await?;
     }
-    let payload = rkyv_encode(&locs);
-    let mut data = Vec::with_capacity(4 + payload.len());
-    data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    data.extend_from_slice(&payload);
+    let data = autumn_rpc::checkpoint_record::encode(&locs);
     let ckpt_result = stream_client.append(meta_stream_id, &data).await?;
     tracing::info!(
         target: "ckpt_trace",
@@ -12618,186 +12644,46 @@ mod tests {
         assert!(!in_range(&rg, b"")); // before "a"
     }
 
-    // ── decode_last_table_checkpoint tests ───────────────────────────────────
-
-    #[test]
-    fn decode_table_locations_roundtrip() {
-        let locs = TableLocations {
-            fence_floors: vec![],
-            locs: vec![
-                SstLocation {
-                    extent_id: 1,
-                    offset: 0,
-                    len: 1000,
-                },
-                SstLocation {
-                    extent_id: 2,
-                    offset: 100,
-                    len: 2000,
-                },
-            ],
-            vp_extent_id: 42,
-            vp_offset: 512,
-            kind: CHECKPOINT_KIND_NORMAL,
-        };
-        let payload = rkyv_encode(&locs);
-        let mut data = Vec::new();
-        data.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        data.extend_from_slice(&payload);
-
-        let decoded = decode_last_table_checkpoint(&data).unwrap().unwrap();
-        assert_eq!(decoded.locs.len(), 2);
-        assert_eq!(decoded.locs[0].extent_id, 1);
-        assert_eq!(decoded.locs[1].len, 2000);
-        assert_eq!(decoded.vp_extent_id, 42);
-        assert_eq!(decoded.vp_offset, 512);
-    }
-
-    #[test]
-    fn decode_table_locations_multiple_records_returns_last() {
-        let locs1 = TableLocations {
-            fence_floors: vec![],
-            locs: vec![SstLocation {
-                extent_id: 1,
-                offset: 0,
-                len: 100,
-            }],
-            vp_extent_id: 10,
-            vp_offset: 0,
-            kind: CHECKPOINT_KIND_NORMAL,
-        };
-        let locs2 = TableLocations {
-            fence_floors: vec![],
-            locs: vec![
-                SstLocation {
-                    extent_id: 1,
-                    offset: 0,
-                    len: 100,
-                },
-                SstLocation {
-                    extent_id: 2,
-                    offset: 0,
-                    len: 200,
-                },
-            ],
-            vp_extent_id: 20,
-            vp_offset: 50,
-            kind: CHECKPOINT_KIND_NORMAL,
-        };
-
-        let mut data = Vec::new();
-        let p1 = rkyv_encode(&locs1);
-        data.extend_from_slice(&(p1.len() as u32).to_le_bytes());
-        data.extend_from_slice(&p1);
-        let p2 = rkyv_encode(&locs2);
-        data.extend_from_slice(&(p2.len() as u32).to_le_bytes());
-        data.extend_from_slice(&p2);
-
-        let decoded = decode_last_table_checkpoint(&data).unwrap().unwrap();
-        // Should return the LAST valid record
-        assert_eq!(decoded.locs.len(), 2);
-        assert_eq!(decoded.vp_extent_id, 20);
-        assert_eq!(decoded.vp_offset, 50);
-    }
-
-    fn frame(t: &TableLocations) -> Vec<u8> {
-        let p = rkyv_encode(t);
-        let mut v = (p.len() as u32).to_le_bytes().to_vec();
-        v.extend_from_slice(&p);
-        v
-    }
+    // ── meta extent copies ───────────────────────────────────────────────────
+    // The record's rules are tested with its codec (`autumn_rpc::checkpoint_record`).
 
     fn ckpt(vp: u64) -> TableLocations {
-        TableLocations { vp_extent_id: vp, kind: CHECKPOINT_KIND_NORMAL, ..Default::default() }
-    }
-
-    /// No complete record: empty, a torn length prefix, or a torn append whose
-    /// length runs past the end. Never acked, so read as no record.
-    #[test]
-    fn a_torn_tail_is_no_record() {
-        assert!(decode_last_table_checkpoint(&[]).unwrap().is_none());
-        assert!(decode_last_table_checkpoint(&[0, 0, 0]).unwrap().is_none());
-        let mut torn = frame(&ckpt(1));
-        torn.truncate(torn.len() - 1);
-        assert!(decode_last_table_checkpoint(&torn).unwrap().is_none());
-        // A torn append after a record leaves that record the last one.
-        let mut data = frame(&ckpt(1));
-        data.extend_from_slice(&torn);
-        assert_eq!(decode_last_table_checkpoint(&data).unwrap().unwrap().vp_extent_id, 1);
-    }
-
-    /// A complete last record that does not decode is an error: the record
-    /// before it is stale, not a fallback.
-    #[test]
-    fn an_undecodable_last_record_is_an_error() {
-        let mut data = frame(&ckpt(1));
-        data.extend_from_slice(&64u32.to_le_bytes());
-        data.extend_from_slice(&[0xAB; 64]);
-        assert!(decode_last_table_checkpoint(&data).is_err());
-    }
-
-    /// An older record that does not decode is superseded by the newer one.
-    #[test]
-    fn decode_table_locations_skips_mid_stream_corruption() {
-        let locs1 = TableLocations {
-            fence_floors: vec![],
-            locs: vec![SstLocation {
-                extent_id: 1,
-                offset: 0,
-                len: 100,
-            }],
-            vp_extent_id: 10,
-            vp_offset: 0,
+        TableLocations {
+            locs: vec![SstLocation { extent_id: vp, offset: 0, len: 100 }],
+            vp_extent_id: vp,
             kind: CHECKPOINT_KIND_NORMAL,
-        };
-        let locs3 = TableLocations {
-            fence_floors: vec![],
-            locs: vec![
-                SstLocation {
-                    extent_id: 1,
-                    offset: 0,
-                    len: 100,
-                },
-                SstLocation {
-                    extent_id: 2,
-                    offset: 0,
-                    len: 200,
-                },
-                SstLocation {
-                    extent_id: 3,
-                    offset: 0,
-                    len: 300,
-                },
-            ],
-            vp_extent_id: 30,
-            vp_offset: 100,
-            kind: CHECKPOINT_KIND_NORMAL,
-        };
+            fence_floors: vec![(7, 3)],
+            ..Default::default()
+        }
+    }
 
-        let mut data = Vec::new();
-        // Record 1: valid.
-        let p1 = rkyv_encode(&locs1);
-        data.extend_from_slice(&(p1.len() as u32).to_le_bytes());
-        data.extend_from_slice(&p1);
-        // Record 2: malformed payload (random bytes prefixed with a valid length).
-        // Use a payload size that's plausible to keep the loop walking past it.
-        let bogus_len: u32 = 64;
-        data.extend_from_slice(&bogus_len.to_le_bytes());
-        data.extend_from_slice(&vec![0xABu8; bogus_len as usize]);
-        // Record 3: valid (the one the old break-on-error path would silently drop).
-        let p3 = rkyv_encode(&locs3);
-        data.extend_from_slice(&(p3.len() as u32).to_le_bytes());
-        data.extend_from_slice(&p3);
+    #[test]
+    fn a_meta_copy_answers_its_last_complete_record_and_how_far_it_reads() {
+        use autumn_rpc::checkpoint_record::encode;
+        let c = read_meta_copy(&[]).unwrap();
+        assert!(c.checkpoint.is_none() && !c.torn_tail);
+        let mut data = [encode(&ckpt(1)), encode(&ckpt(2))].concat();
+        let whole = data.len();
+        let c = read_meta_copy(&data).unwrap();
+        let got = c.checkpoint.unwrap();
+        assert_eq!((got.vp_extent_id, got.locs.len(), got.fence_floors), (2, 1, vec![(7, 3)]));
+        assert_eq!((c.end, c.torn_tail), (whole, false));
+        // A torn append after it: the same record, read up to the tear.
+        data.extend_from_slice(&encode(&ckpt(3))[..20]);
+        let c = read_meta_copy(&data).unwrap();
+        assert_eq!((c.checkpoint.unwrap().vp_extent_id, c.end, c.torn_tail), (2, whole, true));
+    }
 
-        let decoded = decode_last_table_checkpoint(&data).unwrap().unwrap();
-        // Must return record 3, NOT record 1.
-        assert_eq!(
-            decoded.locs.len(),
-            3,
-            "should return record 3, not record 1"
-        );
-        assert_eq!(decoded.vp_extent_id, 30);
-        assert_eq!(decoded.vp_offset, 100);
+    /// A damaged last record is an error: the record before it is stale, not a
+    /// fallback.
+    #[test]
+    fn a_meta_copy_with_a_damaged_last_record_cannot_say() {
+        use autumn_rpc::checkpoint_record::encode;
+        let mut data = [encode(&ckpt(1)), encode(&ckpt(2))].concat();
+        let last = data.len() - 9;
+        data[last] ^= 0x01;
+        let e = read_meta_copy(&data).err().expect("damaged");
+        assert!(format!("{e:#}").contains("CRC mismatch"), "{e:#}");
     }
 
     // ── build_sst test ─────────────────────────────────────────────────

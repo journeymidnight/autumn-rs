@@ -1512,25 +1512,11 @@ impl ToxiproxyCli {
 
 // ── TableLocations decoder ────────────────────────────────────────────
 
-/// Decode the last TableLocations record from raw metaStream bytes.
+/// The last checkpoint record of a meta extent's bytes.
 pub fn decode_last_table_locations(data: &[u8]) -> TableLocations {
-    let mut last: Option<TableLocations> = None;
-    let mut buf = data;
-    while buf.len() >= 4 {
-        let msg_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let total = 4 + msg_len;
-        if total > buf.len() {
-            break;
-        }
-        match partition_rpc::rkyv_decode::<TableLocations>(&buf[4..4 + msg_len]) {
-            Ok(locs) => {
-                last = Some(locs);
-                buf = &buf[total..];
-            }
-            Err(_) => break,
-        }
-    }
-    last.expect("no valid TableLocations record")
+    autumn_rpc::checkpoint_record::last_checkpoint(data)
+        .expect("the meta extent's last record reads")
+        .expect("no checkpoint record")
 }
 
 // ── Crash-takeover harness: a PS that can be SIGKILLed ─────────────────

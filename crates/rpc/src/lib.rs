@@ -12,6 +12,7 @@
 extern crate self as autumn_rpc;
 pub mod am_frame;
 pub mod cap_token;
+pub mod checkpoint_record;
 pub mod client;
 pub mod client_hello;
 pub mod error;

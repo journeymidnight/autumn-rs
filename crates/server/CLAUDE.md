@@ -576,16 +576,38 @@ The binary is the CLI and the cluster plumbing; each conversion lives beside the
 format it produces and holds the old form itself:
 `autumn_partition_server::checkpoint_convert`.
 
-- `checkpoint-kind --manager … --cluster-secret-file …` (0.2.x → 0.3.0): a
-  kind-0 checkpoint record becomes a normal one, per partition (owner lock,
-  fence + seal the meta tail, append, read it back from its extent, cut the
-  meta stream before it); waits until no PS heartbeats; a dry run only reads.
-  A partition holding more than one record is refused (the kind is what would
-  say which supersedes which) unless named in `--keep-newest` (the operator's
-  word that they are its own, from a deferred cut: the newest is converted).
-  A dry run reports a stopped run's pending cut. A rerun after a stop before the cut finds the
-  new record last and makes the cut. Test:
-  `crates/manager/tests/convert_checkpoint_kind.rs`.
+- `checkpoint --manager … --cluster-secret-file …` (anything before 0.4.0 →
+  0.4.0): each partition's checkpoint record from the old form (`[len][rkyv]`,
+  no CRC; before 0.3.0 no kind either) to the enveloped one
+  (`autumn_rpc::checkpoint_record`). Per partition: owner lock, fence + seal
+  the meta tail, append, read it back from its extent, cut the meta stream
+  before it; waits until no PS heartbeats; a dry run only reads. Which old
+  record is the checkpoint is what its kind says: a normal last record alone;
+  one freeze record alone; several freeze records (a merge whose survivor has
+  not opened) are refused — open it once on the old release. A last record
+  with no kind beside others is refused unless named in `--keep-newest` (the
+  operator's word that they are its own, from a deferred cut: the newest is
+  converted). An old-form extent is read from every replica it has (a replica
+  down, dark or short is missing — the tool's own seal leaves a down replica
+  dark, so the lit ones are not the measure); each must give a full copy and
+  they must give the same last record (it has no CRC; the record converted is
+  the one that gets one). A missing replica is refused until it is back;
+  copies that differ are refused, and the old release settles it — open the
+  partition there and flush. That remedy is never offered for bytes this
+  release may have written: the old release reads a damaged current-form head
+  as a torn append and opens with no tables. The tool cuts only behind a record it wrote and
+  read back: an extent holding bytes that are a record in neither form is
+  refused and left as it is, because a first old-form checkpoint torn before
+  its ack looks the same as a current-form extent with a damaged head, which
+  may be the partition's only checkpoint (cutting it was implemented, and a
+  review found it would delete exactly that). A dry run reports a stopped
+  run's pending cut. A rerun after a stop before the cut finds the new record
+  last and makes the cut. Test: `crates/manager/tests/convert_checkpoint.rs`
+  (no kind, a deferred cut's pair, a 0.3.x record; a torn old-form first
+  append and a damaged current-form checkpoint both refused with the stream
+  untouched, the damaged one opening once its bytes are back; an old-form
+  record with one of three replicas down refused — red when only replicas in
+  service are counted), `checkpoint_convert::tests`.
 
 ### `autumn-stream-cli` (`src/bin/stream_cli.rs`)
 
@@ -614,7 +636,7 @@ repair-metastream --manager 127.0.0.1:9001 --meta-stream <ID> \
   --vp-extent <ID> --vp-offset <OFF> --sst <extent:offset:len> [--sst ...]
 ```
 
-Connects as a normal `StreamClient` owner, reads and prints the current last `TableLocations` record from the target `meta_stream`, prints the replacement, then appends the new checkpoint. `--dry-run` prints current + target without writing.
+Connects as a normal `StreamClient` owner, reads and prints the current last checkpoint record (`autumn_rpc::checkpoint_record`) from the target `meta_stream`, prints the replacement, then appends the new checkpoint. `--dry-run` prints current + target without writing.
 
 ## Startup Ordering
 

@@ -1253,32 +1253,96 @@ deferral injected with the manager's `TRUNCATE_TEST_DEFER_STREAM`).
 
 ### Checkpoint kind: which records recovery loads
 
-Each record carries `TableLocations.kind` (the field was the unused
-`log_extent_count`; renamed in 0.3.0, same bytes): `CHECKPOINT_KIND_NORMAL`
+Each record carries `TableLocations.kind`: `CHECKPOINT_KIND_NORMAL`
 from flush, compaction (real or no-op) and the merged open, which list every
 table of the partition; `CHECKPOINT_KIND_FREEZE` from the split/merge freeze
 drain (`publish_freeze_checkpoint`). Recovery reads the last record of each
 non-empty meta extent and `select_checkpoint_records` keeps the newest normal
 one alone, or the run of freeze records after it: a merge's sources (the
 splice is `[survivor meta][victim meta]`), or one for a split child or an
-aborted freeze. Kind 0 (before 0.3.0) or any other value refuses the open
-(`autumn-convert checkpoint-kind`, docs/ops.md).
+aborted freeze. Any other kind refuses the open.
 
-The last record of an extent is its last COMPLETE frame
-(`decode_last_table_checkpoint`; `read_last_checkpoint` reads it). An extent
-with none — empty, or only an append torn before it was acked (its length
-prefix runs past the end, and the open's seal-over-reachable can keep it) —
-holds no record and is skipped. A complete last frame that does not decode is
-read from the other copies (`read_range_copies`), the first that decodes used;
-with none the open fails, naming the extent. An older record never stands in
-for it: the open used to skip such an extent, or fall back to the record
-before it, and with the only checkpoint rotted it opened with no tables and
-the next flush published that empty list
-(`crates/manager/tests/system_meta_record_rot_reopen.rs`: the only copy rotted
-fails the open; the copy read first rotted opens from another — red without
-the fallback). Records carry no CRC: any record's length prefix rotted to
-point past the end reads as a torn tail there, and the record before it is
-taken, with no other copy asked.
+### The checkpoint record and what a copy of it can say
+
+`autumn_rpc::checkpoint_record` is the one codec (the PS, the convert and
+repair tools and the tests use it):
+
+```text
+[magic b"ACK1"][len u32 LE][len u32 LE][rkyv TableLocations][crc32c u32 LE]
+```
+
+The CRC covers one length and the payload. The length is written twice
+because the payload has none of its own: with one, a length bit flipped upward
+points past the extent's end, which is exactly what an append torn before its
+ack looks like, and the record before it stood in with no other copy asked.
+
+A meta extent is read whole, over its committed length
+(`read_last_checkpoint`, `read_committed_bytes_from_extent`), and walked from
+its start (`last_record`). Each record is one of:
+- readable — also when its magic or one of its lengths is damaged and the CRC
+  still matches (`repaired`);
+- a torn append — a prefix of a record, its lengths agreeing and running past
+  the end;
+- damaged — a CRC mismatch, two lengths that disagree with neither matching
+  the CRC, or bytes that are no record.
+
+The extent's last complete record is the checkpoint. A damaged record is
+stepped over by its own lengths when they agree and forgiven only if a
+readable record follows it (it is superseded). A damaged record with none
+after it may be the checkpoint, and one whose end is unknown hides what
+follows: either way this copy cannot say.
+
+A copy is taken alone only when it reads to the extent's end. Otherwise every
+full copy is read (`read_range_copies`) and the one that reads furthest is the
+answer:
+- the copy cannot say (above);
+- it is shorter than the committed length — an extent node restarted on a
+  truncated `.dat` answers short with code OK, and cut at a record boundary it
+  decodes cleanly, to an older record;
+- it ends in a torn append. A torn tail has no check of its own (both lengths
+  damaged alike read as one), so a copy holding a whole record there shows it
+  was not torn. When no copy reads further, the record before the tear is the
+  checkpoint: the append was never acked. Replicas may differ in bytes past
+  the acked point, so another copy can hold that append whole; taking it is
+  the same gain a seal makes (manager CLAUDE.md, "Phantom-commit").
+
+Every copy that cannot say or is short is logged at ERROR with its reason,
+whichever copy the answer came from. Replicas that do not answer at all are
+not waited for: the answer is the best of those that do, as for any read.
+
+With no copy able to say, the open fails, naming the extent and what the
+first copy was. An older record never stands in: the open used to skip such an
+extent, or fall back to the record before it, and with the only checkpoint
+rotted it opened with no tables and the next flush published that empty list.
+There is no operator command to give a checkpoint up: the record before it
+can name tables whose row extents are gone.
+
+An extent that does not start with a record is refused. It was written
+before 0.4.0 (`[len][rkyv]`, no CRC; `autumn-convert checkpoint`, docs/ops.md)
+or is a damaged record; the error names both, and the tool converts the first
+and refuses the second. The server reads one form.
+
+Not done:
+- A replica whose copy was damaged or short is logged at ERROR, not reported
+  for isolation (the manager takes corrupt reports for log and row extents
+  only), so it stays in service until a scrub finds it.
+- A replica that lost acked bytes of an extent still OPEN (its node restarted
+  on a truncated file) answers the next open's seal probe with its short
+  length, and the seal — a min over the replicas that answer — cuts the acked
+  records off for every reader. That is the seal's premise, not this read's;
+  the WAL has the same exposure. Not reproduced.
+
+Tests: `autumn_rpc::checkpoint_record::tests` (every cut of a torn append;
+every bit of both lengths and of the magic; every other byte of the last
+record; superseded damage; both lengths damaged alike; the old form refused);
+`crates/manager/tests/system_meta_record_rot_reopen.rs` — the only copy rotted
+fails the open, and opens once the bytes are back; the copy read first rotted
+opens from another; one length flipped past the end on the only copy opens
+with every key; the copy read first cut short at a record boundary opens from
+a full one; a tail that reads torn on the copy read first is read from the
+copy that reads further. Ablations red: one length only; the short copy not
+noticed; no other copy asked; a damaged last record falling back to the one
+before; a torn tail believed without asking.
 
 INVARIANT: a freeze that succeeds leaves its record the only record of its
 meta stream. Its cut after the append is never deferred: a deferral or a
@@ -2635,8 +2699,8 @@ keys, so no cross-open shared-RefCell borrow is held across an await. Gating
 record) as each open completes. `--open-parallelism` caps only the manager-RPC burst;
 there is no core budget (P-logs share cores past the cpuset's length).
 
-Corrupt historical checkpoints are repaired out of band (a one-off `repair_metastream`
-that appends a fresh `TableLocations` record); `recover_partition` stays strict and
+Corrupt historical checkpoints are repaired out of band (a one-off `repair-metastream`
+that appends a fresh checkpoint record); `recover_partition` stays strict and
 authoritative — do not add silent normalization to the reopen path.
 
 ## Fault Recovery: poison and reopen

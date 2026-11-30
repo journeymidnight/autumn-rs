@@ -5686,47 +5686,91 @@ warning, so a layout change there must be handled explicitly by its release.
 There is no dual-read.
 
 A release that changes a persisted format incompatibly is a minor-version bump
-(`0.2.x` → `0.3.0`), whether existing data is converted or has to be
+(`0.3.x` → `0.4.0`), whether existing data is converted or has to be
 re-created. A conversion ships as a subcommand of one binary, `autumn-convert`
 (in the image), run once against a STOPPED cluster; the subcommand is deleted in
 a later release. Clusters older than 0.2.0 are not readable by this build.
 
-#### Upgrading from 0.2.x: checkpoint kind
+#### Upgrading to 0.4.0: the checkpoint record
 
-A meta-stream checkpoint (`TableLocations`) now says what it is (`kind`, the
-old unused `log_extent_count`): a normal record supersedes every record before
-it, a freeze record (a split or merge drain) is one per merge source. A 0.2.x
-partition left two records of its own when a cut was deferred, and its open
-loaded both; a major compaction in between made that open ask for tables whose
-row extents were gone. A 0.3.0 PS does not open a partition whose records are
-kind 0 (`checkpoint record of kind 0 ... run autumn-convert checkpoint-kind`).
+A meta-stream checkpoint is now a record with a CRC and its length written
+twice (`[ACK1][len][len][TableLocations][crc32c]`). Before, a flipped bit in a
+record's content decoded as a different checkpoint or not at all, and a flipped
+length bit read as a torn append, so the partition opened from the record
+before it. A 0.4.0 PS does not open a partition whose meta extent is in the
+old form (`meta extent N: the record at offset 0 does not start with a
+checkpoint record (written before 0.4.0: run autumn-convert checkpoint ...)`).
+The same subcommand gives a record from before 0.3.0 its kind (normal:
+it lists every table and supersedes the records before it).
 
 ```bash
-# 0. On 0.2.x, with every partition open (a merged partition must have opened
-#    once since its merge), stop the policy, then every PS. Managers, extent
-#    nodes and etcd stay up.
-# 1. Start the 0.3.0 managers and extent nodes, not the PS.
+# 0. On the old release, with every partition open (a merged partition must
+#    have opened once since its merge), stop the policy, then every PS.
+#    Managers, extent nodes and etcd stay up.
+# 1. Start the 0.4.0 managers and extent nodes, not the PS.
 # 2. Checkpoints (waits until no PS has heartbeated for 10 s).
-autumn-convert checkpoint-kind --manager MGR:9001 --cluster-secret-file F --dry-run
-autumn-convert checkpoint-kind --manager MGR:9001 --cluster-secret-file F [--parallel 4]
-#   → part P: converted ... checkpoint-kind: N converted, 0 already done or empty, 0 failed
-autumn-convert checkpoint-kind --manager MGR:9001 --cluster-secret-file F   # → 0 converted
-# 3. Start the 0.3.0 PS; rebalance (below); restore the policy.
+autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F --dry-run
+autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F [--parallel 4]
+#   → part P: converted ... checkpoint: N converted, 0 already done or empty, 0 failed
+autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F   # → 0 converted
+# 3. Start the 0.4.0 PS; rebalance (below); restore the policy.
 ```
 
 Per partition it takes the owner lock, fences and seals the meta tail, appends
-the last record again as a normal one (every other field unchanged), reads it
-back from its extent and cuts the meta stream before it. A partition holding
-more than one record is refused, each record's meta extent, cursor and table
-count printed. A merge's sources (the survivor has not opened since the merge):
-open it once on 0.2.x (that open replaces them with one record), stop it, rerun.
-Records of one partition alone, left by a deferred cut (0.2.x would load
-both): rerun with `--keep-newest P`, which converts the newest and cuts the
-rest. Which case it is, the operator decides: a merge's records are each a
-source's, and the merge's history (`autumn-op ops history --kind merge`)
-names the partition. A meta extent whose last record does not decode on any
-copy is refused, naming the extent (a 0.3.0 PS refuses to open it too). A run
-stopped anywhere is run again; `--dry-run` only reads.
+the checkpoint again in the new form (every field unchanged, but a missing
+kind), reads it back from its extent and cuts the meta stream before it.
+Which old record is the checkpoint is what its kind says:
+- a normal last record: that one, whatever precedes it;
+- one freeze record (a split child, an aborted freeze): that one;
+- several freeze records: a merge whose survivor has not opened since.
+  Refused; open it once on the old release (that open replaces them with one
+  record), stop it, rerun;
+- a last record with no kind (before 0.3.0) beside others: refused, each
+  record's meta extent, kind, cursor and table count printed. A merge's
+  sources: as above. Records of one partition alone, left by a deferred cut:
+  rerun with `--keep-newest P`, which converts the newest and cuts the rest.
+  Which case it is, the operator decides: the merge's history (`autumn-op ops
+  history --kind merge`) names the partition.
+
+The old form has no CRC, so the tool reads an old-form meta extent from every
+replica it has and converts only when each answers in full and all give the
+same last record. A replica counts whether or not it is in service: one that is
+down, dark or short is missing. Otherwise the partition is reported `FAILED`,
+naming the extent; nothing is appended or cut (its meta tail is sealed, as any
+open does):
+- `N of its M replicas gave a full copy` — bring the other extent nodes back
+  (a replica that is back but dark is caught up by the manager within seconds)
+  and rerun;
+- `the copies give different last records` — start the old release's PS, let
+  the partition open, flush it (`autumn-op compact P` writes a new last record
+  to every replica), stop it and rerun;
+- `it holds bytes that are a checkpoint record in neither form` — either the
+  old release tore the partition's first checkpoint (same remedy: open it on
+  the old release and flush), or a 0.4.0 checkpoint is damaged on every copy
+  that answered (next section). The tool does not tell the two apart and
+  deletes neither.
+
+A run stopped anywhere is run again; `--dry-run` only reads.
+
+#### A checkpoint record no copy can read
+
+Symptom: a partition does not open, and the PS log says `meta extent N: no
+copy can say what its last checkpoint is: <what the first copy was> (tried
+[...], short [...])` — `the record at offset O is damaged: CRC mismatch`, `the
+copy read holds X of its Y bytes`. The PS already read every lit replica of the
+extent. When only the copy read first was damaged, short, or ended in a torn
+append that another copy holds whole, the PS logs `the copy read first is not
+the extent's last checkpoint; read from another copy` and the partition opens.
+
+There is nothing to confirm or drop: the record before the damaged one can name
+tables a compaction has since replaced. Bring back a replica that holds the
+record (a node that is down, a disk that was pulled). No command rebuilds a
+checkpoint that no replica holds (`repair-metastream` edits the last readable
+one; it cannot read this one either).
+
+`cargo run -p autumn-rpc --example inspect_checkpoint -- <extent-N.dat>` prints
+every record of one replica's file: its cursor, tables, and whether it is torn
+or damaged.
 
 **After any stop-the-world restart, rebalance.** `handle_register_ps` runs
 `rebalance_regions` when the FIRST PS registers, and with one PS in `ps_nodes`

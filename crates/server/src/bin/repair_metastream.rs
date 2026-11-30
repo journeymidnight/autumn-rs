@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use autumn_rpc::manager_rpc::{rkyv_decode, rkyv_encode};
 use autumn_rpc::partition_rpc::TableLocations;
 use autumn_stream::{ConnPool, StreamClient};
 
@@ -87,23 +86,9 @@ fn parse_args() -> Result<Args> {
 }
 
 fn last_checkpoint(data: &[u8]) -> Result<TableLocations> {
-    let mut offset = 0usize;
-    let mut last = None;
-    while offset + 4 <= data.len() {
-        let len = u32::from_le_bytes(data[offset..offset + 4].try_into()?) as usize;
-        let end = offset
-            .checked_add(4)
-            .and_then(|n| n.checked_add(len))
-            .context("checkpoint length overflow")?;
-        if end > data.len() {
-            break;
-        }
-        if let Ok(record) = rkyv_decode::<TableLocations>(&data[offset + 4..end]) {
-            last = Some(record);
-        }
-        offset = end;
-    }
-    last.context("no valid TableLocations checkpoint")
+    autumn_rpc::checkpoint_record::last_checkpoint(data)
+        .map_err(|e| anyhow!(e))?
+        .context("no checkpoint record")
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -192,10 +177,7 @@ async fn run(args: Args) -> Result<()> {
     }
     // It lists every table the partition keeps.
     ckpt.kind = autumn_rpc::partition_rpc::CHECKPOINT_KIND_NORMAL;
-    let encoded = rkyv_encode(&ckpt);
-    let mut record = Vec::with_capacity(4 + encoded.len());
-    record.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
-    record.extend_from_slice(&encoded);
+    let record = autumn_rpc::checkpoint_record::encode(&ckpt);
     let result = client.append(args.meta_stream, &record).await?;
     println!(
         "appended replacement checkpoint at extent={} offset={} end={}",

@@ -2372,6 +2372,9 @@ pub struct RangeCopies {
     /// extent's length that copy is cut short: as wrong as a copy that fails
     /// its check, and reported the same way.
     pub short: Vec<CopySource>,
+    /// How many copies were asked for: `copies` and `short` hold the ones
+    /// that answered, so fewer than this means some could not be read.
+    pub asked: usize,
     /// The layout the copies were read under — what a corrupt report names.
     pub eversion: u64,
     pub sealed: bool,
@@ -4421,6 +4424,7 @@ impl StreamClient {
         let ex = self.fetch_extent_info(extent_id).await?;
         let mut copies = Vec::new();
         let mut short = Vec::new();
+        let mut asked = 0;
         if ex.ec_converted {
             let data_shards = ex.replicates.len();
             let shard_size =
@@ -4429,6 +4433,7 @@ impl StreamClient {
                 let first = (offset / shard_size) as usize;
                 let last = ((offset + length - 1) / shard_size) as usize;
                 if last < data_shards {
+                    asked = last - first + 1;
                     let reads = (first..=last).map(|shard| {
                         let ex = &ex;
                         async move {
@@ -4466,7 +4471,9 @@ impl StreamClient {
             }
         } else {
             let node_ids = replica_node_ids(&ex);
-            let reads = eligible_replica_slots(&ex).into_iter().map(|idx| async move {
+            let slots = eligible_replica_slots(&ex);
+            asked = slots.len();
+            let reads = slots.into_iter().map(|idx| async move {
                 (idx, self.read_committed_from_replica(extent_id, idx, offset, length).await)
             });
             for (idx, r) in futures::future::join_all(reads).await {
@@ -4499,6 +4506,7 @@ impl StreamClient {
         Ok(RangeCopies {
             copies,
             short,
+            asked,
             eversion: ex.eversion,
             sealed: ex.sealed,
         })

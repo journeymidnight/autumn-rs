@@ -4,10 +4,11 @@
 //! formats they produce (`autumn_partition_server::checkpoint_convert`).
 //!
 //! ```text
-//! autumn-convert checkpoint-kind --manager HOST:PORT --cluster-secret-file F
+//! autumn-convert checkpoint --manager HOST:PORT --cluster-secret-file F
 //!                    [--dry-run] [--part ID]... [--keep-newest ID]... [--parallel N]
 //!                    [--max-extent-size-bytes N]
-//!     every PS stopped, manager and extent nodes up: checkpoint kind 0 → normal
+//!     every PS stopped, manager and extent nodes up: each partition's
+//!     checkpoint record to the current form (a CRC; a kind when it has none)
 //! ```
 
 use std::process::ExitCode;
@@ -23,7 +24,7 @@ use autumn_partition_server::checkpoint_convert::{convert_partition, Outcome};
 use autumn_rpc::manager_rpc::{self, rkyv_decode, rkyv_encode};
 use autumn_stream::{normalize_endpoint, ConnPool};
 
-const USAGE: &str = "usage: autumn-convert <checkpoint-kind> [flags]";
+const USAGE: &str = "usage: autumn-convert <checkpoint> [flags]";
 
 /// The manager evicts a PS it has not heard from in 10 s.
 const LIVE_PS_HEARTBEAT_SECS: u64 = 10;
@@ -54,7 +55,7 @@ fn main() -> ExitCode {
         }
     };
     let r = match cmd {
-        "checkpoint-kind" => rt.block_on(checkpoint_kind_cmd(&p)),
+        "checkpoint" => rt.block_on(checkpoint_cmd(&p)),
         other => {
             eprintln!("error: unknown subcommand {other:?}\n{USAGE}");
             return ExitCode::from(2);
@@ -126,7 +127,7 @@ impl Mgr {
     }
 }
 
-async fn checkpoint_kind_cmd(p: &ConvertParams) -> Result<()> {
+async fn checkpoint_cmd(p: &ConvertParams) -> Result<()> {
     let Some(secret) = p.cluster_secret_file.get() else {
         bail!("--cluster-secret-file is required: every server refuses a peer without it");
     };
@@ -167,7 +168,7 @@ async fn checkpoint_kind_cmd(p: &ConvertParams) -> Result<()> {
         bail!("some --part ids are not partitions of this cluster");
     }
     println!(
-        "checkpoint-kind: {} partitions{}",
+        "checkpoint: {} partitions{}",
         todo.len(),
         if dry_run { " (dry run: reads only)" } else { "" }
     );
@@ -191,11 +192,11 @@ async fn checkpoint_kind_cmd(p: &ConvertParams) -> Result<()> {
         match r {
             Ok(Outcome::Converted) => {
                 converted += 1;
-                println!("part {id}: converted");
+                println!("part {id}: {}", if dry_run { "would be converted" } else { "converted" });
             }
             Ok(Outcome::Cut) => {
                 converted += 1;
-                println!("part {id}: cut the records before the converted one");
+                println!("part {id}: {} the records before the converted one", if dry_run { "would cut" } else { "cut" });
             }
             Ok(Outcome::Already | Outcome::Empty) => already += 1,
             Err(e) => {
@@ -204,7 +205,10 @@ async fn checkpoint_kind_cmd(p: &ConvertParams) -> Result<()> {
             }
         }
     }
-    println!("checkpoint-kind: {converted} converted, {already} already done or empty, {failed} failed");
+    println!(
+        "checkpoint: {converted} {}, {already} already done or empty, {failed} failed",
+        if dry_run { "to convert (dry run: nothing written)" } else { "converted" }
+    );
     if failed > 0 {
         bail!("{failed} partitions failed; fix the cause and rerun (converted ones are skipped)");
     }

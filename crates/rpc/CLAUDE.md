@@ -279,6 +279,13 @@ body-in-ctrl form). Test: `a_prepared_payload_carries_its_body_crc_in_ctrl`
   type, so reintroducing a mirror is a build error. A domain type that
   genuinely needs to differ from its wire form must convert at the encode site;
   a same-shaped copy encoded directly is a mirror, not a separation.
+- **`checkpoint_record.rs`** — the meta stream's checkpoint record (a
+  PERSISTED format, not a wire one; it lives here because `TableLocations`
+  does and the PS, the convert and repair tools and the tests all read it):
+  `[b"ACK1"][len][len][rkyv TableLocations][crc32c]`, `decode_one` /
+  `last_record` / `last_checkpoint`. Rules and why the length is doubled:
+  partition-server CLAUDE.md, "The checkpoint record and what a copy of it can
+  say". `tests::the_envelope_is_frozen` pins the layout.
 - **`cap_token.rs`** — Ed25519 capability-token codec for data-plane authz: the
   manager (leader) signs short-TTL tokens with a private key, the PS verifies
   with the public key only (asymmetric — a compromised PS can verify, never

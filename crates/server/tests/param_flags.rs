@@ -207,7 +207,7 @@ fn bad_startup_arguments_exit_2() {
         (OP_BIN, &["--admin-token", "t", "status"], "--admin-token was removed"),
         (CONVERT_BIN, &[], "no subcommand"),
         (CONVERT_BIN, &["frob"], "unknown subcommand"),
-        (CONVERT_BIN, &["checkpoint-kind", "--parallel", "0"], "--parallel 0"),
+        (CONVERT_BIN, &["checkpoint", "--parallel", "0"], "--parallel 0"),
         (OP_BIN, &["presplit", "--namespace", "fs", "--parts", "6"], "autumn-op presplit was removed"),
     ] {
         let (code, text) = run(bin, args);

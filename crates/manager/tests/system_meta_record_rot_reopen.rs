@@ -1,12 +1,17 @@
-//! A meta extent whose last checkpoint record does not decode must not open
+//! A meta extent whose last checkpoint record cannot be read must not open
 //! the partition from an older record, or from none.
 //!
-//! Recovery takes the last record of each meta extent. An extent holding
-//! bytes but no record that decodes was skipped with a warning, so the open
-//! carried on with whatever other records there were: with the only
-//! checkpoint rotted it opened with no tables, and every flushed key read as
-//! absent. The next flush would publish that empty list. Now another copy is
-//! read, and with none that decodes the open fails.
+//! Recovery takes the last record of each meta extent. Every case here leaves
+//! an older record, which lists none of the keys, readable before the damage:
+//! - the record's content rotted on the only copy: the open fails;
+//! - rotted on the copy read first: another copy is read;
+//! - one of the record's two lengths flipped to point past the extent's end,
+//!   on the only copy: read through the other length (with one length it read
+//!   as a torn append and the older record stood in);
+//! - the copy read first cut short at a record boundary: a full copy is read
+//!   (the short one decodes cleanly, to the older record);
+//! - both lengths of the record damaged alike on the copy read first, so it
+//!   reads as a torn append there: the copy that reads further is taken.
 
 mod support;
 
@@ -87,23 +92,32 @@ fn dat_file(root: &Path, extent_id: u64) -> PathBuf {
     panic!("{name} not under {root:?}");
 }
 
-/// The payloads of the records from byte `from` on, their length prefixes and
-/// the records before them intact. Returns the bytes as they were.
+/// (start, payload length) of every record in a meta extent's bytes.
+fn records(dat: &[u8]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0usize;
+    while at < dat.len() {
+        assert_eq!(&dat[at..at + 4], b"ACK1", "a record starts at {at}");
+        let len = u32::from_le_bytes(dat[at + 4..at + 8].try_into().unwrap()) as usize;
+        out.push((at, len));
+        at += 16 + len;
+    }
+    assert_eq!(at, dat.len(), "whole records only");
+    out
+}
+
+/// The payloads of the records from byte `from` on, their lengths and the
+/// records before them intact. Returns the bytes as they were.
 fn rot_from(path: &Path, from: usize) -> Vec<u8> {
     let orig = std::fs::read(path).expect("read meta .dat");
     let mut bytes = orig.clone();
-    let (mut at, mut rotted) = (0usize, 0);
-    while at + 4 <= orig.len() {
-        let len = u32::from_le_bytes(orig[at..at + 4].try_into().unwrap()) as usize;
-        if at >= from {
-            for b in &mut bytes[at + 4..at + 4 + len] {
-                *b ^= 0xA5;
-            }
-            rotted += 1;
+    let mut rotted = 0;
+    for (at, len) in records(&orig).into_iter().filter(|(at, _)| *at >= from) {
+        for b in &mut bytes[at + 12..at + 12 + len] {
+            *b ^= 0xA5;
         }
-        at += 4 + len;
+        rotted += 1;
     }
-    assert_eq!(at, orig.len(), "whole records only");
     assert!(from > 0 && rotted > 0, "non-vacuity: older records precede the rotted ones ({from}, {rotted})");
     std::fs::write(path, &bytes).expect("rot meta .dat");
     orig
@@ -114,17 +128,33 @@ fn rot_from(path: &Path, from: usize) -> Vec<u8> {
 /// the log they were written to GC'd, so only the second's tables hold them.
 /// Returns the meta extent and where the records listing the keys start.
 async fn flushed_and_log_gone(mgr_addr: SocketAddr, dirs: &[PathBuf]) -> (u64, usize) {
+    let (eid, keyless, _) = cluster(mgr_addr, dirs, false).await;
+    (eid, keyless)
+}
+
+/// One extent node: where it listens, its manager id, and how to stop it.
+struct Node {
+    addr: SocketAddr,
+    node_id: u64,
+    dir: PathBuf,
+    disk_id: u64,
+    stop: ShutdownFlag,
+    thread: std::thread::JoinHandle<()>,
+}
+
+/// `flushed_and_log_gone`, and with `seal_meta` the meta extent sealed (its
+/// tail rolled), so its length is the manager's whatever a replica holds.
+async fn cluster(mgr_addr: SocketAddr, dirs: &[PathBuf], seal_meta: bool) -> (u64, usize, Vec<Node>) {
     let mgr = RpcClient::connect_as(mgr_addr, autumn_rpc::version_hello::Role::Admin, None)
         .await
         .expect("mgr");
-    let mut en_addrs = Vec::new();
+    let mut nodes = Vec::new();
     for (i, d) in dirs.iter().enumerate() {
         let addr = pick_addr();
-        start_extent_node(addr, d.clone(), (i + 1) as u64);
-        en_addrs.push(addr);
-    }
-    for (i, addr) in en_addrs.iter().enumerate() {
-        let _ = register_node(&mgr, &addr.to_string(), &format!("uuid-meta-record-rot-{i}")).await;
+        let disk_id = (i + 1) as u64;
+        let (stop, thread) = start_extent_node_stoppable(addr, d.clone(), disk_id);
+        let node_id = register_node(&mgr, &addr.to_string(), &format!("uuid-meta-record-rot-{i}")).await.node_id;
+        nodes.push(Node { addr, node_id, dir: d.clone(), disk_id, stop, thread });
     }
     let n = dirs.len() as u32;
     let (log, row, meta) = (create_stream(&mgr, n).await, create_stream(&mgr, n).await, create_stream(&mgr, n).await);
@@ -154,7 +184,64 @@ async fn flushed_and_log_gone(mgr_addr: SocketAddr, dirs: &[PathBuf]) -> (u64, u
     assert!(punched, "non-vacuity: GC must punch the first log extent");
     let meta_ids = extents(&mgr, meta).await;
     assert_eq!(meta_ids, early, "the records listing the keys are in the same extent");
-    (meta_ids[0], keyless)
+    if seal_meta {
+        roll(&ps, meta, meta_ids[0]).await;
+    }
+    (meta_ids[0], keyless, nodes)
+}
+
+/// The reopened partition serves every key.
+async fn opens_with_every_key(ps2_addr: SocketAddr, within: Duration) {
+    let up = poll_until_async(within, Duration::from_millis(200), || async move {
+        let Ok(ps2) = RpcClient::connect(ps2_addr).await else {
+            return false;
+        };
+        match try_ps_get(&ps2, PART, b"k000").await {
+            Ok(g) => {
+                assert!(g.code != partition_rpc::CODE_NOT_FOUND, "k000 reads absent: the partition opened from the older record");
+                g.code == partition_rpc::CODE_OK
+            }
+            Err(_) => false,
+        }
+    })
+    .await;
+    assert!(up, "the partition never opened");
+    let ps2 = RpcClient::connect(ps2_addr).await.expect("ps2");
+    for i in 0..KEYS {
+        let k = format!("k{i:03}");
+        assert_eq!(ps_get(&ps2, PART, k.as_bytes()).await.value, b"v", "{k}");
+    }
+}
+
+/// Applies `damage` (which returns the bytes as they were) to one copy at a
+/// time until a read of the extent returns the damaged bytes: that is the copy
+/// a reopen reads first. Every copy holds the same records.
+async fn damage_the_copy_read_first(mgr_addr: SocketAddr, paths: &[PathBuf], eid: u64, damage: impl Fn(&Path) -> Vec<u8>) {
+    let sc = StreamClient::connect(&mgr_addr.to_string(), "rot-probe".into(), 128 << 20, Rc::new(ConnPool::new()))
+        .await
+        .expect("stream client");
+    for p in paths {
+        let file = dat_file(p, eid);
+        let orig = damage(&file);
+        let (got, _) = sc.read_bytes_from_extent(eid, 0, 0).await.expect("read meta");
+        if got.as_ref() != orig.as_slice() {
+            return;
+        }
+        std::fs::write(&file, &orig).expect("restore");
+    }
+    panic!("non-vacuity: no damaged copy was the one read first");
+}
+
+/// Mirrors the stream client's start replica for a read of `(extent, offset)`
+/// (`rotated_replica_start`).
+fn first_replica_read(extent_id: u64, offset: u64, n: u64) -> usize {
+    let mut x = extent_id ^ (offset << 32) ^ 0x9e37_79b9_7f4a_7c15;
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x % n) as usize
 }
 
 /// Crash: a same-id PS takes the partition over and reopens it.
@@ -171,7 +258,8 @@ fn the_only_copy_rotted_does_not_open() {
     let dir = tempfile::tempdir().expect("tempdir");
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (eid, keyless) = flushed_and_log_gone(mgr_addr, &[dir.path().to_path_buf()]).await;
-        rot_from(&dat_file(dir.path(), eid), keyless);
+        let file = dat_file(dir.path(), eid);
+        let orig = rot_from(&file, keyless);
         let ps2_addr = reopen(mgr_addr);
         // The takeover's first region sync waits on the open, so a PS whose
         // open fails never listens; one that opened from the older record
@@ -191,6 +279,10 @@ fn the_only_copy_rotted_does_not_open() {
         })
         .await;
         assert!(!served, "the partition served with no copy of its checkpoint decoding");
+        // The rot is the reason: with the bytes back, the same server's next
+        // attempt opens it.
+        std::fs::write(&file, &orig).expect("restore meta .dat");
+        opens_with_every_key(ps2_addr, Duration::from_secs(60)).await;
     });
 }
 
@@ -202,44 +294,94 @@ fn the_copy_read_first_rotted_opens_from_another() {
     let paths: Vec<PathBuf> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (eid, keyless) = flushed_and_log_gone(mgr_addr, &paths).await;
-        // Rot one copy at a time until a read returns it: that is the copy
-        // the reopen reads first. Every copy holds the same records.
-        let sc = StreamClient::connect(&mgr_addr.to_string(), "rot-probe".into(), 128 << 20, Rc::new(ConnPool::new()))
+        damage_the_copy_read_first(mgr_addr, &paths, eid, |file| rot_from(file, keyless)).await;
+
+        opens_with_every_key(reopen(mgr_addr), Duration::from_secs(20)).await;
+    });
+    drop(dirs);
+}
+
+/// One length of the record that first lists the keys points past the
+/// extent's end, on the only copy. Its other length and its CRC say where it
+/// ends; nothing after it is hidden.
+#[test]
+fn a_flipped_length_on_the_only_copy_is_read_through_the_other() {
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+    let dir = tempfile::tempdir().expect("tempdir");
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (eid, keyless) = flushed_and_log_gone(mgr_addr, &[dir.path().to_path_buf()]).await;
+        let file = dat_file(dir.path(), eid);
+        let mut bytes = std::fs::read(&file).expect("read meta .dat");
+        let layout = records(&bytes);
+        assert!(layout.iter().any(|(at, _)| *at == keyless) && keyless > 0, "non-vacuity: a record starts at {keyless}: {layout:?}");
+        bytes[keyless + 7] ^= 0x40; // the first length, + 1 GiB
+        std::fs::write(&file, &bytes).expect("damage meta .dat");
+        opens_with_every_key(reopen(mgr_addr), Duration::from_secs(20)).await;
+    });
+}
+
+/// The replica read first lost everything after the older record (its node
+/// restarted on the shortened file, so it answers short with code OK). What it
+/// holds decodes cleanly; only the extent's length says it is not all there.
+#[test]
+fn a_short_copy_read_first_opens_from_a_full_one() {
+    use autumn_rpc::manager_rpc::{self, ExtentInfoReq, ExtentInfoResp, MSG_EXTENT_INFO};
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().expect("tempdir")).collect();
+    let paths: Vec<PathBuf> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (eid, keyless, mut nodes) = cluster(mgr_addr, &paths, true).await;
+        let mgr = RpcClient::connect_as(mgr_addr, autumn_rpc::version_hello::Role::Admin, None).await.expect("mgr");
+        let resp = mgr.call(MSG_EXTENT_INFO, manager_rpc::rkyv_encode(&ExtentInfoReq { extent_id: eid })).await.expect("extent_info");
+        let ex = manager_rpc::rkyv_decode::<ExtentInfoResp>(&resp).expect("decode").extent.expect("extent");
+        assert!(ex.sealed && ex.sealed_length as usize > keyless, "non-vacuity: sealed past the older record");
+        let first = ex.replicates[first_replica_read(eid, 0, 3)];
+        let at = nodes.iter().position(|n| n.node_id == first).expect("the replica's node");
+        let node = nodes.remove(at);
+        node.stop.shutdown();
+        node.thread.join().expect("join EN");
+        let file = dat_file(&node.dir, eid);
+        let full = std::fs::read(&file).expect("read meta .dat");
+        std::fs::write(&file, &full[..keyless]).expect("cut meta .dat");
+        let _restarted = start_extent_node_stoppable(node.addr, node.dir.clone(), node.disk_id);
+
+        // Non-vacuity: a plain read of the extent now gets the short copy.
+        let sc = StreamClient::connect(&mgr_addr.to_string(), "short-probe".into(), 128 << 20, Rc::new(ConnPool::new()))
             .await
             .expect("stream client");
-        let mut first = None;
-        for p in &paths {
-            let file = dat_file(p, eid);
-            let orig = rot_from(&file, keyless);
-            let (got, _) = sc.read_bytes_from_extent(eid, 0, 0).await.expect("read meta");
-            if got.as_ref() != orig.as_slice() {
-                first = Some(file);
-                break;
-            }
-            std::fs::write(&file, &orig).expect("restore");
-        }
-        assert!(first.is_some(), "non-vacuity: one rotted copy is the one read first");
+        let (got, _) = sc.read_bytes_from_extent(eid, 0, ex.sealed_length).await.expect("read meta");
+        assert_eq!(got.len(), keyless, "non-vacuity: the short copy is the one read first");
 
-        let ps2_addr = reopen(mgr_addr);
-        let up = poll_until_async(Duration::from_secs(20), Duration::from_millis(200), || async move {
-            let Ok(ps2) = RpcClient::connect(ps2_addr).await else {
-                return false;
-            };
-            match try_ps_get(&ps2, PART, b"k000").await {
-                Ok(g) => {
-                    assert!(g.code != partition_rpc::CODE_NOT_FOUND, "k000 reads absent after the reopen");
-                    g.code == partition_rpc::CODE_OK
-                }
-                Err(_) => false,
-            }
+        opens_with_every_key(reopen(mgr_addr), Duration::from_secs(20)).await;
+    });
+    drop(dirs);
+}
+
+/// Both lengths of the record that first lists the keys are damaged the same
+/// way on the copy read first and point past the extent's end: there the
+/// record reads as an append torn before its ack, with the older record the
+/// last one. The other copies read to the extent's end.
+#[test]
+fn a_tail_that_reads_torn_on_the_copy_read_first_is_read_from_another() {
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().expect("tempdir")).collect();
+    let paths: Vec<PathBuf> = dirs.iter().map(|d| d.path().to_path_buf()).collect();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (eid, keyless) = flushed_and_log_gone(mgr_addr, &paths).await;
+        damage_the_copy_read_first(mgr_addr, &paths, eid, |file| {
+            let orig = std::fs::read(file).expect("read meta .dat");
+            assert!(records(&orig).iter().any(|(at, _)| *at == keyless) && keyless > 0, "non-vacuity: a record starts at {keyless}");
+            let mut bytes = orig.clone();
+            bytes[keyless + 7] ^= 0x40;
+            bytes[keyless + 11] ^= 0x40;
+            std::fs::write(file, &bytes).expect("damage meta .dat");
+            orig
         })
         .await;
-        assert!(up, "the partition never opened from the good copies");
-        let ps2 = RpcClient::connect(ps2_addr).await.expect("ps2");
-        for i in 0..KEYS {
-            let k = format!("k{i:03}");
-            assert_eq!(ps_get(&ps2, PART, k.as_bytes()).await.value, b"v", "{k}");
-        }
+        opens_with_every_key(reopen(mgr_addr), Duration::from_secs(20)).await;
     });
     drop(dirs);
 }

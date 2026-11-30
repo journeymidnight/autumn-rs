@@ -916,21 +916,11 @@ async fn checkpoint_sst_extents(sc: &StreamClient, meta_stream: u64) -> Option<V
     let mut out = Vec::new();
     for &eid in &info.extent_ids {
         let (payload, _) = sc.read_bytes_from_extent(eid, 0, 0).await.ok()?;
-        let mut last: Option<Vec<u64>> = None;
-        let mut buf = &payload[..];
-        while buf.len() >= 4 {
-            let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-            if 4 + len > buf.len() {
-                break;
-            }
-            // A record that does not decode is skipped past, as recovery does.
-            if let Ok(t) = partition_rpc::rkyv_decode::<partition_rpc::TableLocations>(&buf[4..4 + len]) {
-                last = Some(t.locs.iter().map(|l| l.extent_id).collect());
-            }
-            buf = &buf[4 + len..];
-        }
-        if let Some(l) = last {
-            out.push(l);
+        // A copy that cannot say (damaged, or read mid-append) is "cannot be
+        // read right now".
+        let last = autumn_rpc::checkpoint_record::last_checkpoint(&payload).ok()?;
+        if let Some(t) = last {
+            out.push(t.locs.iter().map(|l| l.extent_id).collect());
         }
     }
     Some(out)
@@ -5751,10 +5741,7 @@ fn checkpoint_check_reports_an_sst_outside_the_row_stream() {
                 kind: partition_rpc::CHECKPOINT_KIND_NORMAL,
                 ..Default::default()
             };
-            let payload = partition_rpc::rkyv_encode(&locs);
-            let mut data = (payload.len() as u32).to_le_bytes().to_vec();
-            data.extend_from_slice(&payload);
-            data
+            autumn_rpc::checkpoint_record::encode(&locs)
         };
         let parts = [(1u64, row, meta)];
         let seen = Cell::new(0);
