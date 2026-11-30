@@ -2508,11 +2508,11 @@ pub(crate) async fn finish_write_batch(
                 //   [val_len:4][expires_at:8][key bytes][value bytes][crc:4]
                 //
                 // Value starts at record_offset + 1 + 4 + 17 + key.len()
-                //                                        ^^^^^^ V0 inner header
+                //                                        ^^^^^^ payload header
                 //                                  ^^ V1 envelope (sentinel+length)
                 //                                = 22 + key.len()
                 //
-                // Pre-fix this used `+ 17 +` which was the V0-layout calc;
+                // Pre-fix this used `+ 17 +`, leaving the envelope out;
                 // the V1 envelope's 5-byte sentinel+length prefix makes the
                 // VP offset point 5 bytes EARLIER than the value bytes,
                 // returning the last 5 bytes of internal_key (inverted-seq)
@@ -4224,20 +4224,10 @@ async fn authoritative_sealed(part_sc: &StreamClient, eid: u64) -> Option<(u64, 
     Some((info.sealed_length, info.refs))
 }
 
-fn ensure_gc_scan_complete(
-    extent_id: u64,
-    scanned: u64,
-    sealed_length: u64,
-    trailing_bytes: usize,
-) -> Result<()> {
+fn ensure_gc_scan_complete(extent_id: u64, scanned: u64, sealed_length: u64) -> Result<()> {
     if scanned != sealed_length {
         return Err(anyhow!(
             "run_gc extent {extent_id}: scanned {scanned} of {sealed_length} bytes; refusing to punch"
-        ));
-    }
-    if trailing_bytes != 0 {
-        return Err(anyhow!(
-            "run_gc extent {extent_id}: {trailing_bytes} trailing bytes did not form a complete record; refusing to punch"
         ));
     }
     Ok(())
@@ -4329,6 +4319,7 @@ pub(crate) async fn run_gc(
             &rg,
             buf_base_offset,
             &buf,
+            sealed_length,
             &mut moved,
             &mut batch,
             &mut rate_limiter,
@@ -4355,17 +4346,12 @@ pub(crate) async fn run_gc(
         rate_ctrl.account_gc(chunk_len).await;
     }
 
-    // A record the seal cut on every replica was never acked: nothing can
-    // point into it.
-    let trailing = if !carry.is_empty()
-        && crate::unacked_torn_tail(&part_sc, extent_id, sealed_length - carry.len() as u64, sealed_length).await
-    {
-        tracing::warn!(extent_id, bytes = carry.len(), "GC: the extent ends in part of a record on every replica (never acked)");
-        0
-    } else {
-        carry.len()
-    };
-    ensure_gc_scan_complete(extent_id, cur, sealed_length, trailing)?;
+    // What the decoder left at the extent's end is a torn tail: an append that
+    // never finished, never acked, so nothing can point into it.
+    if !carry.is_empty() {
+        tracing::warn!(extent_id, bytes = carry.len(), "GC: the extent ends in the start of a record (an append that never finished)");
+    }
+    ensure_gc_scan_complete(extent_id, cur, sealed_length)?;
 
     // Last batch: once `flush_gc_batch` returns, every live value is in the
     // log on all replicas and in the memtable, or was found dead; the punch
@@ -4407,20 +4393,30 @@ async fn process_gc_chunk(
     // absolute value offset for full VP-identity liveness matching.
     buf_base_offset: u64,
     buf: &[u8],
+    // The extent's sealed length: no record reaches past it.
+    extent_end: u64,
     moved: &mut usize,
     batch: &mut GcWriteBatch,
     rate_limiter: &mut GcRateLimiter,
     rate_ctrl: &std::sync::Arc<crate::RateController>,
 ) -> Result<usize> {
-    // decode via shared codec — handles both V0 (legacy on-disk) and V1
-    // (with CRC). On a V1 CRC failure we log + skip + continue,
-    // matching the recover_partition decoder semantics.
     let mut cursor = 0usize;
     while cursor < buf.len() {
         let record_start = cursor;
         let (op, key_owned, value_owned, expires_at, val_off) =
-            match crate::wal_record::decode_one(&buf[cursor..]) {
+            match crate::wal_record::decode_one(
+                &buf[cursor..],
+                extent_end.saturating_sub(buf_base_offset + buf.len() as u64),
+            ) {
                 crate::wal_record::DecodeOne::Ok(r) => {
+                    if r.length_repaired {
+                        tracing::warn!(
+                            extent_id,
+                            offset = buf_base_offset + record_start as u64,
+                            "GC: a record's length field is damaged on the copy read; read it \
+                             under the length its payload header gives (CRC matches)"
+                        );
+                    }
                     let op = r.op;
                     let key = r.key.to_vec();
                     let value = r.value.to_vec();
@@ -5025,7 +5021,7 @@ pub(crate) async fn read_value_from_log(
 #[cfg(test)]
 mod gc_streaming_tests {
     use super::ensure_gc_scan_complete;
-    use crate::{decode_records_full, encode_record};
+    use crate::{decode_records_chunk, encode_record};
 
     fn rec(op: u8, key: &[u8], value: &[u8]) -> Vec<u8> {
         encode_record(op, key, value, 0)
@@ -5036,14 +5032,13 @@ mod gc_streaming_tests {
         let prefix = rec(0x80, b"mem/old", &[1; 8192]);
         let live = rec(0x80, b"mem/live", &[2; 8192]);
         let sealed_length = (prefix.len() + live.len()) as u64;
-        assert_eq!(decode_records_full(&prefix).len(), 1);
+        assert_eq!(decode_records_chunk(&prefix, 0).unwrap().0.len(), 1);
         for scanned in [0, prefix.len() as u64] {
-            let error = ensure_gc_scan_complete(42, scanned, sealed_length, 0).unwrap_err();
+            let error = ensure_gc_scan_complete(42, scanned, sealed_length).unwrap_err();
             assert!(error.to_string().contains("refusing to punch"));
         }
-        assert!(ensure_gc_scan_complete(42, sealed_length, sealed_length, 0).is_ok());
-        assert!(ensure_gc_scan_complete(42, sealed_length, sealed_length, 1).is_err());
-        assert!(ensure_gc_scan_complete(42, 0, 0, 0).is_ok());
+        assert!(ensure_gc_scan_complete(42, sealed_length, sealed_length).is_ok());
+        assert!(ensure_gc_scan_complete(42, 0, 0).is_ok());
     }
 }
 

@@ -19,10 +19,13 @@ Everything lives in `recover_partition` (`crates/partition-server/src/lib.rs`) +
 `StreamClient` (`crates/stream/src/client.rs`) + the manager's
 `handle_report_corrupt_replica` (`crates/manager/src/rpc_handlers.rs`):
 
-1. Each committed window runs through `decode_records_chunk`. Any one of three corruption
-   signals triggers self-heal: a short read (the serving replica is truncated), a CRC /
-   inner-length mismatch on a complete record (`Err`), or leftover bytes after the final
-   chunk is decoded (`consumed < buf.len()`).
+1. Each committed window runs through `decode_records_chunk`, which is told how much of
+   the extent follows the window. Two signals trigger self-heal: a short read (the serving
+   replica is truncated), or a record that is damage (`Err`: no length it could have gives
+   a CRC match). A record whose length field alone is damaged is read by its payload
+   header and is not corruption. Bytes left over after the final chunk are a torn tail (the
+   start of a record that runs past the extent's end, never acked): replay ends before
+   them, and a copy holding them is clean.
 2. `self_heal_replay_chunk`: for a **sealed replicated** extent, re-read **the same
    committed window** from every eligible replica with
    `StreamClient::read_committed_from_replica(eid, idx, off, len)` (no failover; returns
@@ -89,10 +92,8 @@ Everything lives in `recover_partition` (`crates/partition-server/src/lib.rs`) +
   would misjudge a healthy replica, and VP offsets would be misaligned). The request is
   for the **full window** (`want_full`), not the possibly truncated `buf.len()` — a
   truncated serving replica must not shrink the window asked of a clean replica.
-- **I9 guarantee boundary**: strong integrity applies only to V1 WAL (with CRC). V0
-  legacy has no CRC; a bit-flip that does not cross a length boundary makes `decode_one`
-  return `Ok` outright, so the self-heal report can only mark it `legacy_unchecked` and
-  does not claim 2^-32.
+- **I9 one record form**: every record carries a CRC; a first byte that is not the
+  `0xff` sentinel is corruption, not another format.
 
 ## Limits (known gaps in the current implementation)
 

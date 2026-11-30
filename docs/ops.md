@@ -2104,19 +2104,26 @@ extent, stop its nodes, truncate each replica's `extent-<id>.dat`, start the
 nodes again on the same dirs, `autumn-op gc <PART>`; the extent must still be
 listed. Automated: `cargo test -p autumn-manager --test system_gc_truncated_replica`.
 
-One partial record at the sealed end is not refused when every replica holds
-it: it is an append a node was writing when it lost power, never acked. The
-open logs `replay: the sealed log extent ends in part of a record on every
-replica` and GC `GC: the extent ends in part of a record on every replica`;
-both carry on, and nothing needs doing. If one replica's copy of those bytes
-reads as a whole record, the others' length field is damaged: the open reads
-from that copy and reports the rest corrupt, as for any rot. With only one
-copy answering, that copy's word is taken: a length field rotted on it drops
-that record and everything after it in the extent. A log stream bootstrapped
-with `--log-ec` is the exception: once the extent is EC-converted, the open
-fails with `WAL-FAILSTOP: N leftover byte(s) at the committed end` and GC
-refuses the extent. Automated:
-`cargo test -p autumn-manager --test system_wal_torn_tail`.
+What a log extent's bytes are decides what happens, on whatever copy answers
+(one replica is enough for the first two):
+
+- **The start of a record at the sealed end** (a record that runs past the end):
+  an append a node was writing when it lost power, never acked. The open logs
+  `replay: the log extent ends in the start of a record` and GC `GC: the extent
+  ends in the start of a record`; both carry on, and nothing needs doing.
+- **A record whose length field is damaged** is read by the lengths in its
+  payload header (`… length field is damaged on the copy read; read it under the
+  length its payload header gives`). Nothing is lost. The replica keeps the
+  damaged bytes until a scrub reports the block (`autumn-op scrub <EXTENT>`; it
+  can, when the block's checksum was recorded before the damage) and the
+  replica is rebuilt.
+- **Anything else that does not decode** — a whole record failing its CRC, the
+  last record of the extent included — is damage. The open reads the other
+  replicas and reports the bad one; with no clean copy answering it fails
+  (`WAL-FAILSTOP: …`) and keeps retrying, so bringing another replica back is
+  enough. GC refuses the extent the same way.
+
+Automated: `cargo test -p autumn-manager --test system_wal_torn_tail`.
 
 Unattended, the same thing happens through `auto-policy start gc-only`: the
 advisory needs the debt sustained over 5 buckets (~5 min at the

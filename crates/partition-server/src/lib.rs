@@ -9366,8 +9366,8 @@ fn enqueue_delete(
 // ---------------------------------------------------------------------------
 
 /// WAL self-heal A3: a replay chunk `[buf_base, buf_base+want)` of `eid` failed
-/// to decode (corrupt complete record, or a non-empty leftover at the committed
-/// end). Re-read the SAME committed window from EVERY replica of the SEALED
+/// to decode (a damaged record) or came back short; `more` committed bytes of
+/// the extent follow it. Re-read the SAME committed window from EVERY replica of the SEALED
 /// REPLICATED extent and return the first that decodes clean, recording every
 /// replica whose copy is corrupt into `corrupt_acc` (design I7 source
 /// attribution → A5 isolation).
@@ -9404,7 +9404,7 @@ async fn self_heal_replay_chunk(
     log_stream_id: u64,
     buf_base: u64,
     want: u32,
-    is_final: bool,
+    more: u64,
     truncated: bool,
     corrupt_acc: &mut HashSet<u64>,
 ) -> Result<Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Vec<u8>)>> {
@@ -9487,7 +9487,7 @@ async fn self_heal_replay_chunk(
             Err(_e) => { /* read error — recorded as None below via node id gap */ }
         }
     }
-    let (clean, corrupt) = select_clean_replica_chunk(results, want as usize, is_final);
+    let (clean, corrupt) = select_clean_replica_chunk(results, want as usize, more);
     corrupt_acc.extend(corrupt);
     Ok(clean)
 }
@@ -9496,13 +9496,14 @@ async fn self_heal_replay_chunk(
 /// re-read bytes for a committed window, return the first that decodes clean
 /// plus the set of node ids whose copy is corrupt. A replica that errored on
 /// read is simply absent from `results` (NOT corrupt — I7). `want` = the
-/// expected window length (a short read is corrupt); `is_final` = the window
-/// ends at the committed end, so any leftover after decode is corruption.
+/// expected window length (a short read is corrupt); `more` = how many
+/// committed bytes of the extent follow the window. A leftover is carry when
+/// more follow and a torn tail (`DecodeOne::Incomplete`) when none do.
 #[allow(clippy::type_complexity)]
 fn select_clean_replica_chunk(
     results: Vec<(u64, Option<Vec<u8>>)>,
     want: usize,
-    is_final: bool,
+    more: u64,
 ) -> (
     Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Vec<u8>)>,
     HashSet<u64>,
@@ -9518,56 +9519,19 @@ fn select_clean_replica_chunk(
             corrupt.insert(node_id);
             continue;
         }
-        match decode_records_chunk(&bytes) {
-            Ok((recs, consumed)) if !(is_final && consumed < bytes.len()) => {
+        match decode_records_chunk(&bytes, more) {
+            Ok((recs, consumed)) => {
                 if clean.is_none() {
                     clean = Some((recs, consumed, bytes));
                 }
                 // clean replica → NOT corrupt; leave its avali bit set.
             }
-            _ => {
+            Err(_) => {
                 corrupt.insert(node_id);
             }
         }
     }
     (clean, corrupt)
-}
-
-/// A sealed log extent can end in part of a record that was never acked: an
-/// append in flight when a node lost power (an extent node loads its length
-/// from the file), kept by the open's seal. True when every eligible replica
-/// that answers holds a partial record over `[start, end)`, so the bytes
-/// belong to no complete record anywhere and replay and GC end at `start`.
-/// One replica holding a whole record there means that copy is the one to
-/// trust, and self-heal decides.
-pub(crate) async fn unacked_torn_tail(part_sc: &StreamClient, eid: u64, start: u64, end: u64) -> bool {
-    let Ok(ex) = part_sc.get_extent_info(eid).await else {
-        return false;
-    };
-    if !ex.sealed || ex.ec_converted || end != ex.sealed_length || start >= end {
-        return false;
-    }
-    let n = ex.replicates.len() + ex.parity.len();
-    let any_avali = ex.avali != 0;
-    let mut copies: Vec<Vec<u8>> = Vec::with_capacity(n);
-    for idx in 0..n {
-        if any_avali && idx < 32 && (ex.avali & (1u32 << idx)) == 0 {
-            continue;
-        }
-        if let Ok((bytes, _end, _node)) = part_sc.read_committed_from_replica(eid, idx, start, end - start).await {
-            copies.push(bytes.to_vec());
-        }
-    }
-    all_copies_torn(&copies, (end - start) as usize)
-}
-
-/// Pure core of `unacked_torn_tail`: at least one copy, and every copy is
-/// exactly `want` bytes that start a record and do not finish it.
-fn all_copies_torn(copies: &[Vec<u8>], want: usize) -> bool {
-    !copies.is_empty()
-        && copies
-            .iter()
-            .all(|c| c.len() == want && matches!(decode_records_chunk(c), Ok((recs, 0)) if recs.is_empty()))
 }
 
 async fn recover_partition(
@@ -10051,39 +10015,26 @@ async fn recover_partition(
                     Bytes::from(c)
                 };
                 // WAL-FAILSTOP + self-heal A3: try to decode the chunk. Corruption =
-                // a short read (truncated serving replica), OR a CRC/length mismatch
-                // on a complete record (`decode_records_chunk` Err), OR a non-empty
-                // leftover at the committed end (final chunk, `consumed < buf.len()`).
+                // a short read (truncated serving replica), OR a record that fails
+                // its CRC under every length it could have (`decode_records_chunk`
+                // Err). A leftover at the committed end is a torn tail, not
+                // corruption: the decoder was told the extent ends there.
                 // On corruption, attempt cross-replica self-heal: re-read this
                 // committed window from every replica of the SEALED extent,
                 // decode-check each, use the first clean one, and record the corrupt
                 // node_ids for A5 isolation. Only if NO clean replica exists (or the
                 // extent is OPEN / EC, not self-healable) do we fail the open loud.
-                let decoded = decode_records_chunk(&buf);
-                let mut torn_tail = false;
-                if let Ok((_recs, consumed)) = &decoded {
-                    if !short && is_final && *consumed < buf.len() {
-                        let start = buf_base + *consumed as u64;
-                        let end = buf_base + buf.len() as u64;
-                        torn_tail = unacked_torn_tail(part_sc, eid, start, end).await;
-                        if torn_tail {
-                            tracing::warn!(
-                                part_id = _part_id,
-                                extent_id = eid,
-                                offset = start,
-                                bytes = end - start,
-                                "replay: the sealed log extent ends in part of a record on every \
-                                 replica (an append never acked); replay ends before it"
-                            );
-                        }
-                    }
-                }
-                let need_heal = !torn_tail
-                    && (short
-                        || match &decoded {
-                            Ok((_recs, consumed)) => is_final && *consumed < buf.len(),
-                            Err(_) => true,
-                        });
+                let more = committed_end.saturating_sub(buf_base + buf.len() as u64);
+                let decoded = decode_records_chunk_with(&buf, more, |off| {
+                    tracing::warn!(
+                        part_id = _part_id,
+                        extent_id = eid,
+                        offset = buf_base + off as u64,
+                        "replay: a record's length field is damaged on the copy read; read it \
+                         under the length its payload header gives (CRC matches)"
+                    );
+                });
+                let need_heal = short || decoded.is_err();
                 let (records, consumed) = if !need_heal {
                     decoded.expect("need_heal=false implies Ok")
                 } else {
@@ -10097,7 +10048,7 @@ async fn recover_partition(
                         log_stream_id,
                         buf_base,
                         want_full as u32,
-                        is_final,
+                        committed_end.saturating_sub(buf_base + want_full as u64),
                         short,
                         corrupt_set,
                     )
@@ -10121,23 +10072,13 @@ async fn recover_partition(
                         // tail we must not seal (truncated → would seal below
                         // acked) / seal-and-roll failed. Fail the open loud,
                         // preserving the decode error if any.
-                        let reason = if short {
-                            format!(
-                                "serving replica truncated the committed window (got {got} of \
-                                 {expected} expected bytes)"
-                                )
-                            } else {
-                                let leftover = match &decoded {
-                                    Ok((_r, c)) => buf.len().saturating_sub(*c),
-                                    Err(_) => 0,
-                                };
-                                format!("{leftover} leftover byte(s) at the committed end")
-                            };
                             return Err(decoded
                                 .err()
                                 .unwrap_or_else(|| {
                                     anyhow::anyhow!(
-                                        "WAL-FAILSTOP: {reason} of log_stream extent {eid}"
+                                        "WAL-FAILSTOP: serving replica truncated the committed \
+                                         window (got {got} of {expected} expected bytes) of \
+                                         log_stream extent {eid}"
                                     )
                                 })
                                 .context(format!(
@@ -10200,15 +10141,10 @@ async fn recover_partition(
                     let mem_entry = if carries_vp {
                         // VP detection: new WAL has VP flag in op; old WAL uses
                         // value size as fallback. The reconstructed VP.offset MUST
-                        // equal the value's true on-disk offset for BOTH envelope
-                        // formats — GC's full-VP-identity liveness compares the live
-                        // VP.offset against the scanned record's computed offset, so
-                        // a per-version mismatch drops live records. The record's
-                        // first byte (V1 0xff sentinel vs V0 op) selects the layout
-                        // via the shared `value_offset_in_record` helper (was a
-                        // hardcoded V1 `+22`, which mis-placed every V0 VP by 5 B).
-                        let val_off =
-                            crate::wal_record::value_offset_in_record(buf[buf_off], key.len());
+                        // equal the value's true on-disk offset: GC's liveness
+                        // compares the live VP.offset against the scanned record's
+                        // computed offset (`value_offset_in_record`, shared).
+                        let val_off = crate::wal_record::value_offset_in_record(key.len());
                         let vp = ValuePointer {
                             extent_id: eid,
                             offset: record_extent_off + val_off as u64,
@@ -10236,6 +10172,20 @@ async fn recover_partition(
                 active.add_log_bytes(log_rec_bytes);
                 active.add_wal_dead(eid, log_rec_dead);
             }
+            // At the committed end only a torn tail is left over (anything
+            // else was healed or failed the open): an append that never
+            // finished, so replay ends before it.
+            let torn_tail = is_final && consumed < buf.len();
+            if torn_tail {
+                tracing::warn!(
+                    part_id = _part_id,
+                    extent_id = eid,
+                    offset = buf_base + consumed as u64,
+                    bytes = buf.len() - consumed,
+                    "replay: the log extent ends in the start of a record (an append that \
+                     never finished, never acked); replay ends before it"
+                );
+            }
             carry = if torn_tail { Vec::new() } else { buf[consumed..].to_vec() };
             // Advance by the full window `buf` covers (= the committed bytes for
             // this chunk). When a chunk was self-healed, `buf` was replaced by
@@ -10245,20 +10195,7 @@ async fn recover_partition(
             // old `cur_off += got`.
             cur_off = buf_base + buf.len() as u64;
             if is_final {
-                // Reached the committed end (committed_end-clamped reads).
-                // An is_final leftover went through the torn-tail check and
-                // self-heal / fail-loud above, so `carry` is empty here; the
-                // check is belt-and-braces.
-                if !carry.is_empty() {
-                    return Err(anyhow::anyhow!(
-                        "WAL-FAILSTOP: {} leftover byte(s) at the committed end of \
-                         log_stream extent {eid} — a committed record's length exceeds the \
-                         commit boundary (corruption / length bit-flip / truncated replica). \
-                         Refusing to discard committed data; recover this replica from a \
-                         healthy log_stream copy.",
-                            carry.len()
-                        ));
-                    }
+                    // Reached the committed end (committed_end-clamped reads).
                     // (b): committed end of this extent. Extents replay
                     // in stream-position order, so the LAST one to land here is the
                     // tail → this converges to the committed log tail.
@@ -10358,51 +10295,34 @@ pub(crate) fn encode_record(op: u8, key: &[u8], value: &[u8], expires_at: u64) -
     crate::wal_record::encode_v1(op, key, value, expires_at)
 }
 
-#[allow(dead_code)]
-pub(crate) fn decode_records_full(bytes: &[u8]) -> Vec<(u8, Vec<u8>, Vec<u8>, u64)> {
-    // dispatches per-record on V0 vs V1 envelope; CRC failures on V1
-    // log a WARN and skip past the corrupted record (advance by its declared
-    // length) instead of silently returning truncated state.
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    let mut skipped: usize = 0;
-    while cursor < bytes.len() {
-        match crate::wal_record::decode_one(&bytes[cursor..]) {
-            crate::wal_record::DecodeOne::Ok(r) => {
-                out.push((r.op, r.key.to_vec(), r.value.to_vec(), r.expires_at));
-                cursor += r.total;
-            }
-            crate::wal_record::DecodeOne::Incomplete => break,
-            crate::wal_record::DecodeOne::Corrupt { skip_bytes, reason } => {
-                tracing::warn!(
-                    cursor,
-                    skip_bytes,
-                    reason,
-                    "WAL record corrupted; skipping"
-                );
-                cursor += skip_bytes;
-                skipped += 1;
-            }
-        }
-    }
-    if skipped > 0 {
-        tracing::warn!(skipped, "skipped {skipped} corrupted WAL record(s)");
-    }
-    out
-}
-
 /// chunked-replay variant — also returns CONSUMED bytes (offset just
 /// past the last complete record) so the caller can carry the partial tail
 /// into the next chunk (GC streaming pattern).
+/// `more` is how many bytes of the extent lie beyond `bytes` (0 at its end).
 pub(crate) fn decode_records_chunk(
     bytes: &[u8],
+    more: u64,
+) -> anyhow::Result<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize)> {
+    decode_records_chunk_with(bytes, more, |_| {})
+}
+
+/// `decode_records_chunk`, telling `length_repaired` the offset of each record
+/// read through a damaged length field.
+#[allow(clippy::type_complexity)]
+pub(crate) fn decode_records_chunk_with(
+    bytes: &[u8],
+    more: u64,
+    mut length_repaired: impl FnMut(usize),
 ) -> anyhow::Result<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize)> {
     let mut out = Vec::new();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         let record_start = cursor;
-        match crate::wal_record::decode_one(&bytes[cursor..]) {
+        match crate::wal_record::decode_one(&bytes[cursor..], more) {
             crate::wal_record::DecodeOne::Ok(r) => {
+                if r.length_repaired {
+                    length_repaired(record_start);
+                }
                 out.push((
                     record_start,
                     r.op,
@@ -10412,8 +10332,8 @@ pub(crate) fn decode_records_chunk(
                 ));
                 cursor += r.total;
             }
-            // Incomplete = truncated TAIL record (crash-tail): the caller
-            // carries the partial bytes into the next chunk, or stops. Clean.
+            // More bytes needed: the caller carries these into the next
+            // chunk. At the committed end (`more == 0`) it is a torn tail.
             crate::wal_record::DecodeOne::Incomplete => break,
             // WAL-FAILSTOP: a CRC/length mismatch on a
             // COMPLETE record is real corruption (bit rot / torn write).
@@ -12123,7 +12043,7 @@ mod tests {
 
         // Corrupt middle record → recovery FAILS (no silent skip / hole).
         assert!(
-            decode_records_chunk(&buf).is_err(),
+            decode_records_chunk(&buf, 0).is_err(),
             "corrupt middle WAL record must fail recovery (got Ok = silent skip / data loss)"
         );
 
@@ -12132,7 +12052,7 @@ mod tests {
         clean.extend_from_slice(&a);
         clean.extend_from_slice(&b);
         clean.extend_from_slice(&c);
-        let (recs, _) = decode_records_chunk(&clean).expect("clean WAL must decode");
+        let (recs, _) = decode_records_chunk(&clean, 0).expect("clean WAL must decode");
         assert_eq!(recs.len(), 3, "clean WAL: all records present");
 
         // Truncated TAIL (crash-tail) is NOT corruption — decode the valid
@@ -12140,31 +12060,26 @@ mod tests {
         let mut tail = Vec::new();
         tail.extend_from_slice(&a);
         tail.extend_from_slice(&b[..b.len() - 3]); // chop B's last 3 bytes
-        let (recs, _) = decode_records_chunk(&tail).expect("crash-tail must be Ok");
+        let (recs, _) = decode_records_chunk(&tail, 0).expect("crash-tail must be Ok");
         assert_eq!(recs.len(), 1, "crash-tail: only the complete prefix (A) replays");
 
-        // Residual: a V1 record whose LENGTH field is bit-flipped
-        // LARGER (so `total` exceeds the buffer) is reported by decode_one as
-        // Incomplete BEFORE the CRC can be checked — so the chunk decoder does
-        // NOT flag it Corrupt; it leaves B's bytes as un-consumed carry. This
-        // is by-design at the chunk layer; `recover_partition` is the catch
-        // point — a non-empty carry at the COMMITTED end fails the open (it
-        // can't be a legit crash-tail under the committed-clamp). Here we
-        // pin the chunk-layer behaviour: A consumed, B left as carry.
+        // A length field flipped larger is not a crash-tail: the payload
+        // header still gives the length, the CRC matches under it, and both
+        // records decode.
         let mut inflated = Vec::new();
         inflated.extend_from_slice(&a);
         let b_at = inflated.len();
         inflated.extend_from_slice(&b);
-        // bytes[1..5] = V1 envelope length LE; flip the high byte → huge total.
+        // bytes[1..5] = envelope length LE; flip the high byte → huge total.
         inflated[b_at + 4] ^= 0x40;
-        let (recs, consumed) =
-            decode_records_chunk(&inflated).expect("inflated-length → Incomplete tail, Ok prefix");
-        assert_eq!(recs.len(), 1, "only A decodes; B's inflated length → carry");
-        assert_eq!(
-            consumed,
-            a.len(),
-            "B left entirely as carry → recover_partition's committed-end carry check fails it"
-        );
+        let mut repaired = Vec::new();
+        let (recs, consumed) = decode_records_chunk_with(&inflated, 0, |off| repaired.push(off))
+            .expect("a damaged length field is read through");
+        assert_eq!((recs.len(), consumed), (2, inflated.len()));
+        assert_eq!(repaired, vec![b_at]);
+        // Length and content both damaged: nothing to read it by.
+        inflated[b_at + 8] ^= 0xFF;
+        assert!(decode_records_chunk(&inflated, 0).is_err());
     }
 
     /// WAL self-heal A3: `select_clean_replica_chunk` picks the first replica
@@ -12191,7 +12106,7 @@ mod tests {
             (13u64, Some(clean.clone())),
             (15u64, Some(clean.clone())),
         ];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, /*is_final=*/ true);
+        let (picked, corrupt) = select_clean_replica_chunk(results, want, /*more=*/ 0);
         let (recs, consumed, healed) = picked.expect("a clean replica exists → Some");
         assert_eq!(recs.len(), 2, "clean window decodes both records");
         assert_eq!(consumed, want, "final chunk fully consumed");
@@ -12202,13 +12117,13 @@ mod tests {
         // A read error (None) is NOT corrupt (I7) — node 11 unreachable, the
         // remaining clean node is used and 11 is NOT in the corrupt set.
         let results = vec![(11u64, None), (13u64, Some(clean.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, true);
+        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
         assert!(picked.is_some(), "clean node 13 used");
         assert!(corrupt.is_empty(), "unreachable node is not marked corrupt (I7)");
 
         // A short read (< want) over a committed window is corrupt.
         let results = vec![(11u64, Some(clean[..want - 4].to_vec()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, true);
+        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
         assert!(picked.is_none(), "short read → no clean replica");
         assert!(corrupt.contains(&11), "short-reading node recorded corrupt");
 
@@ -12218,7 +12133,7 @@ mod tests {
             (13u64, Some(rotted.clone())),
             (15u64, Some(rotted.clone())),
         ];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, true);
+        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
         assert!(picked.is_none(), "all corrupt → no clean replica");
         assert_eq!(corrupt.len(), 3, "all three recorded corrupt");
 
@@ -12230,27 +12145,33 @@ mod tests {
         partial.extend_from_slice(&b[..b.len() - 3]); // chop B's tail → carry
         let want_p = partial.len();
         let results = vec![(13u64, Some(partial.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want_p, /*is_final=*/ false);
+        let (picked, corrupt) = select_clean_replica_chunk(results, want_p, /*more=*/ 1 << 20);
         let (recs, consumed, _) = picked.expect("non-final partial tail is clean");
         assert_eq!(recs.len(), 1, "only A decodes; B's chopped tail is carry");
         assert!(consumed < want_p, "leftover carried to next chunk");
         assert!(corrupt.is_empty(), "non-final leftover is not corruption");
-    }
 
-    /// A tail is a torn unacked append only when every copy that answered
-    /// holds a record start that does not finish.
-    #[test]
-    fn a_tail_is_torn_only_when_every_copy_is_partial() {
-        let r = encode_record(1, b"k1", b"value-1", 0);
-        let half = r[..r.len() / 2].to_vec();
-        let want = half.len();
-        assert!(all_copies_torn(&[half.clone(), half.clone(), half.clone()], want));
-        assert!(all_copies_torn(&[half[..3].to_vec()], 3), "a torn header too");
-        // A copy holding a whole record in the window: its length prefix was
-        // not rotted, so the others' leftover is not a torn append.
-        assert!(!all_copies_torn(&[half.clone(), r.clone()], want));
-        assert!(!all_copies_torn(&[half.clone(), half[..want - 1].to_vec()], want), "a short copy");
-        assert!(!all_copies_torn(&[], want), "no copy answered");
+        // Final chunk ending in the start of a record: a torn tail, clean on
+        // every copy that holds it — and still told from a rotted record.
+        let mut rotted_then_torn = partial.clone();
+        rotted_then_torn[8] ^= 0xFF;
+        let results = vec![(11u64, Some(rotted_then_torn)), (13u64, Some(partial.clone()))];
+        let (picked, corrupt) = select_clean_replica_chunk(results, want_p, 0);
+        let (recs, consumed, healed) = picked.expect("the copy with only a torn tail is clean");
+        assert_eq!((recs.len(), consumed), (1, a.len()));
+        assert_eq!(healed, partial);
+        assert_eq!(corrupt, HashSet::from([11u64]));
+
+        // Not the final window, a payload header length on one copy rotted to
+        // reach past what the extent still holds: that copy is corrupt, not
+        // "waiting for bytes", and the other is picked.
+        let mut long_header = clean.clone();
+        long_header[b_start + 13] ^= 0x04; // val_len += 64 MiB
+        let results = vec![(11u64, Some(long_header)), (13u64, Some(clean.clone()))];
+        let (picked, corrupt) = select_clean_replica_chunk(results, want, /*more=*/ 1 << 20);
+        let (recs, _, healed) = picked.expect("the clean copy");
+        assert_eq!((recs.len(), healed), (2, clean.clone()));
+        assert_eq!(corrupt, HashSet::from([11u64]));
     }
 
     // ── Memtable tests ported from Go skiplist tests ─────────────────────────

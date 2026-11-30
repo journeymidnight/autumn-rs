@@ -1,75 +1,47 @@
 //! WAL record codec.
 //!
-//! Each `log_stream` record is one of two on-disk formats:
+//! Each `log_stream` record is one envelope:
 //!
-//! - **V0 (legacy):** 17-byte header + variable payload, no CRC.
-//!   ```text
-//!   [op:1][key_len:4 LE][val_len:4 LE][expires_at:8 LE][key][value]
-//!   ```
-//!   Total = 17 + key.len() + value.len(). The first byte is `op`, which is
-//!   always one of {1=Put, 2=Delete} optionally OR'd with 0x80=OP_VALUE_POINTER,
-//!   so the high-order bit pattern of valid op values is always
-//!   `0_000_0001` (1), `0_000_0010` (2), `1_000_0001` (0x81), or
-//!   `1_000_0010` (0x82). Values like 0xff never appear in production.
+//! ```text
+//! [0xff sentinel][length:4 LE][op:1][key_len:4 LE][val_len:4 LE][expires_at:8 LE][key][value][crc32c:4 LE]
+//! ```
 //!
-//! - **V1 (current):** 5-byte envelope header + V0 payload + 4-byte CRC.
-//!   ```text
-//!   [0xff sentinel][length:4 LE][op:1][key_len:4 LE][val_len:4 LE][expires_at:8 LE][key][value][crc32c:4 LE]
-//!   ```
-//!   `length` is the number of payload bytes (= 17 + key.len() + value.len()).
-//!   Total on disk = 1 + 4 + length + 4. `crc32c` covers `length_bytes` ||
-//!   `payload_bytes` so a corrupted `length` is detected before its value is
-//!   trusted. The 0xff sentinel is unambiguous because no valid V0 op byte can
-//!   be 0xff.
+//! `length` is the number of payload bytes (= 17 + key.len() + value.len()),
+//! so the record is `1 + 4 + length + 4` bytes. `crc32c` covers `length_bytes`
+//! || `payload_bytes`. A first byte other than `0xff` is not a record.
 //!
-//! ## Why
+//! The payload header repeats the lengths, which gives two things:
 //!
-//! Before V1, a flipped bit in a `log_stream` record (bit rot, undetected disk
-//! error, sub-page torn write) silently corrupted recovered state at restart:
-//! a corrupted `key_len` could read past the record into garbage and insert a
-//! garbage MVCC entry into the memtable; a corrupted `val_len` could return
-//! the wrong value bytes to subsequent VP-resolution reads. The block-level
-//! CRC32C inside `crates/partition-server/src/sstable/builder.rs` covers
-//! SSTable bytes but **not** `log_stream` (WAL) bytes.
-//!
-//! V1 puts a CRC32C on every record. On read, mismatch → log WARN + skip the
-//! record + continue scanning. This converts silent corruption into a clean,
-//! observable error.
-//!
-//! ## Migration
-//!
-//! Forward-compatible: V1 binaries write V1 records; V1 decoders accept both
-//! V0 (legacy data on disk) and V1 (new writes). V0 binaries on V1
-//! data would interpret the 0xff sentinel as an `op` byte and fail the bounds
-//! check (V0's `decode_records*` uses `if cursor + key_len + val_len >
-//! bytes.len() break`); rollback is operator-driven and rare, acceptable.
+//! - A record whose `length` field is damaged is still read: when the CRC
+//!   matches under the length the payload header gives, the content is intact
+//!   (`DecodedRecord::length_repaired`).
+//! - The end of a sealed extent can be told apart from damage on one copy:
+//!   an append that never finished leaves the start of a record whose two
+//!   lengths agree and run past the end (`DecodeOne::Incomplete` there).
+//!   Anything else that does not decode is damage (`DecodeOne::Corrupt`),
+//!   a whole last record failing its CRC included.
 
 use bytes::Bytes;
 
-/// V1 envelope sentinel — unambiguous because op ∈ {1, 2, 0x81, 0x82}.
+/// The first byte of every record.
 pub(crate) const V1_SENTINEL: u8 = 0xff;
 /// Inner-payload header size (op + key_len + val_len + expires_at).
 pub(crate) const PAYLOAD_HEADER: usize = 17;
 /// V1 envelope overhead = sentinel(1) + length(4) + crc(4).
 pub(crate) const V1_ENVELOPE_OVERHEAD: usize = 9;
+/// Above any record's payload: every writer refuses a value over the inline
+/// cap, and a key is far smaller (an SST entry holds its length in 16 bits).
+/// A length above it is damage, never something to wait for, so the decoder
+/// never asks a caller to buffer more than one record of this size.
+pub(crate) const MAX_PAYLOAD: usize = 2 * crate::AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize;
 
-/// Byte offset of `value` within a record, from the record's FIRST on-disk
-/// byte. `first_byte` is V1's `0xff` sentinel or V0's `op`.
+/// Byte offset of `value` within a record, from the record's first byte:
+/// sentinel(1) + length(4) + payload header + key.
 ///
-/// SINGLE SOURCE OF TRUTH for the on-disk value position. Used by both
-/// `decode_one` (whose `val_off` drives GC's full-VP-identity liveness) and
-/// recovery's VP reconstruction (`lib.rs`). The two MUST agree: a
-/// `ValuePointer.offset` is reconstructed at recovery and compared at GC, so a
-/// per-version mismatch (e.g. recovery hardcoding the V1 `+22` for a V0 record)
-/// makes GC mis-identify a live V0 record and drop it.
-pub(crate) fn value_offset_in_record(first_byte: u8, key_len: usize) -> usize {
-    if first_byte == V1_SENTINEL {
-        // sentinel(1) + length(4) + PAYLOAD_HEADER + key
-        1 + 4 + PAYLOAD_HEADER + key_len
-    } else {
-        // V0 legacy: PAYLOAD_HEADER + key (no envelope)
-        PAYLOAD_HEADER + key_len
-    }
+/// The one place that knows it. `decode_one` (whose `val_off` drives GC's
+/// liveness match) and recovery's ValuePointer reconstruction must agree.
+pub(crate) fn value_offset_in_record(key_len: usize) -> usize {
+    1 + 4 + PAYLOAD_HEADER + key_len
 }
 
 /// Decoded WAL record — borrows from the input buffer for zero-copy.
@@ -81,107 +53,138 @@ pub(crate) struct DecodedRecord<'a> {
     /// Total bytes consumed from the input buffer (for cursor advancement).
     pub total: usize,
     /// Byte offset of `value` within this record (from the record's first
-    /// byte). V1: `5 + PAYLOAD_HEADER + key_len`; V0: `PAYLOAD_HEADER + key_len`.
-    /// Lets GC compute a scanned record's absolute value offset and match it
-    /// against a live `ValuePointer.offset` for full-identity liveness.
+    /// byte). Lets GC compute a scanned record's absolute value offset and
+    /// match it against a live `ValuePointer.offset`.
     pub val_off: usize,
+    /// The envelope's `length` field was damaged; the record was read under
+    /// the length its payload header gives, and its CRC matched there.
+    pub length_repaired: bool,
 }
 
-/// Outcome of attempting to decode one record at `bytes[cursor..]`.
+/// Outcome of attempting to decode one record at the start of `bytes`.
 pub(crate) enum DecodeOne<'a> {
-    /// A record decoded successfully.
+    /// A record decoded.
     Ok(DecodedRecord<'a>),
-    /// The buffer is too short for a complete record header — caller treats
-    /// this as a legitimate partial-tail-write and stops scanning.
+    /// More bytes are needed to tell, and the extent has them: at most one
+    /// record of `MAX_PAYLOAD`. At the extent's end (`more == 0`) this is a
+    /// torn tail: the start of a record that runs past the end, its two
+    /// lengths agreeing once both are there — an append that never finished,
+    /// so never acked.
     Incomplete,
-    /// A V1 record's CRC failed or its envelope length was inconsistent
-    /// with the inner header — bit rot. Caller should log + advance by
-    /// `skip_bytes` + continue scanning.
+    /// Damage: the bytes do not start a record, or no length the record could
+    /// have gives a whole record with a matching CRC inside the extent.
+    /// `skip_bytes` is the size the envelope declares, 0 when there is none.
     Corrupt {
         skip_bytes: usize,
         reason: &'static str,
     },
 }
 
-/// Decode the next WAL record at `bytes[cursor..]`. Dispatches on the first
-/// byte: `0xff` → V1 (with CRC verification), anything else → V0 legacy.
-pub(crate) fn decode_one(bytes: &[u8]) -> DecodeOne<'_> {
+/// The payload length the payload header gives, once the header is all there.
+fn inner_length(bytes: &[u8]) -> Option<usize> {
+    let h = bytes.get(5..5 + PAYLOAD_HEADER)?;
+    let key_len = u32::from_le_bytes(h[1..5].try_into().unwrap()) as usize;
+    let val_len = u32::from_le_bytes(h[5..9].try_into().unwrap()) as usize;
+    Some(PAYLOAD_HEADER + key_len + val_len)
+}
+
+/// Whether the record of payload length `length` at the start of `bytes`
+/// (all of it present) carries the CRC of `length_bytes || payload`.
+fn crc_matches(bytes: &[u8], length: usize, length_bytes: &[u8]) -> bool {
+    let stored = u32::from_le_bytes(bytes[5 + length..5 + length + 4].try_into().unwrap());
+    crc32c::crc32c_append(crc32c::crc32c(length_bytes), &bytes[5..5 + length]) == stored
+}
+
+fn record(bytes: &[u8], length: usize, length_repaired: bool) -> DecodedRecord<'_> {
+    let p = &bytes[5..5 + length];
+    let key_len = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
+    DecodedRecord {
+        op: p[0],
+        key: &p[PAYLOAD_HEADER..PAYLOAD_HEADER + key_len],
+        value: &p[PAYLOAD_HEADER + key_len..],
+        expires_at: u64::from_le_bytes(p[9..17].try_into().unwrap()),
+        total: V1_ENVELOPE_OVERHEAD + length,
+        val_off: value_offset_in_record(key_len),
+        length_repaired,
+    }
+}
+
+/// Decode the record at the start of `bytes`. `more` is how many bytes of the
+/// extent lie beyond `bytes` (0 at its end). A length is waited for only when
+/// it could give a record: inside the extent and no larger than `MAX_PAYLOAD`.
+pub(crate) fn decode_one(bytes: &[u8], more: u64) -> DecodeOne<'_> {
     if bytes.is_empty() {
         return DecodeOne::Incomplete;
     }
-
-    if bytes[0] == V1_SENTINEL {
-        // V1: [0xff][length:4][payload][crc:4]
-        if bytes.len() < 1 + 4 {
-            return DecodeOne::Incomplete;
-        }
-        let length = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-        let total = 1 + 4 + length + 4;
-        if bytes.len() < total {
-            return DecodeOne::Incomplete;
-        }
-        let payload_start = 5;
-        let crc_start = payload_start + length;
-        let stored_crc = u32::from_le_bytes(bytes[crc_start..crc_start + 4].try_into().unwrap());
-        // CRC over [length_bytes || payload_bytes].
-        let mut crc = crc32c::crc32c(&bytes[1..5]);
-        crc = crc32c::crc32c_append(crc, &bytes[payload_start..payload_start + length]);
-        if crc != stored_crc {
-            return DecodeOne::Corrupt {
+    if bytes[0] != V1_SENTINEL {
+        return DecodeOne::Corrupt {
+            skip_bytes: 0,
+            reason: "not a record start",
+        };
+    }
+    if bytes.len() < 1 + 4 {
+        return DecodeOne::Incomplete;
+    }
+    let length = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    let total = V1_ENVELOPE_OVERHEAD + length;
+    let inner = inner_length(bytes);
+    if bytes.len() >= total && crc_matches(bytes, length, &bytes[1..5]) {
+        // The CRC vouches for the payload, so a disagreement here was written.
+        return if inner == Some(length) {
+            DecodeOne::Ok(record(bytes, length, false))
+        } else {
+            DecodeOne::Corrupt {
                 skip_bytes: total,
-                reason: "V1 CRC mismatch",
-            };
-        }
-        if length < PAYLOAD_HEADER {
-            return DecodeOne::Corrupt {
+                reason: "payload header length disagrees with envelope",
+            }
+        };
+    }
+    // The envelope length does not check out: its record fails the CRC, or is
+    // not all here.
+    let Some(l) = inner else {
+        // The payload header is not all here either. With more of the extent
+        // to come, wait for it; at the end a record that runs past it is a
+        // torn tail, and a whole one failed its CRC.
+        return if more > 0 || bytes.len() < total {
+            DecodeOne::Incomplete
+        } else {
+            DecodeOne::Corrupt {
                 skip_bytes: total,
-                reason: "V1 payload too short for header",
-            };
+                reason: "CRC mismatch",
+            }
+        };
+    };
+    if l != length {
+        // The payload header gives another length, so the envelope's can no
+        // longer give a record: the length field itself may be the damage.
+        let repaired_total = V1_ENVELOPE_OVERHEAD + l;
+        if l <= MAX_PAYLOAD {
+            if bytes.len() >= repaired_total {
+                if crc_matches(bytes, l, &(l as u32).to_le_bytes()) {
+                    return DecodeOne::Ok(record(bytes, l, true));
+                }
+            } else if repaired_total as u64 <= (bytes.len() as u64).saturating_add(more) {
+                return DecodeOne::Incomplete;
+            }
         }
-        let p = &bytes[payload_start..payload_start + length];
-        let op = p[0];
-        let key_len = u32::from_le_bytes(p[1..5].try_into().unwrap()) as usize;
-        let val_len = u32::from_le_bytes(p[5..9].try_into().unwrap()) as usize;
-        let expires_at = u64::from_le_bytes(p[9..17].try_into().unwrap());
-        if PAYLOAD_HEADER + key_len + val_len != length {
-            return DecodeOne::Corrupt {
-                skip_bytes: total,
-                reason: "V1 inner header length disagrees with envelope",
-            };
+        return DecodeOne::Corrupt {
+            skip_bytes: total,
+            reason: "lengths disagree and the payload header's gives no CRC match",
+        };
+    }
+    // The two lengths agree.
+    if bytes.len() >= total {
+        DecodeOne::Corrupt {
+            skip_bytes: total,
+            reason: "CRC mismatch",
         }
-        let key = &p[PAYLOAD_HEADER..PAYLOAD_HEADER + key_len];
-        let value = &p[PAYLOAD_HEADER + key_len..PAYLOAD_HEADER + key_len + val_len];
-        DecodeOne::Ok(DecodedRecord {
-            op,
-            key,
-            value,
-            expires_at,
-            total,
-            val_off: value_offset_in_record(V1_SENTINEL, key_len),
-        })
+    } else if length > MAX_PAYLOAD {
+        DecodeOne::Corrupt {
+            skip_bytes: total,
+            reason: "length above any record's",
+        }
     } else {
-        // V0 legacy: [op][key_len:4][val_len:4][expires_at:8][key][value]
-        if bytes.len() < PAYLOAD_HEADER {
-            return DecodeOne::Incomplete;
-        }
-        let op = bytes[0];
-        let key_len = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
-        let val_len = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
-        let expires_at = u64::from_le_bytes(bytes[9..17].try_into().unwrap());
-        let total = PAYLOAD_HEADER + key_len + val_len;
-        if bytes.len() < total {
-            return DecodeOne::Incomplete;
-        }
-        let key = &bytes[PAYLOAD_HEADER..PAYLOAD_HEADER + key_len];
-        let value = &bytes[PAYLOAD_HEADER + key_len..total];
-        DecodeOne::Ok(DecodedRecord {
-            op,
-            key,
-            value,
-            expires_at,
-            total,
-            val_off: value_offset_in_record(op, key_len),
-        })
+        DecodeOne::Incomplete
     }
 }
 
@@ -289,7 +292,7 @@ mod tests {
 
     fn assert_round_trip(op: u8, key: &[u8], value: &[u8], expires_at: u64) {
         let buf = encode_v1(op, key, value, expires_at);
-        match decode_one(&buf) {
+        match decode_one(&buf, 0) {
             DecodeOne::Ok(r) => {
                 assert_eq!(r.op, op);
                 assert_eq!(r.key, key);
@@ -300,9 +303,9 @@ mod tests {
                 assert_eq!(
                     &buf[r.val_off..r.val_off + value.len()],
                     value,
-                    "V1 val_off must locate the value"
+                    "val_off must locate the value"
                 );
-                assert_eq!(r.val_off, value_offset_in_record(V1_SENTINEL, key.len()));
+                assert_eq!(r.val_off, value_offset_in_record(key.len()));
             }
             _ => panic!("V1 round-trip failed for {} bytes", buf.len()),
         }
@@ -327,38 +330,9 @@ mod tests {
     }
 
     #[test]
-    fn v0_legacy_decode() {
-        // Hand-construct a V0 record.
-        let mut buf = Vec::new();
-        buf.push(1u8); // op
-        buf.extend_from_slice(&3u32.to_le_bytes()); // key_len
-        buf.extend_from_slice(&5u32.to_le_bytes()); // val_len
-        buf.extend_from_slice(&0u64.to_le_bytes()); // expires_at
-        buf.extend_from_slice(b"key"); // key
-        buf.extend_from_slice(b"value"); // value
-        match decode_one(&buf) {
-            DecodeOne::Ok(r) => {
-                assert_eq!(r.op, 1);
-                assert_eq!(r.key, b"key");
-                assert_eq!(r.value, b"value");
-                assert_eq!(r.total, 17 + 3 + 5);
-                // V0 value sits at 17 + key_len (no envelope) — NOT the V1 +22.
-                assert_eq!(r.val_off, 17 + 3);
-                assert_eq!(&buf[r.val_off..r.val_off + 5], b"value");
-            }
-            _ => panic!("V0 decode failed"),
-        }
-    }
-
-    #[test]
     fn value_offset_matches_envelope() {
-        // V1: sentinel(1) + length(4) + PAYLOAD_HEADER(17) + key.
-        assert_eq!(value_offset_in_record(V1_SENTINEL, 3), 1 + 4 + 17 + 3);
-        assert_eq!(value_offset_in_record(V1_SENTINEL, 0), 1 + 4 + 17);
-        // V0: PAYLOAD_HEADER(17) + key (op byte is never 0xff).
-        assert_eq!(value_offset_in_record(1, 3), 17 + 3);
-        assert_eq!(value_offset_in_record(0x81, 10), 17 + 10);
-        assert_eq!(value_offset_in_record(2, 0), 17);
+        assert_eq!(value_offset_in_record(3), 1 + 4 + 17 + 3);
+        assert_eq!(value_offset_in_record(0), 1 + 4 + 17);
     }
 
     #[test]
@@ -368,7 +342,7 @@ mod tests {
         let payload_start = 5; // sentinel + length
         let value_start = payload_start + PAYLOAD_HEADER + 3; // +key_len
         buf[value_start] ^= 0xff;
-        match decode_one(&buf) {
+        match decode_one(&buf, 0) {
             DecodeOne::Corrupt { reason, .. } => {
                 assert!(reason.contains("CRC"), "expected CRC error, got {reason}");
             }
@@ -381,22 +355,135 @@ mod tests {
         let mut buf = encode_v1(1, b"k", b"v", 0);
         let crc_start = buf.len() - 4;
         buf[crc_start] ^= 0xff;
-        match decode_one(&buf) {
+        match decode_one(&buf, 0) {
             DecodeOne::Corrupt { .. } => {}
             _ => panic!("expected Corrupt"),
         }
     }
 
+    /// A damaged length field, larger or smaller, costs nothing: the payload
+    /// header gives the length and the CRC confirms the content.
     #[test]
-    fn v1_corrupted_length_caught() {
-        let mut buf = encode_v1(1, b"k", b"v", 0);
-        // Flip a high bit in the length field — likely makes it overflow the buffer.
-        buf[1] ^= 0xff;
-        // Either Incomplete (if length now > buf.len()) or Corrupt (CRC fail).
-        match decode_one(&buf) {
-            DecodeOne::Incomplete | DecodeOne::Corrupt { .. } => {}
-            DecodeOne::Ok(_) => panic!("expected Incomplete or Corrupt"),
+    fn a_damaged_length_is_repaired_from_the_payload_header() {
+        let clean = encode_v1(1, b"key", &[7u8; 300], 9);
+        let next = encode_v1(2, b"after", b"", 0);
+        for (byte, mask) in [(4usize, 0x40u8), (2, 0x01), (1, 0xff), (1, 0x08)] {
+            let mut buf = clean.clone();
+            buf[byte] ^= mask;
+            buf.extend_from_slice(&next);
+            let DecodeOne::Ok(r) = decode_one(&buf, 0) else {
+                panic!("length byte {byte} ^ {mask:#x}: not repaired");
+            };
+            assert!(r.length_repaired);
+            assert_eq!((r.op, r.key, r.value, r.expires_at), (1, &b"key"[..], &[7u8; 300][..], 9));
+            assert_eq!(r.total, clean.len());
+            assert_eq!(&buf[r.val_off..r.val_off + 300], &[7u8; 300][..]);
+            let DecodeOne::Ok(n) = decode_one(&buf[r.total..], 0) else {
+                panic!("the record after the repaired one must decode");
+            };
+            assert!(!n.length_repaired && n.key == b"after");
         }
+        let DecodeOne::Ok(r) = decode_one(&clean, 0) else { panic!("clean record") };
+        assert!(!r.length_repaired);
+    }
+
+    /// The repair needs the whole record under the payload header's length:
+    /// until then it waits for bytes, and it never passes damaged content.
+    #[test]
+    fn a_damaged_length_is_not_repaired_over_damaged_content() {
+        let clean = encode_v1(1, b"key", &[7u8; 300], 0);
+        let mut inflated = clean.clone();
+        inflated[4] ^= 0x40;
+        let short = &inflated[..clean.len() - 1];
+        assert!(matches!(decode_one(short, 1), DecodeOne::Incomplete), "one more byte is coming");
+        assert!(matches!(decode_one(short, 0), DecodeOne::Corrupt { .. }), "the extent ends here");
+
+        let mut both = inflated.clone();
+        both[100] ^= 0x01;
+        assert!(matches!(decode_one(&both, 0), DecodeOne::Corrupt { .. }));
+
+        // The payload header damaged instead: neither length checks out.
+        let mut header = clean.clone();
+        header[6] ^= 0x01; // key_len
+        header.extend_from_slice(&[0u8; 600]);
+        assert!(matches!(decode_one(&header, 0), DecodeOne::Corrupt { .. }));
+        // A payload header length is waited for only inside the extent, and
+        // never above any record's size.
+        let mut longer = clean.clone();
+        longer[8] ^= 0x40; // key_len += 4 MiB
+        assert!(matches!(decode_one(&longer, 1 << 20), DecodeOne::Corrupt { .. }));
+        assert!(matches!(decode_one(&longer, 8 << 20), DecodeOne::Incomplete));
+        let mut huge = clean.clone();
+        huge[13] ^= 0x40; // val_len += 1 GiB
+        assert!(matches!(decode_one(&huge, 8 << 30), DecodeOne::Corrupt { .. }));
+    }
+
+    /// Whatever the damage, the decoder never asks for more than one record
+    /// of `MAX_PAYLOAD`: a caller cannot be made to buffer an extent.
+    #[test]
+    fn a_wait_is_bounded_by_the_largest_record() {
+        let rec = encode_v1(1, b"key", &[7u8; 64], 0);
+        let more = 16u64 << 30;
+        // Both lengths damaged into agreeing on 1 GiB more: not a record.
+        let mut both = rec.clone();
+        both[4] ^= 0x40;
+        both[13] ^= 0x40;
+        assert!(matches!(decode_one(&both, more), DecodeOne::Corrupt { .. }));
+        assert!(matches!(decode_one(&both, 0), DecodeOne::Corrupt { .. }), "nor a torn tail");
+        // A record just under the bound is still waited for.
+        let mut head = encode_v1(1, b"key", b"", 0);
+        let big = (MAX_PAYLOAD - PAYLOAD_HEADER - 3) as u32;
+        head[1..5].copy_from_slice(&((PAYLOAD_HEADER + 3) as u32 + big).to_le_bytes());
+        head[10..14].copy_from_slice(&big.to_le_bytes());
+        assert!(matches!(decode_one(&head[..25], more), DecodeOne::Incomplete));
+    }
+
+    /// A record whose length field is damaged, cut by a chunk edge before its
+    /// payload header: wait for the header rather than judge the envelope.
+    #[test]
+    fn a_damaged_length_at_a_chunk_edge_waits_for_the_payload_header() {
+        let mut rec = encode_v1(1, b"k", b"0123456789", 0);
+        rec[1] ^= 0x10; // 28 -> 12: a whole "record" inside the first 21 bytes
+        assert!(matches!(decode_one(&rec[..21], 100), DecodeOne::Incomplete));
+        assert!(matches!(decode_one(&rec[..21], 0), DecodeOne::Corrupt { .. }));
+        let DecodeOne::Ok(r) = decode_one(&rec, 0) else { panic!("repaired once whole") };
+        assert!(r.length_repaired && r.value == b"0123456789");
+    }
+
+    #[test]
+    fn a_first_byte_that_is_not_the_sentinel_is_damage() {
+        let mut buf = encode_v1(1, b"k", b"v", 0);
+        for first in [0x00u8, 0x01, 0x02, 0x81, 0x7f, 0xfe] {
+            buf[0] = first;
+            assert!(matches!(decode_one(&buf, 0), DecodeOne::Corrupt { .. }), "{first:#x}");
+            assert!(matches!(decode_one(&buf[..3], 0), DecodeOne::Corrupt { .. }), "{first:#x}, cut short");
+        }
+    }
+
+    /// At the end of the extent every proper prefix of a record is a torn
+    /// tail. A whole record that does not decode is damage, and so is a
+    /// prefix whose two lengths disagree.
+    #[test]
+    fn a_torn_tail_is_a_record_start_that_runs_past_the_end() {
+        let torn = |b: &[u8]| matches!(decode_one(b, 0), DecodeOne::Incomplete);
+        let damaged = |b: &[u8]| matches!(decode_one(b, 0), DecodeOne::Corrupt { .. });
+        let rec = encode_v1(1, b"key", &[7u8; 64], 0);
+        for n in 1..rec.len() {
+            assert!(torn(&rec[..n]), "prefix of {n} bytes");
+        }
+
+        let mut rotted = rec.clone();
+        rotted[40] ^= 0x01;
+        assert!(damaged(&rotted), "a whole record failing its CRC, even the last one");
+
+        let mut inflated = rec.clone();
+        inflated[4] ^= 0x40;
+        inflated[40] ^= 0x01;
+        assert!(damaged(&inflated), "a length that disagrees with the payload header");
+        assert!(damaged(&inflated[..30]), "also when cut short");
+        assert!(torn(&inflated[..20]), "under 26 bytes there is no whole record to lose");
+
+        assert!(damaged(&[0u8; 32]));
     }
 
     #[test]
@@ -404,45 +491,9 @@ mod tests {
         let buf = encode_v1(1, b"k", b"v", 0);
         // Drop the last few bytes.
         let truncated = &buf[..buf.len() - 3];
-        match decode_one(truncated) {
+        match decode_one(truncated, 0) {
             DecodeOne::Incomplete => {}
             _ => panic!("expected Incomplete on truncated tail"),
-        }
-    }
-
-    #[test]
-    fn v1_then_v0_mixed_decode() {
-        // Simulate a log_stream containing a V1 record followed by a V0 record
-        // (e.g., during a rolling upgrade between V1 and V0 binaries
-        // writing to the same stream — won't actually happen in production
-        // since autumn-rs restarts all-together, but tests the dispatcher).
-        let mut buf = encode_v1(1, b"v1key", b"v1val", 0);
-        // Append V0
-        buf.push(2u8);
-        buf.extend_from_slice(&5u32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u64.to_le_bytes());
-        buf.extend_from_slice(b"v0key");
-
-        let v1_size = encode_v1(1, b"v1key", b"v1val", 0).len();
-        let r1 = decode_one(&buf);
-        match r1 {
-            DecodeOne::Ok(r) => {
-                assert_eq!(r.op, 1);
-                assert_eq!(r.key, b"v1key");
-                assert_eq!(r.value, b"v1val");
-                assert_eq!(r.total, v1_size);
-            }
-            _ => panic!("expected V1 ok"),
-        }
-        let r2 = decode_one(&buf[v1_size..]);
-        match r2 {
-            DecodeOne::Ok(r) => {
-                assert_eq!(r.op, 2);
-                assert_eq!(r.key, b"v0key");
-                assert_eq!(r.value, b"");
-            }
-            _ => panic!("expected V0 ok"),
         }
     }
 }

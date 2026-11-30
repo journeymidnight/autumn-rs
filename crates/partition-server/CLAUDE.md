@@ -2093,9 +2093,8 @@ short answer is an error, because an extent node whose `.dat` was truncated
 answers a read past its end with code OK and a short (or empty) payload, which
 `StreamClient` hands back without failing over, and the `.ck` sidecar can vouch
 only for whole blocks. Stopping on a record boundary (or at offset 0) leaves an
-empty carry, so the trailing-partial-record check alone passes; hence
-`ensure_gc_scan_complete` also requires `scanned == sealed_length` before
-`punch_holes`. Relocation without a complete scan would drop every live VP the
+empty carry and nothing else to notice; hence `ensure_gc_scan_complete`
+requires `scanned == sealed_length` before `punch_holes`. Relocation without a complete scan would drop every live VP the
 scan never saw. A LIVE node refuses such a read with an internal error (its in-memory
 length still exceeds the file, so the pread fails), so the short-OK shape only
 appears after the node restarted and loaded its length from the shortened file.
@@ -2110,8 +2109,8 @@ and relocating the *scanned* record's value drops a lost-update for a key with t
 large versions in the SAME sealed extent (relocate old A, then scan of new B sees
 the live version pointing elsewhere → skip → punch drops B). The scanned record's
 absolute value offset = `buf_base_offset + record_start + val_off`, where `val_off`
-comes from the single source of truth `wal_record::value_offset_in_record` (V1
-`22+key_len` / V0 `17+key_len`). Recovery's VP reconstruction (`lib.rs`) uses the
+comes from the single source of truth `wal_record::value_offset_in_record`
+(`22+key_len`). Recovery's VP reconstruction (`lib.rs`) uses the
 SAME helper. `crates/manager/tests/system_gc_multiversion_same_extent.rs`.
 
 INVARIANT (GC never relocates a key with an in-flight WAL write): the liveness
@@ -2217,9 +2216,10 @@ first, and replay skips records at or below the loaded tables' max seq.
             relocation, sent through the write pipeline when the batch fills
             (see "GC relocations go through the write pipeline")
        d. cur += chunk.len()
-  2. carry must be empty at end (sealed records are byte-aligned); non-empty carry →
-     refuse to punch and return error; otherwise the last batch is sent and
-     every relocation answered
+  2. the whole extent was scanned (`scanned == sealed_length`); a carry left at
+     the end is a torn tail (see "WAL-FAILSTOP") and is logged, a damaged
+     record aborted the scan above; the last batch is sent and every
+     relocation answered
   3. punch_holes([eid]) on log_stream → manager decrements refs; extent physically
      freed when refs → 0 across all CoW-shared streams
 ```
@@ -2269,8 +2269,7 @@ Cost: for a small-value workload every sealed log extent is ~100% dead once its
 flush checkpoints, so auto GC now reads each one end to end (finding nothing to
 relocate) before punching — one extra read of the WAL volume, paced by the GC
 rate limit. Do not shortcut that scan with "dead >= sealed_length ⇒ punch
-without reading": the tally can over-count (replay charges a V0 record the V1
-envelope), and the scan is what relocates a live ValuePointer.
+without reading": the scan is what relocates a live ValuePointer.
 
 **Discard snapshot RPC** (`MSG_GET_DISCARDS = 0x48`): `handle_get_discards` reads a
 live snapshot of the partition's discard map without manager state — snapshots
@@ -3679,46 +3678,67 @@ the chaos acked-write-loss family; repro
 
 ## WAL-FAILSTOP — mid-stream log_stream corruption fails recovery, not silent skip
 
-INVARIANT: the log_stream replay decoder must FAIL LOUD on a `DecodeOne::Corrupt`
-(a COMPLETE record whose V1 CRC or inner-length disagrees = bit rot / torn write), not
-`skip + continue` — skipping drops an ACKed-but-unflushed write AND holes the replay
-sequence → silent data loss.
-- `decode_records_chunk` returns `anyhow::Result`: `Corrupt` → `Err`
-  (`recover_partition` propagates via `?` → partition open fails loud → recover from a
-  healthy replica). `Incomplete` (truncated TAIL) still `break`s clean (crash-tail).
-- `process_gc_chunk` likewise `Err`s on `Corrupt` — refusing to punch_holes past records
-  it can't parse (could reclaim still-live VP data).
-- **Committed-end carry check**: a record whose LENGTH field is bit-flipped LARGER reports
-  as `Incomplete` (the `bytes.len() < total` check precedes the CRC check), escaping the
-  `Corrupt` arm. Replay reads are committed-clamped (`read_committed_bytes_from_extent`),
-  so a **non-empty carry at the committed end** is either such a record or a torn
-  unacked append (below); anything else goes to self-heal, and with no clean copy the
-  open fails instead of discarding.
-- **Torn unacked append at a sealed end** (`unacked_torn_tail`, pure core
-  `all_copies_torn`): an extent node loads an extent's length from its file size, so
-  after a power loss a replica can end in part of an append that was never acked
-  (acks follow fsync), and the open's seal over reachable replicas (min) keeps that
-  prefix. When the carry at the end of a SEALED replicated extent is, on every
-  eligible replica that answers, a record start that does not finish, nothing was
-  acked there: replay ends before it (the tail cursor stays at the sealed end) and
-  marks no replica corrupt, and `run_gc` counts the extent fully scanned. One copy
-  holding a whole record there means the others' length prefix rotted, and
-  self-heal picks that copy. One answering copy is enough, as one is enough for
-  the open's seal. Limits, accepted: with one copy answering, a length prefix
-  rotted to run past the sealed end reads as torn wherever its record is, and
-  that record and every record after it are dropped, as RocksDB's default
-  point-in-time WAL recovery and Kafka's log recovery truncate at the first bad
-  record; GC then punches the extent the same way. An EC-converted extent (a log
-  stream with `--log-ec`) is not read per copy: its open still fails
-  (`WAL-FAILSTOP: N leftover byte(s)`) and GC still refuses it.
-  `crates/manager/tests/system_wal_torn_tail.rs` (the shortest replica half a record
-  past the acked ones, the other two the whole record; open, GC reclaims the
-  extent, reopen; red at the open without the replay check, red at the GC without
-  the GC one).
+INVARIANT: the log_stream replay decoder must FAIL LOUD on a `DecodeOne::Corrupt`,
+not `skip + continue` — skipping drops an ACKed-but-unflushed write AND holes the
+replay sequence → silent data loss.
+
+`wal_record::decode_one(bytes, more)` is the one classifier, on the bytes of
+whatever copy was read (`more` = how many bytes of the extent lie beyond the
+buffer, 0 at its end). A record is `[0xff][length][payload][crc]` and the payload
+header repeats the lengths (`17 + key_len + val_len`), so there are three
+outcomes:
+
+- **Readable.** The CRC matches under the envelope length; or the length field
+  is damaged and the CRC matches under the payload header's length
+  (`length_repaired`: read through, logged with extent and offset, no replica
+  marked; a scrub reports the block when its checksum was recorded before the
+  damage). A length flipped larger or smaller costs nothing, on one copy.
+- **Torn tail** (`Incomplete` with `more == 0`): the start of a record that runs
+  past the extent's end, its two lengths agreeing once both are there. An extent
+  node loads an extent's length from its file size, so after a power loss a
+  replica can end in part of an append that was never acked (acks follow fsync),
+  and the open's seal over reachable replicas (min) keeps that prefix. Replay
+  ends before it (the tail cursor stays at the sealed end, no replica marked) and
+  `run_gc` counts the extent fully scanned — on one copy, and on an EC-converted
+  extent, since nothing but the bytes is consulted. Under 26 bytes there is no
+  whole record to lose.
+- **Damage** (`Corrupt`): a first byte that is not `0xff` (there is no other
+  record form), a whole record failing its CRC — the last record of the extent
+  included — or two lengths that disagree with no CRC match under the payload
+  header's. `decode_records_chunk` returns `Err`; replay goes to self-heal
+  (another replica) and fails the open when no copy is clean; `process_gc_chunk`
+  refuses to punch past it.
+
+`Incomplete` with `more > 0` means "wait for bytes". A length is waited for
+only when it could give a record: inside the extent and at most
+`wal_record::MAX_PAYLOAD` (twice the inline value cap; every writer refuses a
+larger value and a key is far smaller). So no damage makes replay or GC buffer
+more than one record of that size, and both callers pass the real remainder —
+the self-heal too (`select_clean_replica_chunk(.., more)`; with "unknown" there
+a copy with a rotted payload header read as clean and was picked again every
+chunk). A length field damaged at a chunk edge, before its payload header is in
+the buffer, waits for the header.
+
+Not told apart on one copy: a record whose envelope length and payload header
+are both damaged into agreeing on one length that reaches past the extent's end
+(and is at most `MAX_PAYLOAD`). It reads as a torn tail wherever it is, so that
+record and every record after it in the extent are dropped (replay) or punched
+(GC). Agreeing on any other length is damage.
+
+Tests: `wal_record::tests` (every proper prefix is a torn tail, a whole damaged
+record is not, repair larger and smaller, no wait past the extent or above the
+largest record, a damaged length at a chunk edge),
+`crates/manager/tests/system_wal_torn_tail.rs` — one replica back with a rotted
+length mid-extent or with half a record at the end serves every acked key; one
+replica back with the last whole record rotted does not open, and does once the
+others return; three replicas with the shortest torn: open, GC reclaims the
+extent as replicas and after an EC conversion, reopen. Ablations red: no length
+repair; a leftover at the committed end treated as damage (replay and
+`select_clean_replica_chunk`); GC refusing a leftover; a whole record failing
+its CRC at the end read as a torn tail.
 
 Trigger is power-loss / bit-rot class (a process kill loses nothing un-fsynced + leaves
-the dirent). The test-only `decode_records_full` keeps the old skip (not on any
-production path).
+the dirent).
 
 ## Compio 0.19 runtime
 
