@@ -1815,6 +1815,15 @@ yet in any SST; or, if the vp_head extent itself is punched, `chosen_pos==MAX` â
 replay at all). Relocating live large VPs (seq+1) is fine; the danger is punching
 the replay window.
 
+The same floor decides what may become EC: every GC tick stores the extent at
+the floor in `PartitionMetrics::replay_floor_extent`, the load report carries it
+(`PartitionLoad.replay_floor_extent`), and the manager converts no log extent at
+or after it (manager CLAUDE.md, "Extent arbiter"). So an extent holding records
+that are in no SST keeps its full replicas, and a replay heals a bad record from
+another replica. Replay can still walk a converted extent when a checkpoint
+cursor does not resolve and it starts earlier (next section); every record there
+is already in an SST and is skipped by seq.
+
 `gc_replay_floor` / `gc_extent_punchable` (used for both Auto and Force): compute
 `replay_floor_pos = min` stream-position (FIRST-occurrence index into
 `log_extent_ids`, matching recovery's `first_pos_by_eid` for CoW-shared extents)

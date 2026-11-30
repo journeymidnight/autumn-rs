@@ -1226,6 +1226,12 @@ pub struct PartitionLoad {
     /// flushed to an SST before a reopen (PS restart, split, merge) are not
     /// counted again.
     pub unsettled_deletes: u64,
+    /// The log extent at the partition's replay floor (the floor GC punches
+    /// by). Extents before it in the log stream hold only records already in
+    /// an SST; this one and those after may hold records nothing else has, so
+    /// the manager converts none of them to EC. 0 = not known yet (no GC tick
+    /// since the partition opened).
+    pub replay_floor_extent: u64,
     /// Terminal outcomes (≤ the PS's small ring) of manager-submitted
     /// maintenance ops (compact / gc / forcegc carrying a non-zero `op_id`).
     /// Piggybacked on the 5 s heartbeat so the manager's op-ledger learns the

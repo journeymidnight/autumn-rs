@@ -2233,14 +2233,14 @@ pub(crate) async fn handle_diag_partition_vp(
 ) -> HandlerResult {
     let _req: partition_rpc::DiagPartitionVpReq =
         partition_rpc::rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
-    let (log_stream_id, sst_vp_heads, vp_seed_extent_id, vp_seed_offset) = {
+    let (log_stream_id, sst_vp_heads, durable_vp_eid, vp_seed_extent_id, vp_seed_offset) = {
         let p = part.borrow();
         let heads: Vec<(u64, u64)> = p
             .sst_readers
             .iter()
             .map(|r| (r.vp_extent_id, r.vp_offset))
             .collect();
-        (p.log_stream_id, heads, p.vp_extent_id, p.vp_offset)
+        (p.log_stream_id, heads, p.durable_ckpt_vp.get().0, p.vp_extent_id, p.vp_offset)
     };
     let log_extent_ids = match part_sc.get_stream_info(log_stream_id).await {
         Ok(s) => s.extent_ids,
@@ -2259,11 +2259,13 @@ pub(crate) async fn handle_diag_partition_vp(
             ));
         }
     };
-    let (floor_pos, _pos_by_eid) = crate::background::gc_replay_floor(
+    // The floor GC punches by and the load report carries.
+    let (floor_pos, _pos_by_eid) = crate::background::effective_replay_floor(
         &log_extent_ids,
         sst_vp_heads.iter().map(|(eid, _)| *eid),
+        durable_vp_eid,
     );
-    let floor_extent_id = log_extent_ids.get(floor_pos).copied().unwrap_or(0);
+    let floor_extent_id = crate::background::replay_floor_extent(&log_extent_ids, floor_pos);
     Ok(partition_rpc::rkyv_encode(
         &partition_rpc::DiagPartitionVpResp {
             code: CODE_OK,

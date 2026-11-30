@@ -3990,6 +3990,8 @@ impl PartitionServer {
                         let has_overlap = handle.metrics.has_overlap.load(Relaxed);
                         let unsettled_deletes =
                             handle.metrics.unsettled_deletes.load(Relaxed);
+                        let replay_floor_extent =
+                            handle.metrics.replay_floor_extent.load(Relaxed);
                         manager_rpc::PartitionLoad {
                             part_id: *part_id,
                             size_bytes,
@@ -4013,6 +4015,7 @@ impl PartitionServer {
                             open_tail_dead_bytes,
                             has_overlap,
                             unsettled_deletes,
+                            replay_floor_extent,
                             maintenance_outcomes,
                             active_maintenance: handle
                                 .metrics

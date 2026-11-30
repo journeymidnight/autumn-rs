@@ -2,9 +2,9 @@
 # LIVE check: run an EC conversion on a real cluster and watch its progress.
 #
 # Spins an isolated 4-EN cluster (EC 3+1 needs four shard targets) with its own
-# etcd and port band, fills until the 1 GiB log extent ROLLS — only a roll seals
-# an extent; a PS restart just replays and keeps appending to the same open tail
-# — then converts the sealed extent and polls `ops status` once a second.
+# etcd and port band, fills until the 1 GiB log extent ROLLS, flushes so the
+# partition's replay floor is past the sealed extent, then converts it and polls
+# `ops status` once a second.
 #
 # Expected shape (1 GiB extent, EC 3+1, loopback):
 #     t+ 5s  running    --      0/0            marker acquired, encoding not started
@@ -65,9 +65,8 @@ sleep 5
 # even with authz off. perf-check writes under `bench`.
 $AO namespace-create --name bench >"$W/ns.log" 2>&1 || true
 
-# Only a ROLL seals an extent — a PS restart replays and keeps appending to the
-# same open tail (verified). So cap extents at 1 GiB and write just past it:
-# exactly one roll, which leaves one big SEALED extent to convert.
+# Cap extents at 1 GiB and write just past it: one roll, which leaves one big
+# SEALED extent to convert.
 echo "--- fill until one 1 GiB roll ---"
 # HARD timeout on the bench client: perf-check does not exit reliably once the
 # log extent rolls. The cluster stays healthy through it (the roll completes,
@@ -111,6 +110,13 @@ d=json.load(open(sys.argv[1]))
 for e in d.get('extents') or []:
     print('   ', {k:e.get(k) for k in ('extent_id','role','open','ec','size')})" "$f"; done
   exit 1; }
+
+echo "--- flush past the sealed extent ---"
+# A log extent converts only once the partition's replay floor is past it: the
+# compaction flushes, and the floor reaches the manager a GC tick and a load
+# report later.
+$AO compact "$PID" --wait --timeout 120 2>&1 | tail -1
+sleep 15
 
 echo "--- set stream EC 3+1 + force convert ---"
 $AO set-stream-ec --stream "$STREAM" --ec 3+1 2>&1 | tail -2

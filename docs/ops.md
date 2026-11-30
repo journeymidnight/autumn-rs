@@ -992,7 +992,7 @@ its split is refused with `…; split deferred` and retried after its cooldown.
 To see it on a dev cluster with an EC-policy stream, start a conversion and
 split while it runs:
 ```bash
-"${AO[@]}" force-ec-convert --extent <EID>   # a sealed extent of partition <PID>
+"${AO[@]}" force-ec-convert --extent <EID>   # a sealed extent of partition <PID> (a log extent: one before its replay floor)
 "${AO[@]}" split <PID>                       # → op id
 "${AO[@]}" ops status <ID>                   # running … waiting, writes not frozen: ec conversion …
 "${AC[@]}" put <key-in-PID> /etc/hostname    # succeeds: not frozen
@@ -2728,7 +2728,9 @@ writes. How to tell CORRECT-protection from a real problem:
   extent recovery replays FROM is `F`, pinned by SST whose vp_head is `S`.
 - **`autumn-op info --part P`** shows `replay_floor = extent F (pos N)`, the
   `vp_seed(tail)`, and each SST's `vp_head` (the one that `← pins floor` is the
-  lagging SST). If `floor_extent == the extent you tried to forcegc`, that extent
+  lagging SST). `F` is the floor GC punches by, and the same one the manager
+  holds EC conversion back by (`force-ec-convert`: "… replay window (it starts
+  at extent F)"). If `floor_extent == the extent you tried to forcegc`, that extent
   IS the replay start — protection is correct.
 - **`autumn-op forcegc P E`** returns a synchronous advisory when `E` is inside
   the replay window (which extents, and why), instead of you having to grep the PS
@@ -2969,7 +2971,7 @@ cargo nextest run -p autumn-stream --lib takeover_probe ec3_fence
 #   commit_length_fences_an_open_extent_not_a_sealed_one                 PASS
 ```
 
-The extent node, the PS and the manager must run the same wire version (90);
+The extent node, the PS and the manager must run the same wire version (91);
 an older extent node is refused at the version handshake.
 
 ## Stale owner-epoch fence self-heal
@@ -4454,7 +4456,8 @@ $AO scrub EXT_ID... | --part PART_ID | --all [--wait]
 #   ALSO chunked (stripe-wise encode + offset-tagged WriteShard streaming):
 #   peak RAM = (K+M)x64MiB regardless of extent size. Manual check: seal a
 #   >1 GiB extent (writes roll it), `autumn-op set-stream-ec --stream S --ec
-#   3+1` then `force-ec-convert --extent E`, confirm the EN logs "phase 1
+#   3+1`, `compact <P> --wait` and 15 s so the replay floor is past it, then
+#   `force-ec-convert --extent E`, confirm the EN logs "phase 1
 #   (prepare) complete ... (chunked)" and then "EC shards staged on every
 #   target; awaiting the manager's layout flip" (there is NO commit phase —
 #   see the EC copy-on-write section below), then `get-stream` the value back
@@ -5805,6 +5808,8 @@ autumnfs --manager 127.0.0.1:9001 put big.bin /ec/big.bin      # >= 1.5 MiB
 # Seal its log extent: restart the PS at the 1 GiB floor and fill past it,
 # since there is no operator command that seals a partition's tail.
 autumn-ps --psid 1 ... --max-extent-size-bytes 1073741824
+# The extent converts only once the partition has flushed past it:
+autumn-op --cluster-secret-file <F> compact <PID> --wait && sleep 15
 autumn-op --cluster-secret-file <F> force-ec-convert --extent <ID>
 autumn-op --cluster-secret-file <F> info --part <PID>   # wait for "ec":true
 autumn-s3 --manager 127.0.0.1:9001 --port 9100 --direct-read true &
@@ -6493,6 +6498,31 @@ no reader is pointed at.
 The last row lags the others by up to one reconcile sweep (5 min, or immediately
 on EN restart). Until it happens the extent occupies BOTH forms — that is
 expected, not a leak.
+
+**A log extent the partition would still replay is not converted.** A sealed
+log extent can hold records that are in no SST yet (an open seals the log tail
+before replaying it). Until the partition's replay floor has moved past it, the
+EC advisory does not list it and `force-ec-convert` answers `extent N is in
+partition P's replay window (it starts at extent F) …`. While the leader has no
+floor from the partition (after a manager leader change, or for a partition a
+split just created) it reads `… partition P has not reported where its replay
+starts`; the partition's next load report settles it. The floor moves when the
+partition flushes: wait for the memtable to rotate, or run `autumn-op compact
+<P>` (a major compaction flushes first), then retry about 15 s later (one GC
+tick plus one load report; longer while the partition is busy compacting or
+collecting, since the same task refreshes the floor). The checkpoint cursor
+sits on the last log extent written, so that extent stays replicated until the
+partition takes another write and flushes: an idle partition keeps its last
+sealed log extent replicated, and so does a split child that has taken no write
+yet, for the log tail it shares with its sibling (an extent on several
+partitions' logs must be clear of each).
+
+To check on a dev cluster with `--log-ec` (4 nodes or more): put a few keys,
+restart the PS (the open seals the log extent, nothing is flushed), find the
+sealed log extent with `autumn-op info --part <P>`, and run `autumn-op
+force-ec-convert --extent <E>`: it is refused with the message above. Put one
+more key, `autumn-op compact <P> --wait`, wait 15 s, and the same command is
+accepted.
 
 On-disk, a converted extent should end as exactly one `extent-{id}.shard{i}` per
 member, each `sealed_length / K` bytes, plus `.meta`. The coordinator also keeps

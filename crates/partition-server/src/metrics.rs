@@ -147,6 +147,9 @@ pub struct PartitionMetrics {
     /// are not `gc_debt_bytes`. Shipped via `report_load_loop`; 0 until the
     /// first GC tick.
     pub open_tail_dead_bytes: std::sync::atomic::AtomicU64,
+    /// The log extent at the replay floor, refreshed on the same GC tick
+    /// (`PartitionLoad::replay_floor_extent`). 0 until the first tick.
+    pub replay_floor_extent: std::sync::atomic::AtomicU64,
     /// bytes of SSTable data that compaction would consume on its
     /// next pass — sum of (head-extent table sizes when head-ratio < 30 %)
     /// + (overlap-tagged tables when has_overlap == 1). Refreshed by the

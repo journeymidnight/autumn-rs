@@ -43,6 +43,42 @@ impl ReplicaFacts {
     }
 }
 
+/// Why a log extent keeps its full replicas: it may hold records no SST has
+/// yet, and those have no other source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayHold {
+    /// At or after `floor`, the extent partition `part` would start replaying at.
+    InWindow { part: u64, floor: u64 },
+    /// `part` has not reported a floor this term, or the one it reported has
+    /// left its log stream.
+    FloorUnknown { part: u64 },
+}
+
+/// extent -> its hold, over one partition's log stream (`log_extents`, in
+/// stream order) and the floor extent it last reported. Positions are first
+/// occurrences, as the partition server counts them: a merged log lists a
+/// CoW-shared extent twice.
+pub(crate) fn replay_holds_of_log(
+    part: u64,
+    log_extents: &[u64],
+    floor: Option<u64>,
+    out: &mut HashMap<u64, ReplayHold>,
+) {
+    let floor_pos = floor.and_then(|f| log_extents.iter().position(|&e| e == f));
+    let Some(pos) = floor_pos else {
+        for &e in log_extents {
+            out.entry(e).or_insert(ReplayHold::FloorUnknown { part });
+        }
+        return;
+    };
+    let before: HashSet<u64> = log_extents[..pos].iter().copied().collect();
+    for &e in &log_extents[pos..] {
+        if !before.contains(&e) {
+            out.insert(e, ReplayHold::InWindow { part, floor: log_extents[pos] });
+        }
+    }
+}
+
 /// What the arbiter reads about one extent.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExtentFacts {
@@ -62,6 +98,9 @@ pub(crate) struct ExtentFacts {
     /// Nodes that take new data and hold no copy of the extent: where an EC
     /// conversion finds substitutes and extras.
     pub spare_nodes: usize,
+    /// Set when a partition's log stream lists the extent at or after its
+    /// replay floor. `arbitrate` fills it for an EC conversion only.
+    pub replay_hold: Option<ReplayHold>,
 }
 
 /// `Ok` when `op` may start on the extent now, else why not.
@@ -91,6 +130,22 @@ pub(crate) fn may_start(op: ExtentOp, f: &ExtentFacts) -> Result<(), String> {
     };
     if f.empty {
         return Err(format!("extent {id} is empty; nothing to convert"));
+    }
+    match f.replay_hold {
+        Some(ReplayHold::InWindow { part, floor }) => {
+            return Err(format!(
+                "extent {id} is in partition {part}'s replay window (it starts at extent \
+                 {floor}): its records may not be in an SST yet, so it keeps its replicas; \
+                 retry after a flush moves the window past it"
+            ));
+        }
+        Some(ReplayHold::FloorUnknown { part }) => {
+            return Err(format!(
+                "extent {id} is on partition {part}'s log and that partition has not reported \
+                 where its replay starts; retry after its next load report"
+            ));
+        }
+        None => {}
     }
     // EC ranks last: every rebuild the extent is owed goes first.
     if f.corrupt_slots != 0 {
@@ -159,6 +214,9 @@ pub(crate) struct ArbiterView {
     pub ready: HashSet<u64>,
     /// extent -> the held partition whose streams list it.
     held: HashMap<u64, u64>,
+    /// extent -> its replay hold, over every partition's log stream. Built on
+    /// the first EC arbitration of the pass; other ops never read it.
+    replay_holds: std::cell::OnceCell<HashMap<u64, ReplayHold>>,
 }
 
 impl ArbiterView {
@@ -206,7 +264,24 @@ impl AutumnManager {
                 .map(|n| n.node_id)
                 .collect();
         }
-        ArbiterView { classes, ready, held }
+        ArbiterView { classes, ready, held, replay_holds: std::cell::OnceCell::new() }
+    }
+
+    fn replay_hold_of(&self, view: &ArbiterView, extent_id: u64) -> Option<ReplayHold> {
+        view.replay_holds
+            .get_or_init(|| {
+                let s = self.store.inner.borrow();
+                let mut out = HashMap::new();
+                for p in s.partitions.values() {
+                    if let Some(st) = s.streams.get(&p.log_stream) {
+                        let floor = s.log_replay_floors.get(&p.part_id).copied();
+                        replay_holds_of_log(p.part_id, &st.extent_ids, floor, &mut out);
+                    }
+                }
+                out
+            })
+            .get(&extent_id)
+            .copied()
     }
 
     /// The facts `may_start` reads, from live state. `None` = no such extent.
@@ -235,6 +310,7 @@ impl AutumnManager {
             repair_slots: self.repair_slots_of(extent_id),
             replicas,
             spare_nodes,
+            replay_hold: None,
         })
     }
 
@@ -245,9 +321,12 @@ impl AutumnManager {
         extent_id: u64,
         op: ExtentOp,
     ) -> Result<(), String> {
-        let facts = self
+        let mut facts = self
             .extent_facts(view, extent_id)
             .ok_or_else(|| format!("extent {extent_id} not found"))?;
+        if matches!(op, ExtentOp::EcConvert { .. }) {
+            facts.replay_hold = self.replay_hold_of(view, extent_id);
+        }
         may_start(op, &facts)
     }
 }
@@ -310,6 +389,55 @@ mod tests {
         let mut full = free();
         full.replicas[0].disk = DiskClass::Full;
         assert!(may_start(EC, &full).is_ok(), "a full disk only reads");
+    }
+
+    /// A log extent in a partition's replay window is rebuilt and reclaimed
+    /// like any other, and never converted.
+    #[test]
+    fn a_log_extent_in_a_replay_window_is_not_converted() {
+        for hold in [
+            ReplayHold::InWindow { part: 5, floor: 7 },
+            ReplayHold::FloorUnknown { part: 5 },
+        ] {
+            let f = ExtentFacts { replay_hold: Some(hold), ..free() };
+            assert!(may_start(EC, &f).unwrap_err().contains("partition 5"), "{hold:?}");
+            assert!(may_start(ExtentOp::Rebuild, &f).is_ok(), "{hold:?}");
+            assert!(may_start(ExtentOp::Removal, &f).is_ok(), "{hold:?}");
+        }
+    }
+
+    #[test]
+    fn the_replay_window_starts_at_the_floor_extent() {
+        let holds = |log: &[u64], floor: Option<u64>| {
+            let mut out = HashMap::new();
+            replay_holds_of_log(5, log, floor, &mut out);
+            out
+        };
+        let in_window = ReplayHold::InWindow { part: 5, floor: 12 };
+        let unknown = ReplayHold::FloorUnknown { part: 5 };
+
+        let h = holds(&[10, 11, 12, 13], Some(12));
+        assert_eq!(h, HashMap::from([(12, in_window), (13, in_window)]));
+
+        // No floor reported, or one that left the stream: every extent is held.
+        for floor in [None, Some(99)] {
+            let h = holds(&[10, 11], floor);
+            assert_eq!(h, HashMap::from([(10, unknown), (11, unknown)]), "{floor:?}");
+        }
+
+        // A merged log lists a shared extent twice; its first occurrence counts.
+        let h = holds(&[10, 11, 12, 10, 13], Some(12));
+        assert_eq!(h, HashMap::from([(12, in_window), (13, in_window)]));
+        let h = holds(&[10, 12, 11, 12, 13], Some(12));
+        assert_eq!(h.get(&10), None);
+        assert_eq!(h.get(&11), Some(&in_window));
+
+        // Held by one partition is held, whatever another says.
+        let mut out = HashMap::new();
+        replay_holds_of_log(6, &[10, 11], None, &mut out);
+        replay_holds_of_log(5, &[10, 11, 12], Some(12), &mut out);
+        assert_eq!(out.get(&10), Some(&ReplayHold::FloorUnknown { part: 6 }));
+        assert_eq!(out.get(&12), Some(&in_window));
     }
 
     /// A sealed-empty extent still references its nodes, so its copies are

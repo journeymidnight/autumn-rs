@@ -796,6 +796,28 @@ state by `extent_facts` / `arbitrate` (`docs/extent_op_arbitration_design.md`
   the sealed-empty sweep (the tail), so refusing its rebuild leaves `remove`
   blocked on a fenced node forever
   (`a_sealed_empty_tail_is_rebuilt_off_a_fenced_node_so_it_can_be_removed`).
+- **A log extent in a replay window is never converted** (`ReplayHold`). A
+  partition open seals its log tail before replaying it, so a sealed log extent
+  can hold records no SST has yet; those have no other source, and a conversion
+  encodes from one replica, baking that replica's damage in (before the first
+  scrub the last partial 1 MiB block has no checksum to catch it). Each partition reports the log
+  extent at its replay floor (`PartitionLoad.replay_floor_extent`, the floor its
+  GC punches by; kept in `MetadataState::log_replay_floors`, in memory only,
+  cleared at replay). An extent whose first occurrence in a partition's log
+  stream is at or after that extent is refused ("in partition P's replay
+  window"); so is every extent of a log stream whose partition has reported no
+  floor this term, or whose reported floor left the stream ("has not
+  reported"). A report of 0 keeps the last floor: what lies before a floor
+  stays flushed, so a stale floor only refuses more. An extent shared by
+  several partitions must be clear of each. Rebuild and removal ignore the
+  hold. The map over all log streams is built once per `ArbiterView`, on its
+  first EC question. Costs: a flushed extent becomes convertible a GC tick plus
+  a load report later (~12 s), and an idle partition's last sealed log extent
+  (the checkpoint cursor sits on it) stays replicated until a write and a
+  flush move the cursor on. Tests: `extent_arbiter::tests`,
+  `force_ec_target_tests::a_log_extent_in_the_replay_window_is_not_converted`,
+  `tests/system_log_ec_replay_window.rs` (ablations red: no refusal in
+  `may_start`; a PS that reports no floor).
 - **EC ranks last**: it waits for every rebuild the extent is owed (a corrupt
   slot, a repair request, a replica on a `Fence` disk, a behind replica on a node
   that serves — caught up in place first) and for a replica on a `Suspend` node

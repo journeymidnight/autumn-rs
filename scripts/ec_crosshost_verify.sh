@@ -81,11 +81,15 @@ OP list-nodes 2>&1 | head -6
 echo "=== bootstrap RF1 + log-ec 2+1 ==="
 OP bootstrap --replication 1+0 --log-ec 2+1 > "$WD/bootstrap.log" 2>&1 \
   || { echo BOOTSTRAP-FAIL; cat "$WD/bootstrap.log"; exit 1; }
-"$BIN/autumn-ps" --psid 1 --port $PS --manager "[$L6]:$MGR" \
-  --listen "$L6" --advertise "[$L6]:$PS" --cluster-secret-file "$SECRET" > "$WD/ps.log" 2>&1 & PIDS+=($!)
-sleep 4
+start_ps() {
+  "$BIN/autumn-ps" --psid 1 --port $PS --manager "[$L6]:$MGR" \
+    --listen "$L6" --advertise "[$L6]:$PS" --cluster-secret-file "$SECRET" >> "$WD/ps.log" 2>&1 &
+  PS_PID=$!; PIDS+=($PS_PID)
+  sleep 4
+  for _ in $(seq 60); do OP info 2>/dev/null | grep -q 'slots  ready' && break; sleep 1; done
+}
 # namespace-create cuts at bench/, which needs the partition open on the PS.
-for _ in $(seq 60); do OP info 2>/dev/null | grep -q 'slots  ready' && break; sleep 1; done
+start_ps
 OP namespace-create --name bench >/dev/null 2>&1 || { echo NAMESPACE-FAIL; exit 1; }
 
 PID=$(OP --json info 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin)["partitions"][0]["part_id"])' 2>/dev/null)
@@ -100,9 +104,17 @@ for k in $(seq 1 8); do
 done
 sleep 1
 
-echo "=== split to seal the log tail ==="
-OP split "$PID" --at-raw-hex 80 --wait --timeout 60 2>&1 | tail -1
-sleep 2
+echo "=== restart the PS to seal the log tail, then flush past it ==="
+# A reopen seals the log tail. The sealed extent converts only once the
+# partition's replay floor is past it: one more put opens a new tail, the
+# compaction flushes, and the floor reaches the manager a GC tick and a load
+# report later.
+kill "$PS_PID" 2>/dev/null; wait "$PS_PID" 2>/dev/null
+start_ps
+"$BIN/autumn-client" --manager "[$L6]:$MGR" --namespace bench put "k9" "$WD/val.bin" \
+  > "$WD/put.log" 2>&1 || { echo "PUT k9 FAIL"; cat "$WD/put.log"; exit 1; }
+OP compact "$PID" --wait --timeout 60 2>&1 | tail -1
+sleep 20
 
 SEALED=$(OP --json info --part "$PID" 2>/dev/null | python3 -c '
 import sys,json

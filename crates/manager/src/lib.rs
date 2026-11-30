@@ -3352,6 +3352,7 @@ impl AutumnManager {
             // stale. The next heartbeat of each PS brings them back.
             s.ps_slot_caps.clear();
             s.ps_open_parts.clear();
+            s.log_replay_floors.clear();
             s.ps_metrics_addrs.clear();
             s.en_reports.clear();
             s.regions = decoded_regions;
@@ -4638,6 +4639,7 @@ impl AutumnManager {
 
         // Drop victim entries.
         state.partitions.remove(&victim_part_id);
+        state.log_replay_floors.remove(&victim_part_id);
         state.streams.remove(&victim_log_stream);
         state.streams.remove(&victim_row_stream);
         state.streams.remove(&victim_meta_stream);

@@ -127,7 +127,10 @@ When none is in flight, the first rule that applies may start:
    `Suspected` node's copy has been degraded past `repair_grace_secs`, or by an
    operator for any copy.
 5. **Catch up a Behind copy in place** (`re_avali`).
-6. **EC conversion**, when one is proposed or submitted (§5).
+6. **EC conversion**, when one is proposed or submitted (§5). Never for a log
+   extent at or after its partition's replay floor: its records may be in no
+   SST yet, so it keeps its full replicas. Each partition reports the floor in
+   its load report; with no report this term the partition's whole log is held.
 
 Rules 1–3 and 5 are mechanism: the recovery tick and the GC path act on them by
 themselves. Rules 4 and 6 act on a decision: a `Suspected` node may be back in a

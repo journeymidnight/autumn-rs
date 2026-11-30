@@ -67,7 +67,11 @@ pieces are computed over the bytes sent. Every other choice follows from that:
   copy (`release_rotted_ec_attempt`), so it is rebuilt before any conversion
   (`acquire_extent_inflight` refuses an extent with a corrupt-marked slot). A
   copy with no `.ck` is encoded unchecked: rot before the first scrub cannot be
-  told from content. Once a scrub finds rot the slot is dark, and no
+  told from content. For that reason a log extent whose records may be in no
+  SST yet is not converted at all: those records exist nowhere else, and as
+  replicas a replay can still pick a good copy by the record CRC (the manager
+  holds every log extent at or after the partition's replay floor back,
+  `ReplayHold` in `extent_arbiter.rs`). Once a scrub finds rot the slot is dark, and no
   repair reads a dark slot: a replica copy chooses sources by the corrupt
   bitmap, and an EC rebuild skips dark slots (`ec_rebuild_source_slots`) —
   Reed-Solomon would turn one wrong input into a wrong output for every byte

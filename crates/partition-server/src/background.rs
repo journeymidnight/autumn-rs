@@ -1233,6 +1233,10 @@ pub(crate) async fn background_maintenance_loop(
                 metrics
                     .open_tail_dead_bytes
                     .store(protected_dead, std::sync::atomic::Ordering::Relaxed);
+                metrics.replay_floor_extent.store(
+                    replay_floor_extent(&extent_ids, replay_floor_pos),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if extent_ids.len() < 2 {
                     // No sealed extents (only the open tail, or none) ⇒ sealed-only
                     // gc_debt is definitionally 0. Store it (don't leave the last
@@ -1769,6 +1773,10 @@ pub(crate) async fn background_maintenance_loop(
                     // in `discards` is the gc_debt basis below.
                     metrics.open_tail_dead_bytes.store(
                         split_at_replay_floor(&mut discards, &pos_by_eid, floor),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    metrics.replay_floor_extent.store(
+                        replay_floor_extent(&extent_ids, floor),
                         std::sync::atomic::Ordering::Relaxed,
                     );
                     // Always store gc_debt (0 when there is no sealed prefix) so a
@@ -3836,6 +3844,12 @@ pub(crate) fn effective_replay_floor(
     let (floor, pos_by_eid) = gc_replay_floor(extent_ids, sst_vp_heads);
     let floor = gc_floor_raise_to_durable_ckpt(floor, &pos_by_eid, durable_vp_eid);
     (floor, pos_by_eid)
+}
+
+/// The extent at the replay floor, what the load report carries so the manager
+/// converts no log extent at or after it to EC. 0 for an empty stream.
+pub(crate) fn replay_floor_extent(extent_ids: &[u64], floor: usize) -> u64 {
+    extent_ids.get(floor).copied().unwrap_or(0)
 }
 
 /// Keeps in `discards` only the extents strictly before the replay floor —

@@ -2,9 +2,10 @@
 //! must heal itself.
 //!
 //! `read_committed_bytes_from_extent` is the read a partition uses to replay its
-//! log stream at open, 64 MiB at a time, and a log stream's sealed extents are
-//! EC-encoded by default — so a replay meets EC-converted extents routinely, and
-//! most often on exactly the partitions that have been down longest.
+//! log stream at open, 64 MiB at a time. The manager converts no log extent in
+//! the replay window, but a replay that starts earlier (a checkpoint cursor that
+//! does not resolve) walks converted extents, and a cached layout can be older
+//! than a conversion.
 //!
 //! It used to recover from one failure class, `EversionStale`, and that is the
 //! one the node does not send here: `read_plan` tests `holds_payload` BEFORE

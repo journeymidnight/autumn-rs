@@ -5208,6 +5208,16 @@ impl AutumnManager {
                     .map(move |m| (l.part_id, m))
             })
             .collect();
+        {
+            // A report that does not know its floor yet (0) keeps the last one:
+            // what lies before a floor stays flushed.
+            let mut s = self.store.inner.borrow_mut();
+            for l in req.partitions.iter().filter(|l| l.replay_floor_extent != 0) {
+                if s.partitions.contains_key(&l.part_id) {
+                    s.log_replay_floors.insert(l.part_id, l.replay_floor_extent);
+                }
+            }
+        }
         let mut p = self.policy.borrow_mut();
         // The configured `window_buckets / bucket_sec` shape the history
         // window (`set_policy_config` reshapes it).
@@ -9412,8 +9422,8 @@ mod force_ec_target_tests {
             5,
             crate::persist::records::PartitionRecord {
                 part_id: 5,
-                log_stream: 100,
-                row_stream: 101,
+                log_stream: 101,
+                row_stream: 100,
                 meta_stream: 102,
                 rg: None,
             },
@@ -9422,12 +9432,61 @@ mod force_ec_target_tests {
         assert!(!waited);
         let resp = force(&m);
         assert_eq!(resp.code, CODE_PRECONDITION, "{}", resp.message);
-        assert!(resp.message.contains("partition 5"), "{}", resp.message);
+        assert!(resp.message.contains("partition 5, which is being split or merged"), "{}", resp.message);
         assert!(m.extent_inflight_payload_ec(7).is_none(), "no marker may be written");
 
         drop(hold);
         let resp = force(&m);
         assert_eq!(resp.code, CODE_OK, "{}", resp.message);
+    }
+
+    /// A log extent at or after its partition's replay floor may hold records
+    /// no SST has: it keeps its replicas. One before the floor converts.
+    #[test]
+    fn a_log_extent_in_the_replay_window_is_not_converted() {
+        let m = cluster();
+        {
+            let mut s = m.store.inner.borrow_mut();
+            s.streams.get_mut(&100).unwrap().extent_ids = vec![7, 8];
+            s.partitions.insert(
+                5,
+                crate::persist::records::PartitionRecord {
+                    part_id: 5,
+                    log_stream: 100,
+                    row_stream: 101,
+                    meta_stream: 102,
+                    rg: None,
+                },
+            );
+        }
+        let report = |floor: u64| {
+            let req = ReportPartitionLoadReq {
+                ps_id: 1,
+                partitions: vec![PartitionLoad {
+                    part_id: 5,
+                    replay_floor_extent: floor,
+                    ..Default::default()
+                }],
+            };
+            run(m.handle_report_partition_load(rkyv_encode(&req))).expect("report answers");
+        };
+        let refused = |why: &str| {
+            let resp = force(&m);
+            assert_eq!(resp.code, CODE_PRECONDITION, "{}", resp.message);
+            assert!(resp.message.contains(why), "{}", resp.message);
+            assert!(m.extent_inflight_payload_ec(7).is_none(), "no marker may be written");
+        };
+
+        refused("has not reported");
+        report(7);
+        refused("replay window");
+        // A report that does not know its floor changes nothing.
+        report(0);
+        refused("replay window");
+        report(8);
+        let resp = force(&m);
+        assert_eq!(resp.code, CODE_OK, "{}", resp.message);
+        assert!(m.extent_inflight_payload_ec(7).is_some());
     }
 
     #[test]
