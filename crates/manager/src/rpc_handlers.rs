@@ -978,7 +978,9 @@ impl AutumnManager {
         // Either darken these bits, or (already dark) record the reason for
         // these bits if it is missing.
         enum Reported {
-            Isolate(ExtentRecord, u32),
+            /// The isolated record, the slots cleared, and the record it was
+            /// decided on (the etcd compare).
+            Isolate(ExtentRecord, u32, Vec<u8>),
             AlreadyIsolated { unmarked: u32 },
         }
         let updated: Result<Reported, (u8, String)> = {
@@ -1068,7 +1070,7 @@ impl AutumnManager {
                     crate::extent_corrupt::IsolationOutcome::Isolate {
                         updated,
                         cleared_mask,
-                    } => Ok(Reported::Isolate(updated, cleared_mask)),
+                    } => Ok(Reported::Isolate(updated, cleared_mask, crate::persist::encode(ex))),
                     // Reported replicas are already dark: a retried report after
                     // the first isolation landed. They may be dark WITHOUT the
                     // reason recorded (isolated before isolation and mark shared
@@ -1096,8 +1098,8 @@ impl AutumnManager {
                 },
             }
         };
-        let (updated, cleared_bits) = match updated {
-            Ok(Reported::Isolate(u, bits)) => (u, bits),
+        let (updated, cleared_bits, baseline) = match updated {
+            Ok(Reported::Isolate(u, bits, baseline)) => (u, bits, baseline),
             // Idempotent success, distinguishable from a refusal — the PS
             // treats any non-OK as "do not trust" and would fail its open. A
             // mark that cannot be written is the one non-OK here: the PS
@@ -1121,27 +1123,15 @@ impl AutumnManager {
                 return Ok(rkyv_encode(&ReportCorruptReplicaResp { code, message }))
             }
         };
-        // etcd-first: persist the avali change before touching in-memory.
-        // NOTE (deferred per manager CLAUDE.md note 33): this is a
-        // blind put on extents/<id>, not a value-CAS, so a concurrent extent-
-        // state mutator (recovery/EC/seal/split) landing during this await can
-        // be rolled back in etcd by our stale clone. A5 is in the SAME deferred
-        // class as apply_recovery_done / apply_ec_conversion_done / split-seal
-        // — all blind-put + verify-at-apply (the pattern
-        // below), accepting the etcd-RTT residual that note 33's reproduce-first
-        // investigation found "not reproducible and structurally near-precluded"
-        // (recovery/EC serialize per extent via the inflight ledger; a report only
-        // fires on actual bit-rot: a partition open, an SST block read, or a GC
-        // scan of a shared log extent). The generalized
-        // put_delete_txn_cas is kept ready to apply here IF an extent-state
-        // clobber is ever actually reproduced — do NOT add it speculatively.
-        //
-        // The isolation and WHY these slots went dark land together. A clear
-        // `avali` bit alone reads as "behind", which the dispatch loop heals
-        // in place with re_avali — a length comparison a full-length rotted
-        // replica passes.
+        // etcd-first, compared against the record the decision was made on:
+        // a split, punch, recovery or conversion that wrote the record since
+        // makes this a Precondition, and the reporter reports again on fresh
+        // state. The isolation and WHY these slots went dark land together. A
+        // clear `avali` bit alone reads as "behind", which the dispatch loop
+        // heals in place with re_avali — a length comparison a full-length
+        // rotted replica passes.
         let marked = match self
-            .persist_isolation_with_mark(&updated, cleared_bits)
+            .persist_isolation_with_mark(&updated, cleared_bits, baseline)
             .await
         {
             Ok(marked) => marked,
@@ -1152,27 +1142,25 @@ impl AutumnManager {
                 }));
             }
         };
-        // Verify-at-apply (the same pattern): a concurrent mutator
-        // (recovery_done / ec_convert_done / seal / split) could have bumped
-        // this extent's eversion during the persist await. We snapshotted the
-        // pre-bump baseline as `req.eversion`; if the live extent no longer
-        // matches it, another op ran — do NOT stomp it with our stale clone.
-        // Refuse (the orphan etcd revision is benign: failover replay reads the
-        // latest per key, and the PS retry re-detects + re-reports).
+        // Memory takes the record only where it is still the one decided on.
+        // The etcd compare makes a change since then fail the write above,
+        // so this refuses only what memory and etcd disagree on.
         {
             let mut s = self.store.inner.borrow_mut();
             match s.extents.get(&updated.extent_id) {
-                Some(live) if live.eversion != req.eversion => {
+                Some(live) if live.eversion == req.eversion => {}
+                live => {
                     return Ok(rkyv_encode(&ReportCorruptReplicaResp {
                         code: CODE_PRECONDITION,
                         message: format!(
-                            "extent {} eversion changed during isolation ({} != snapshot {}); \
+                            "extent {} changed during isolation ({}; snapshot eversion {}); \
                              concurrent op — PS should retry",
-                            updated.extent_id, live.eversion, req.eversion
+                            updated.extent_id,
+                            live.map_or("deleted".to_string(), |l| format!("eversion {}", l.eversion)),
+                            req.eversion
                         ),
                     }));
                 }
-                _ => {}
             }
             s.extents.insert(updated.extent_id, updated.clone());
             // OR, not overwrite: a concurrent report of another slot may
@@ -2672,8 +2660,10 @@ impl AutumnManager {
         };
 
         // capture the tail's eversion BEFORE any mutation so the
-        // verify-at-apply block below can detect concurrent bumps.
+        // verify-at-apply block below can detect concurrent bumps, and the
+        // record itself for the etcd compare of its re-seal.
         let expected_eversion = tail.eversion;
+        let tail_baseline = crate::persist::encode(&tail);
 
         // Seal old extent.
         //
@@ -3026,7 +3016,7 @@ impl AutumnManager {
         // untouched so a concurrent Recovery's `replicates` / `eversion`
         // writeback (which can land during the mirror RTT) is never
         // clobbered by our stale early snapshot.
-        let sealed_old = if already_sealed { None } else { Some(&tail) };
+        let sealed_old = if already_sealed { None } else { Some((&tail, tail_baseline)) };
         if let Err(err) = self
             .mirror_stream_alloc_extent(
                 &stream_after,
@@ -4292,6 +4282,8 @@ impl AutumnManager {
             cmp.extend(sources.owners.iter().map(|(key, epoch)| {
                 autumn_etcd::Cmp::mod_revision(format!("ownerLocks/{key}"), *epoch)
             }));
+            // The new tail: no record was ever written under its id.
+            cmp.push(Self::extent_absent(p1.new_tail_id));
             etcd.put_delete_txn_compare(kvs, deletes, cmp)
                 .await
                 .map_err(|e| Self::err_to_status(&e))?;

@@ -1125,7 +1125,9 @@ the key alongside `extentLayout/`. **Without the mark the dark slot reads as
 BEHIND**, and the dispatch loop's in-place catch-up (`re_avali`, a length
 check the rotted copy passes) would put it back in service. So the isolation
 and its mark are written in ONE etcd transaction
-(`persist_isolation_with_mark`), on both the RPC and the scrub path, and a
+(`persist_isolation_with_mark`, compared against the record the isolation was
+decided on, see "Every write of `extents/<id>` compares"), on both the RPC and
+the scrub path, and a
 repeated report of an already-dark slot records a missing mark on both paths
 too (a slot isolated before the two shared a transaction). Sibling key rather than a `persist::ExtentRecord` field
 for the same reason as `extentLayout` — widening the persisted `extents/<id>`
@@ -1691,10 +1693,30 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   itself — CoW, no Phase-1.5 alloc). Split-source *membership* is
   intentionally NOT CAS'd: the source is `frozen_for_split` + holds gc/compact gates,
   and every extent's `refs` write is CAS'd. Merge CAS's all six source streams: its
-  freeze can be undone under it (see Merge). STILL DEFERRED (reproduce-first, not reproduced): the
-  eversion/replicates/avali writes on the stream-layer appliers
-  (`apply_ec_conversion_done`, `apply_recovery_done`, split's source-tail eversion
-  bump) — protected today by await-adjacency, the ledger, and before-await verify.
+  freeze can be undone under it (see Merge).
+- **Every write of `extents/<id>` compares.** A writer rewrites the whole record,
+  so one that does not compare undoes whatever committed between its read and its
+  write. The compare is the record the write was decided on, or, for a new
+  extent, that no record exists under its id (`extent_absent`; ids are never
+  reused:
+  `create_stream`, an allocation's new tail, a merge's new tail). Writers:
+  punch / truncate / split / merge (above), the open's `seal_tail`, the recovery
+  and EC commits (`inflight_commit`), `mark_extent_available`, the delete retry,
+  the isolation of a corrupt replica (`persist_isolation_with_mark`, both the
+  PS report and the scrub), and an allocation's re-seal of the old tail. (The
+  split compares every extent it writes; one missing from memory fails
+  `compute_duplicate_stream` before, with no await in between.) The last two
+  did not compare, and a held write was replayed over a split's
+  added reference (`refs` 1 with two streams holding the extent: the first
+  partition to drop its reference deleted the extent under the other — after
+  the next leader's replay for the isolation, at once for the allocation, whose
+  apply wrote the stale tail into memory too), and the isolation brought a
+  punched extent back. A failed compare is a Precondition: the PS reports
+  again, a scrub finding is checked again, and the stream client retries the
+  allocation (a transient conflict, `retry_manager_call`), which then finds
+  the tail sealed.
+  `tests/extent_record_races_etcd.rs` (real etcd, the write held by
+  `FENCED_TXN_TEST_HOLD_*`; each case red without its compare).
 
 ## Background-loop resilience
 

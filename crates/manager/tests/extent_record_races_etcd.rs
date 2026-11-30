@@ -1,0 +1,336 @@
+//! Every write of an `extents/<id>` record rewrites the whole record. One
+//! writer's etcd write is held in flight (`FENCED_TXN_TEST_HOLD_*`) while
+//! another writer of that record commits; released, it must not undo that
+//! writer.
+//!
+//! - Isolating a corrupt replica while a split adds a reference to the extent.
+//!   Overwritten with the isolation's older copy, etcd says one reference
+//!   while two streams hold the extent; the next leader replays that, and the
+//!   first partition to drop its reference deletes the extent under the other.
+//! - Isolating a corrupt replica while a punch drops the last reference and
+//!   deletes the record. Written back, the extent exists again with no stream
+//!   holding it.
+//! - An allocation sealing the stream's open tail while a split seals it and
+//!   adds a reference: the same lost reference, from the allocation.
+//!
+//! Spawns `etcd` from `$PATH`.
+
+mod support;
+
+use std::net::SocketAddr;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use autumn_manager::{
+    AutumnManager, FENCED_TXN_TEST_HOLD_ARMED as ARMED, FENCED_TXN_TEST_HOLD_PREFIX as PREFIX,
+    FENCED_TXN_TEST_PARKED as PARKED,
+};
+use autumn_rpc::client::RpcClient;
+use autumn_rpc::manager_rpc::*;
+use autumn_rpc::version_hello::Role;
+
+use support::*;
+
+const PART: u64 = 27001;
+
+/// The txn failpoint is process-wide.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    ARMED.store(false, Ordering::Relaxed);
+    PREFIX.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    g
+}
+
+/// An etcd-backed manager on its own thread; it stops (its leader lease
+/// with it) when the flag is set.
+fn start_etcd_manager(addr: SocketAddr, etcd: String) -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_t = stop.clone();
+    std::thread::spawn(move || {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let m = AutumnManager::new_with_etcd(vec![etcd], manager_identity()).await.expect("manager");
+            compio::runtime::spawn(async move {
+                if let Err(e) = m.serve(addr).await {
+                    eprintln!("manager serve: {e:#}");
+                }
+            })
+            .detach();
+            while !stop_t.load(Ordering::Acquire) {
+                compio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+    });
+    wait_accepting(addr, "manager");
+    stop
+}
+
+/// An admin connection to `addr` once it answers as the leader.
+async fn leader(addr: SocketAddr) -> Rc<RpcClient> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(mgr) = RpcClient::connect_as(addr, Role::Admin, None).await {
+            if let Ok(resp) = mgr.call(MSG_GET_CLUSTER_OVERVIEW, bytes::Bytes::new()).await {
+                if rkyv_decode::<GetClusterOverviewResp>(&resp).is_ok_and(|o| o.code == CODE_OK) {
+                    return mgr;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "manager at {addr} never led");
+        compio::time::sleep(Duration::from_millis(300)).await;
+    }
+}
+
+async fn acquire(mgr: &RpcClient, key: &str) -> i64 {
+    let resp = mgr
+        .call(MSG_ACQUIRE_OWNER_LOCK, rkyv_encode(&AcquireOwnerLockReq { owner_key: key.to_string() }))
+        .await
+        .expect("acquire owner lock");
+    let r: AcquireOwnerLockResp = rkyv_decode(&resp).expect("decode");
+    assert_eq!(r.code, CODE_OK, "acquire {key}: {}", r.message);
+    r.owner_epoch
+}
+
+async fn extent(mgr: &RpcClient, extent_id: u64) -> Option<MgrExtentInfo> {
+    let resp = mgr.call(MSG_EXTENT_INFO, rkyv_encode(&ExtentInfoReq { extent_id })).await.expect("extent_info");
+    rkyv_decode::<ExtentInfoResp>(&resp).expect("decode").extent
+}
+
+async fn streams_holding(mgr: &RpcClient, extent_id: u64) -> usize {
+    let resp = mgr.call(MSG_STREAM_INFO, rkyv_encode(&StreamInfoReq { stream_ids: vec![] })).await.expect("stream_info");
+    let r: StreamInfoResp = rkyv_decode(&resp).expect("decode");
+    r.streams.iter().filter(|(_, s)| s.extent_ids.contains(&extent_id)).count()
+}
+
+/// Two managers on one etcd (the first leads), three extent nodes, and a
+/// partition whose log stream's first extent `E` is sealed with every replica
+/// lit. Returns the leader's address and stop flag, the standby's address, the
+/// log stream, `E`, the owner key and its epoch.
+struct Cluster {
+    _etcd: EtcdGuard,
+    mgr1: SocketAddr,
+    stop1: Arc<AtomicBool>,
+    mgr2: SocketAddr,
+    log: u64,
+    extent: u64,
+    key: String,
+    epoch: i64,
+    _dirs: Vec<tempfile::TempDir>,
+}
+
+async fn cluster() -> Cluster {
+    cluster_with(true).await
+}
+
+/// `cluster`; with `seal` false the log stream's extent stays its open tail.
+async fn cluster_with(seal: bool) -> Cluster {
+    let (etcd_guard, etcd) = start_etcd().await;
+    let mgr1 = pick_addr();
+    let stop1 = start_etcd_manager(mgr1, etcd.clone());
+    let mgr = leader(mgr1).await;
+    let mgr2 = pick_addr();
+    let _stop2 = start_etcd_manager(mgr2, etcd.clone());
+
+    let mut dirs = Vec::new();
+    for i in 0..3 {
+        let addr = pick_addr();
+        let dir = tempfile::tempdir().unwrap();
+        let disk = format_node(mgr1, addr, &format!("isolation-race-{i}"));
+        start_extent_node_with_manager(addr, dir.path().to_path_buf(), disk, mgr1);
+        register_node(&mgr, &addr.to_string(), &format!("isolation-race-{i}")).await;
+        dirs.push(dir);
+    }
+    let (log, row, meta) = (create_stream(&mgr, 3).await, create_stream(&mgr, 3).await, create_stream(&mgr, 3).await);
+    upsert_partition(&mgr, PART, log, row, meta, b"a", b"z").await;
+    let key = format!("partition/{PART}");
+    let epoch = acquire(&mgr, &key).await;
+
+    let resp = mgr.call(MSG_STREAM_INFO, rkyv_encode(&StreamInfoReq { stream_ids: vec![log] })).await.expect("stream_info");
+    let info: StreamInfoResp = rkyv_decode(&resp).expect("decode");
+    let extent_id = info.streams[0].1.extent_ids[0];
+    if seal {
+        let req = CheckCommitLengthReq { stream_id: log, owner_key: key.clone(), owner_epoch: epoch };
+        let resp = mgr.call(MSG_SEAL_TAIL, rkyv_encode(&req)).await.expect("seal tail");
+        let sealed: CheckCommitLengthResp = rkyv_decode(&resp).expect("decode");
+        assert_eq!(sealed.code, CODE_OK, "seal tail: {}", sealed.message);
+        let ex = extent(&mgr, extent_id).await.expect("extent");
+        assert!(ex.sealed && ex.avali == 0b111 && ex.refs == 1, "non-vacuity: sealed, every replica lit, one reference: {ex:?}");
+    }
+
+    Cluster { _etcd: etcd_guard, mgr1, stop1, mgr2, log, extent: extent_id, key, epoch, _dirs: dirs }
+}
+
+/// Arms the hold for the next etcd write of `extent`'s record.
+fn hold_next_write_of(extent: u64) -> u64 {
+    *PREFIX.lock().unwrap() = format!("extents/{extent}");
+    let before = PARKED.load(Ordering::Relaxed);
+    ARMED.store(true, Ordering::Relaxed);
+    before
+}
+
+async fn wait_parked(before: u64, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while PARKED.load(Ordering::Relaxed) == before {
+        assert!(Instant::now() < deadline, "{what}: the write never reached the hold");
+        compio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn split_req(c: &Cluster) -> MultiModifySplitReq {
+    MultiModifySplitReq {
+        part_id: PART,
+        owner_key: c.key.clone(),
+        owner_epoch: c.epoch,
+        mid_key: b"m".to_vec(),
+        log_stream_sealed_length: 0,
+        row_stream_sealed_length: 0,
+        meta_stream_sealed_length: 0,
+        log_tail_extent_id: 0,
+        row_tail_extent_id: 0,
+        meta_tail_extent_id: 0,
+        op_id: 0,
+    }
+}
+
+/// Sends the corrupt-replica report for one replica of the extent and returns
+/// once its etcd write is parked, before it is sent.
+async fn park_isolation(c: &Cluster) -> compio::runtime::JoinHandle<ReportCorruptReplicaResp> {
+    let mgr = leader(c.mgr1).await;
+    let ex = extent(&mgr, c.extent).await.expect("extent");
+    let req = ReportCorruptReplicaReq {
+        partition_id: PART,
+        owner_epoch: c.epoch,
+        stream_id: c.log,
+        extent_id: c.extent,
+        eversion: ex.eversion,
+        corrupt_node_ids: vec![ex.replicates[0]],
+    };
+    let before = hold_next_write_of(c.extent);
+    let peer = RpcClient::connect_as(c.mgr1, Role::Peer, None).await.expect("peer connection");
+    let report = compio::runtime::spawn(async move {
+        let resp = peer.call(MSG_REPORT_CORRUPT_REPLICA, rkyv_encode(&req)).await.expect("report");
+        rkyv_decode::<ReportCorruptReplicaResp>(&resp).expect("decode")
+    });
+    wait_parked(before, "the isolation").await;
+    report
+}
+
+/// The first manager stops; what the second one replays from etcd.
+async fn after_failover(c: &Cluster) -> Rc<RpcClient> {
+    c.stop1.store(true, Ordering::Release);
+    leader(c.mgr2).await
+}
+
+#[test]
+fn a_late_isolation_does_not_undo_a_splits_reference() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        let report = park_isolation(&c).await;
+
+        let r: CodeResp = rkyv_decode(&mgr.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&split_req(&c))).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "split: {}", r.message);
+        let live = extent(&mgr, c.extent).await.expect("extent");
+        assert_eq!((live.refs, streams_holding(&mgr, c.extent).await), (2, 2), "non-vacuity: the split shares the extent");
+
+        ARMED.store(false, Ordering::Relaxed);
+        let answered = report.await.expect("report task");
+        assert_eq!(answered.code, CODE_PRECONDITION, "the held isolation is refused: {}", answered.message);
+        let live = extent(&mgr, c.extent).await.expect("extent");
+        assert_eq!(live.refs, 2, "the leader's own view");
+
+        let mgr2 = after_failover(&c).await;
+        let replayed = extent(&mgr2, c.extent).await.expect("extent after failover");
+        assert_eq!(
+            (replayed.refs, streams_holding(&mgr2, c.extent).await),
+            (2, 2),
+            "etcd lost the split's reference: {replayed:?}"
+        );
+    });
+}
+
+#[test]
+fn a_late_isolation_does_not_bring_back_a_deleted_extent() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        // A new tail, so the sealed extent can be punched out of the stream.
+        let alloc = StreamAllocExtentReq {
+            stream_id: c.log,
+            owner_key: c.key.clone(),
+            owner_epoch: c.epoch,
+            seal_commit: None,
+            exclude_node_ids: vec![],
+            seal_extent_id: 0,
+        };
+        let r: StreamAllocExtentResp = rkyv_decode(&mgr.call(MSG_STREAM_ALLOC_EXTENT, rkyv_encode(&alloc)).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "alloc: {}", r.message);
+
+        let report = park_isolation(&c).await;
+        let punch = PunchHolesReq { stream_id: c.log, owner_key: c.key.clone(), owner_epoch: c.epoch, extent_ids: vec![c.extent] };
+        let r: PunchHolesResp = rkyv_decode(&mgr.call(MSG_STREAM_PUNCH_HOLES, rkyv_encode(&punch)).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "punch: {}", r.message);
+        assert!(extent(&mgr, c.extent).await.is_none(), "non-vacuity: the last reference is gone and the extent with it");
+
+        ARMED.store(false, Ordering::Relaxed);
+        let answered = report.await.expect("report task");
+        assert_eq!(answered.code, CODE_PRECONDITION, "the held isolation is refused: {}", answered.message);
+        assert!(extent(&mgr, c.extent).await.is_none(), "the leader has the deleted extent again");
+
+        let mgr2 = after_failover(&c).await;
+        assert!(extent(&mgr2, c.extent).await.is_none(), "etcd has the deleted extent again");
+        assert_eq!(streams_holding(&mgr2, c.extent).await, 0);
+    });
+}
+
+#[test]
+fn a_late_tail_seal_does_not_undo_a_splits_reference() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster_with(false).await;
+        let mgr = leader(c.mgr1).await;
+        let ex = extent(&mgr, c.extent).await.expect("extent");
+        assert!(!ex.sealed && ex.refs == 1, "non-vacuity: the stream's open tail, one reference: {ex:?}");
+
+        // The writer rolls its tail at its commit (0): the allocation seals
+        // the tail and writes it back, held before it is sent.
+        let before = hold_next_write_of(c.extent);
+        let alloc = StreamAllocExtentReq {
+            stream_id: c.log,
+            owner_key: c.key.clone(),
+            owner_epoch: c.epoch,
+            seal_commit: Some(0),
+            exclude_node_ids: vec![],
+            seal_extent_id: c.extent,
+        };
+        let a = mgr.clone();
+        let alloc = compio::runtime::spawn(async move {
+            let resp = a.call(MSG_STREAM_ALLOC_EXTENT, rkyv_encode(&alloc)).await.expect("alloc");
+            rkyv_decode::<StreamAllocExtentResp>(&resp).expect("decode")
+        });
+        wait_parked(before, "the allocation").await;
+
+        let r: CodeResp = rkyv_decode(&mgr.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&split_req(&c))).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "split: {}", r.message);
+        assert_eq!(extent(&mgr, c.extent).await.expect("extent").refs, 2, "non-vacuity: the split shares the tail");
+
+        ARMED.store(false, Ordering::Relaxed);
+        let answered = alloc.await.expect("alloc task");
+        assert_eq!(answered.code, CODE_PRECONDITION, "the held allocation is refused: {}", answered.message);
+        let live = extent(&mgr, c.extent).await.expect("extent");
+        assert_eq!((live.refs, streams_holding(&mgr, c.extent).await), (2, 2), "the leader's own view");
+
+        let mgr2 = after_failover(&c).await;
+        let replayed = extent(&mgr2, c.extent).await.expect("extent after failover");
+        assert_eq!(
+            (replayed.refs, streams_holding(&mgr2, c.extent).await),
+            (2, 2),
+            "etcd lost the split's reference: {replayed:?}"
+        );
+    });
+}

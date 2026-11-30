@@ -244,6 +244,12 @@ impl AutumnManager {
     /// return the merged bitmap for the caller to install alongside the
     /// extent once its verify-at-apply passes.
     ///
+    /// The record is written only if etcd still holds `baseline`, the record
+    /// the isolation was decided on. Every writer of `extents/<id>` compares
+    /// so: a whole record written over a split's added reference, or over a
+    /// punch's delete, lost the reference (the extent deleted under the other
+    /// partition after the next leader's replay) or brought the extent back.
+    ///
     /// Two writes left a window — the isolation landed, the mark did not —
     /// where a slot was dark with nothing saying why. The dispatch loop reads
     /// an unmarked dark slot as BEHIND and catches it up in place with
@@ -253,21 +259,21 @@ impl AutumnManager {
         &self,
         updated: &ExtentRecord,
         cleared_mask: u32,
+        baseline: Vec<u8>,
     ) -> Result<u32, AppError> {
         let merged = self.corrupt_slots_of(updated.extent_id) | cleared_mask;
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(
+            let key = format!("extents/{}", updated.extent_id);
+            etcd.put_delete_txn_cas(
                 vec![
-                    (
-                        format!("extents/{}", updated.extent_id),
-                        crate::persist::encode(updated),
-                    ),
+                    (key.clone(), crate::persist::encode(updated)),
                     (
                         extent_corrupt_key(updated.extent_id),
                         merged.to_le_bytes().to_vec(),
                     ),
                 ],
                 vec![],
+                vec![(key, baseline)],
             )
             .await?;
         }

@@ -2693,7 +2693,7 @@ impl crate::AutumnManager {
                      so recovery rebuilds it"
                 );
                 let marked = match self
-                    .persist_isolation_with_mark(&updated, cleared_mask)
+                    .persist_isolation_with_mark(&updated, cleared_mask, crate::persist::encode(&ex))
                     .await
                 {
                     Ok(marked) => marked,

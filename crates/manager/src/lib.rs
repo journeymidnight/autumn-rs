@@ -5128,9 +5128,18 @@ impl AutumnManager {
                 Self::persist_kv_entry("streams", stream.stream_id, stream),
                 Self::persist_kv_entry("extents", extent.extent_id, extent),
             ];
-            etcd.put_msgs_txn(kvs).await?;
+            let cmp = vec![Self::extent_absent(extent.extent_id)];
+            etcd.put_delete_txn_compare(kvs, vec![], cmp).await?;
         }
         Ok(())
+    }
+
+    /// The compare for writing a new extent's record: no record exists under
+    /// its id (ids come from `alloc_ids` and are never reused). Every write of
+    /// `extents/<id>` compares — against the record it was decided on, or this
+    /// for a new one.
+    pub(crate) fn extent_absent(extent_id: u64) -> autumn_etcd::proto::Compare {
+        autumn_etcd::Cmp::create_revision(format!("extents/{extent_id}"), 0)
     }
 
     /// `sealed_old` is `Some` only when this alloc actually re-sealed the old
@@ -5142,7 +5151,8 @@ impl AutumnManager {
     async fn mirror_stream_alloc_extent(
         &self,
         stream: &StreamRecord,
-        sealed_old: Option<&ExtentRecord>,
+        // The re-sealed tail, and the record its seal was decided on.
+        sealed_old: Option<(&ExtentRecord, Vec<u8>)>,
         new_extent: &ExtentRecord,
         // `Some(bytes)` = value-CAS the `streams/<id>` write against the
         // membership baseline the handler read. If a concurrent punch_holes /
@@ -5157,11 +5167,18 @@ impl AutumnManager {
     ) -> Result<(), AppError> {
         if let Some(etcd) = &self.etcd {
             let mut kvs = vec![Self::persist_kv_entry("streams", stream.stream_id, stream)];
-            if let Some(sealed_old) = sealed_old {
+            let mut extent_cmp = vec![Self::extent_absent(new_extent.extent_id)];
+            if let Some((sealed_old, baseline)) = sealed_old {
                 kvs.push(Self::persist_kv_entry(
                     "extents",
                     sealed_old.extent_id,
                     sealed_old,
+                ));
+                // A split sealing the same tail adds a reference to it; the
+                // tail written over that lost it.
+                extent_cmp.push(autumn_etcd::Cmp::value(
+                    format!("extents/{}", sealed_old.extent_id),
+                    baseline,
                 ));
             }
             kvs.push(Self::persist_kv_entry(
@@ -5178,6 +5195,7 @@ impl AutumnManager {
             cmp.extend(owner.map(|(key, epoch)| {
                 autumn_etcd::Cmp::mod_revision(format!("ownerLocks/{key}"), epoch)
             }));
+            cmp.extend(extent_cmp);
             etcd.put_delete_txn_compare(kvs, vec![], cmp).await?;
         }
         Ok(())
