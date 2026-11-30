@@ -2218,8 +2218,8 @@ first, and replay skips records at or below the loaded tables' max seq.
        d. cur += chunk.len()
   2. the whole extent was scanned (`scanned == sealed_length`); a carry left at
      the end is a torn tail (see "WAL-FAILSTOP") and is logged, a damaged
-     record aborted the scan above; the last batch is sent and every
-     relocation answered
+     record was read from another copy or aborted the scan above; the last
+     batch is sent and every relocation answered
   3. punch_holes([eid]) on log_stream → manager decrements refs; extent physically
      freed when refs → 0 across all CoW-shared streams
 ```
@@ -3705,9 +3705,9 @@ outcomes:
 - **Damage** (`Corrupt`): a first byte that is not `0xff` (there is no other
   record form), a whole record failing its CRC — the last record of the extent
   included — or two lengths that disagree with no CRC match under the payload
-  header's. `decode_records_chunk` returns `Err`; replay goes to self-heal
-  (another replica) and fails the open when no copy is clean; `process_gc_chunk`
-  refuses to punch past it.
+  header's. `decode_records_chunk` returns `Err`; replay and GC read the window
+  from another copy (below), and with no clean copy the open fails and GC keeps
+  the extent.
 
 `Incomplete` with `more > 0` means "wait for bytes". A length is waited for
 only when it could give a record: inside the extent and at most
@@ -3724,6 +3724,47 @@ are both damaged into agreeing on one length that reaches past the extent's end
 (and is at most `MAX_PAYLOAD`). It reads as a torn tail wherever it is, so that
 record and every record after it in the extent are dropped (replay) or punched
 (GC). Agreeing on any other length is damage.
+
+**Damage is read from another copy** (`heal_log_window`, the one path for replay
+and GC). `StreamClient::read_range_copies` gives every independent copy of the
+window: one per lit replica, or for an EC extent one reconstruction per data
+shard the window covers with that shard left out. The first copy that decodes
+is used; a replica whose copy does not, or that answered short, is named
+corrupt (only while the extent is sealed); an EC culprit is only logged: a
+scrub isolates the shard when its checksums predate the damage, otherwise the
+shard stays in service until its node is fenced and the shard rebuilt (stream
+CLAUDE.md note 33) — the partition serves meanwhile, so "isolated before
+serving" holds for replicas, not for an EC shard.
+- Replay (`self_heal_replay_chunk`): the whole chunk window; the named replicas
+  are reported and isolated before the partition serves (A5). An open tail is
+  sealed and rolled first (A4).
+- GC (`run_gc` → `gc_window_from_another_copy`): from the damaged record to the
+  end of the buffer, then the scan goes on over the clean copy's bytes. The
+  named replicas are reported right before the punch, only when the extent
+  is shared (`refs > 1`) and its layout is still the one they were read under:
+  the manager takes a report only for an extent still on the reporter's stream,
+  and an extent the punch frees needs no rebuild. If the recovery tick takes
+  the rebuild's marker before the punch lands, the punch is refused and the
+  next GC pass scans the extent again. No copy decodes → `WAL-FAILSTOP … no
+  copy decodes it (tried […]) — keeping the extent`.
+- A copy is taken when its window decodes with no damaged record (a record it
+  is still waiting bytes for is the next window's to judge). Rot in different
+  records of one window on every replica is therefore not healed, though each
+  record has a good copy somewhere.
+- The heal runs on the partition's thread and holds one window per copy; it is
+  the failure path only.
+
+Tests: `crates/manager/tests/system_log_damaged_record.rs` — the replica a
+replay reads first rotted mid-log: the partition serves every key and exactly
+that replica is dark; an EC log extent with a rotted data shard (its sidecar
+gone) is reclaimed by GC; a replicated extent shared by a split's children, the
+replica GC reads first rotted: the left child drops it and that replica is
+isolated. `system_gc_damaged_record_relocation.rs`: live large values before
+and after a damaged record that sits behind a carry (512-byte GC chunks) are
+relocated and read back after the extent is freed. (The first-read replica is computed in the test from the client's
+rotation; the isolation asserts fail if that rotation changes.) Ablations red:
+GC giving up at the damaged record, GC not reporting, replay finding no copy,
+replay not naming the replica. `select_clean_replica_chunk` unit test.
 
 Tests: `wal_record::tests` (every proper prefix is a torn tail, a whole damaged
 record is not, repair larger and smaller, no wait past the extent or above the

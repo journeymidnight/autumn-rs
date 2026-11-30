@@ -2118,12 +2118,22 @@ What a log extent's bytes are decides what happens, on whatever copy answers
   can, when the block's checksum was recorded before the damage) and the
   replica is rebuilt.
 - **Anything else that does not decode** — a whole record failing its CRC, the
-  last record of the extent included — is damage. The open reads the other
-  replicas and reports the bad one; with no clean copy answering it fails
-  (`WAL-FAILSTOP: …`) and keeps retrying, so bringing another replica back is
-  enough. GC refuses the extent the same way.
+  last record of the extent included — is damage. The open reads the window
+  from the other copies (each lit replica; on an EC extent, a reconstruction
+  with each data shard left out) and has the bad replica isolated before it
+  serves (`WAL self-heal: isolated corrupt log_stream replica(s)`); with no
+  clean copy answering it fails (`WAL-FAILSTOP: …`) and keeps retrying, so
+  bringing another replica back is enough. GC does the same (`GC: damaged
+  record on the copy read; scanning another copy from there`), reports the bad
+  replica when another partition shares the extent, and with no clean copy
+  keeps the extent (`… no copy decodes it (tried […]) — keeping the extent`).
+  An EC shard found this way is only named in the log (`… decodes only with
+  this EC shard left out`) and stays in service. `autumn-op scrub <EXTENT>`
+  isolates it when the shard's checksums were recorded before the damage; if
+  the scrub reports it clean, fence that shard's node to have the shard
+  rebuilt from the others.
 
-Automated: `cargo test -p autumn-manager --test system_wal_torn_tail`.
+Automated: `cargo test -p autumn-manager --test system_wal_torn_tail --test system_log_damaged_record`.
 
 Unattended, the same thing happens through `auto-policy start gc-only`: the
 advisory needs the debt sustained over 5 buckets (~5 min at the

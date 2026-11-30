@@ -1127,8 +1127,9 @@ impl AutumnManager {
         // — all blind-put + verify-at-apply (the pattern
         // below), accepting the etcd-RTT residual that note 33's reproduce-first
         // investigation found "not reproducible and structurally near-precluded"
-        // (recovery/EC serialize per extent via the inflight ledger; A5 only fires
-        // on actual bit-rot during a partition open). The generalized
+        // (recovery/EC serialize per extent via the inflight ledger; a report only
+        // fires on actual bit-rot: a partition open, an SST block read, or a GC
+        // scan of a shared log extent). The generalized
         // put_delete_txn_cas is kept ready to apply here IF an extent-state
         // clobber is ever actually reproduced — do NOT add it speculatively.
         //

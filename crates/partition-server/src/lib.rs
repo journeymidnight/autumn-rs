@@ -34,7 +34,7 @@ use autumn_rpc::{Frame, FrameDecoder, HandlerResult, StatusCode};
 #[cfg(test)]
 #[path = "../../rpc/tests/support/protocol.rs"]
 mod test_protocol;
-use autumn_stream::{ConnPool, StreamClient};
+use autumn_stream::{ConnPool, CopySource, StreamClient};
 use bytes::Bytes;
 use compio::io::AsyncWriteExt;
 // `AsyncRead` is only needed in scope for `.read()` in the #[cfg(test)] code;
@@ -9367,32 +9367,29 @@ fn enqueue_delete(
 
 /// WAL self-heal A3: a replay chunk `[buf_base, buf_base+want)` of `eid` failed
 /// to decode (a damaged record) or came back short; `more` committed bytes of
-/// the extent follow it. Re-read the SAME committed window from EVERY replica of the SEALED
-/// REPLICATED extent and return the first that decodes clean, recording every
-/// replica whose copy is corrupt into `corrupt_acc` (design I7 source
-/// attribution → A5 isolation).
+/// the extent follow it. Re-read the SAME committed window from every
+/// independent copy of the SEALED extent (`heal_log_window`) and return the
+/// first that decodes clean, recording every replica whose copy is corrupt into
+/// `corrupt_acc` (design I7 source attribution → A5 isolation).
 ///
 /// Returns:
-/// - `Ok(Some((records, consumed, healed_buf)))`: a clean replica was found;
-///   `corrupt_acc` now holds the bad node ids. `healed_buf` is that replica's
+/// - `Ok(Some((records, consumed, healed_buf)))`: a clean copy was found;
+///   `corrupt_acc` now holds the bad node ids. `healed_buf` is that copy's
 ///   bytes for the window (the caller uses `healed_buf[consumed..]` as carry).
-/// - `Ok(None)`: NOT self-healable — EC (shard ≠ value), or every replica corrupt
-///   (unrecoverable), or an open tail we must not seal (a truncated tail, see A4).
-///   The caller fails the open loud.
+/// - `Ok(None)`: NOT self-healable — no copy decodes, or an open tail we must
+///   not seal (a truncated tail, see A4). The caller fails the open loud.
 ///
 /// A4 (open tail): an OPEN extent has no `avali` to isolate in place, so on
 /// CONTENT corruption (`truncated == false`) we seal-and-roll it via the
 /// seal-over-reachable probe (which freezes it at the committed length — the corrupt
 /// replica still reports its full length so the probe `min` is unchanged; the
 /// acked prefix is on every committed member under all-replica-ACK, so `min` ≥
-/// acked), then re-fetch and run the SAME cross-read on the now-SEALED extent in
+/// acked), then run the SAME cross-read on the now-SEALED extent in
 /// one pass — isolating the bad replica synchronously (no retry-the-open
 /// dependence). A TRUNCATED open tail (`truncated == true`) is NOT sealed: the
 /// probe `min` would include the truncated replica and could seal BELOW the acked
 /// prefix (data loss); we fail loud instead so a healthy replica / retry recovers
-/// it. ("seal over HEALTHY excluding the corrupt one" would need seal-probe
-/// exclusion machinery — deferred; the realistic open-tail trigger is content
-/// bit-rot, where the corrupt replica's length is intact.)
+/// it.
 ///
 /// I7: a replica that returns a READ error (down / transient) is NOT marked
 /// corrupt — it may hold the only good copy, and reconciling it out on a mere
@@ -9409,7 +9406,7 @@ async fn self_heal_replay_chunk(
     corrupt_acc: &mut HashSet<u64>,
 ) -> Result<Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Vec<u8>)>> {
     let mut sealed_once = false;
-    let ex = loop {
+    loop {
         let ex = match part_sc.get_extent_info(eid).await {
             Ok(ex) => ex,
             Err(e) => {
@@ -9421,12 +9418,8 @@ async fn self_heal_replay_chunk(
                 return Ok(None);
             }
         };
-        // EC → per-replica read is meaningless (shard ≠ value): fail loud.
-        if ex.ec_converted {
-            return Ok(None);
-        }
         if ex.sealed {
-            break ex;
+            break;
         }
         // OPEN tail. Only seal-and-roll on CONTENT corruption — never on a
         // truncation (the probe min would include the short replica and could
@@ -9458,80 +9451,109 @@ async fn self_heal_replay_chunk(
                 return Ok(None);
             }
         }
-    };
-    let n = ex.replicates.len() + ex.parity.len();
-    // I2: only ELIGIBLE slots are clean-source candidates. A slot
-    // whose `avali` bit is already 0 has been isolated (by a prior A5 / an
-    // in-flight recovery) — it must NOT be trusted as a recovery source, even if
-    // it happens to decode clean. Mirror `eligible_replica_slots`: for a sealed
-    // replicated extent, skip avali=0 slots; defensively fall back to ALL slots
-    // if avali is entirely 0 (shouldn't happen for a sealed extent we're healing,
-    // but never strand recovery with zero candidates).
-    let any_avali = ex.avali != 0;
-    // Collect each eligible replica's re-read of the same committed window:
-    // Some(bytes) on a successful read, None/absent on a read error (node down /
-    // transient — NOT corrupt per I7). The pure `select_clean_replica_chunk`
-    // does the decode classification + clean selection (unit-tested).
-    let mut results: Vec<(u64, Option<Vec<u8>>)> = Vec::with_capacity(n);
-    for idx in 0..n {
-        if any_avali && idx < 32 && (ex.avali & (1u32 << idx)) == 0 {
-            // already-isolated slot — not a trustworthy clean source.
-            continue;
-        }
-        match part_sc
-            .read_committed_from_replica(eid, idx, buf_base, want as u64)
-            .await
-        {
-            // A rare path (a chunk failed to decode): copying here is fine.
-            Ok((bytes, _end, node_id)) => results.push((node_id, Some(bytes.to_vec()))),
-            Err(_e) => { /* read error — recorded as None below via node id gap */ }
-        }
     }
-    let (clean, corrupt) = select_clean_replica_chunk(results, want as usize, more);
-    corrupt_acc.extend(corrupt);
-    Ok(clean)
+    let healed = match heal_log_window(part_sc, eid, buf_base, want as u64, more).await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!(
+                extent_id = eid,
+                error = %format_args!("{e:#}"),
+                "WAL self-heal: no other copy of the window could be read"
+            );
+            return Ok(None);
+        }
+    };
+    corrupt_acc.extend(healed.corrupt_nodes);
+    Ok(healed.clean.map(|(recs, consumed, bytes)| (recs, consumed, bytes.to_vec())))
 }
 
-/// Pure core of A3 cross-replica selection: given each reachable replica's
-/// re-read bytes for a committed window, return the first that decodes clean
-/// plus the set of node ids whose copy is corrupt. A replica that errored on
-/// read is simply absent from `results` (NOT corrupt — I7). `want` = the
-/// expected window length (a short read is corrupt); `more` = how many
-/// committed bytes of the extent follow the window. A leftover is carry when
-/// more follow and a torn tail (`DecodeOne::Incomplete`) when none do.
+/// What `heal_log_window` found.
+pub(crate) struct HealedLogWindow {
+    /// The first copy that decodes: its records, how far they reach, its bytes.
+    #[allow(clippy::type_complexity)]
+    pub clean: Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Bytes)>,
+    /// Replicas whose copy does not decode, or came back short, while the
+    /// extent is sealed: what a corrupt report names.
+    pub corrupt_nodes: HashSet<u64>,
+    /// Every copy looked at, for the message when none is clean.
+    pub tried: Vec<CopySource>,
+    /// The layout the copies were read under: what a report must name.
+    pub eversion: u64,
+}
+
+/// Re-read `[offset, offset+len)` of log extent `eid` from every independent
+/// copy and pick the first that decodes (`more` = committed bytes of the extent
+/// after the window). Replay and GC both heal a damaged record through here.
+///
+/// The copies are `StreamClient::read_range_copies`': one per lit replica, or
+/// for an EC extent one reconstruction per data shard the window covers, that
+/// shard left out. An EC culprit is only logged — its own node's scrub reports
+/// it (stream CLAUDE.md note 33).
+pub(crate) async fn heal_log_window(
+    part_sc: &StreamClient,
+    eid: u64,
+    offset: u64,
+    len: u64,
+    more: u64,
+) -> Result<HealedLogWindow> {
+    let found = part_sc.read_range_copies(eid, offset, len).await?;
+    let tried: Vec<CopySource> = found.copies.iter().map(|c| c.source).chain(found.short.iter().copied()).collect();
+    let copies = found.copies.into_iter().map(|c| (c.source, c.bytes)).collect();
+    let (clean, mut damaged) = select_clean_replica_chunk(copies, more);
+    damaged.extend(found.short);
+    let corrupt_nodes = if found.sealed {
+        damaged
+            .iter()
+            .filter_map(|s| match s {
+                CopySource::Replica { node_id } => Some(*node_id),
+                CopySource::EcWithoutShard { .. } => None,
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let clean = clean.map(|(recs, consumed, bytes, source)| {
+        if let CopySource::EcWithoutShard { shard } = source {
+            tracing::error!(
+                extent_id = eid,
+                offset,
+                shard,
+                "log extent: the window decodes only with this EC shard left out; that \
+                 shard is damaged (a scrub isolates it when its checksums predate the damage)"
+            );
+        }
+        (recs, consumed, bytes)
+    });
+    Ok(HealedLogWindow { clean, corrupt_nodes, tried, eversion: found.eversion })
+}
+
+/// Pure core of the cross-copy selection: given each copy's bytes for a
+/// committed window, return the first that decodes clean (with its source) and
+/// the sources whose copy is damaged. A copy that could not be read is simply
+/// absent (NOT damaged — I7). `more` = how many committed bytes of the extent
+/// follow the window: a leftover is carry when more follow and a torn tail
+/// (`DecodeOne::Incomplete`) when none do.
 #[allow(clippy::type_complexity)]
 fn select_clean_replica_chunk(
-    results: Vec<(u64, Option<Vec<u8>>)>,
-    want: usize,
+    copies: Vec<(CopySource, Bytes)>,
     more: u64,
 ) -> (
-    Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Vec<u8>)>,
-    HashSet<u64>,
+    Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Bytes, CopySource)>,
+    Vec<CopySource>,
 ) {
-    let mut clean: Option<(Vec<(usize, u8, Vec<u8>, Vec<u8>, u64)>, usize, Vec<u8>)> = None;
-    let mut corrupt: HashSet<u64> = HashSet::new();
-    for (node_id, maybe_bytes) in results {
-        let bytes = match maybe_bytes {
-            Some(b) => b,
-            None => continue, // read error → not corrupt (I7)
-        };
-        if bytes.len() < want {
-            corrupt.insert(node_id);
-            continue;
-        }
+    let mut clean = None;
+    let mut damaged = Vec::new();
+    for (source, bytes) in copies {
         match decode_records_chunk(&bytes, more) {
             Ok((recs, consumed)) => {
                 if clean.is_none() {
-                    clean = Some((recs, consumed, bytes));
+                    clean = Some((recs, consumed, bytes, source));
                 }
-                // clean replica → NOT corrupt; leave its avali bit set.
             }
-            Err(_) => {
-                corrupt.insert(node_id);
-            }
+            Err(_) => damaged.push(source),
         }
     }
-    (clean, corrupt)
+    (clean, damaged)
 }
 
 async fn recover_partition(
@@ -10019,11 +10041,11 @@ async fn recover_partition(
                 // its CRC under every length it could have (`decode_records_chunk`
                 // Err). A leftover at the committed end is a torn tail, not
                 // corruption: the decoder was told the extent ends there.
-                // On corruption, attempt cross-replica self-heal: re-read this
-                // committed window from every replica of the SEALED extent,
-                // decode-check each, use the first clean one, and record the corrupt
-                // node_ids for A5 isolation. Only if NO clean replica exists (or the
-                // extent is OPEN / EC, not self-healable) do we fail the open loud.
+                // On corruption, self-heal: re-read this committed window from
+                // every independent copy of the SEALED extent, decode-check each,
+                // use the first clean one, and record the corrupt node_ids for A5
+                // isolation. Only if NO copy is clean (or the extent is an open
+                // tail that cannot be sealed) do we fail the open loud.
                 let more = committed_end.saturating_sub(buf_base + buf.len() as u64);
                 let decoded = decode_records_chunk_with(&buf, more, |off| {
                     tracing::warn!(
@@ -10068,7 +10090,7 @@ async fn recover_partition(
                         (recs, c)
                     }
                     None => {
-                        // Not self-healable: EC; every replica corrupt; or an open
+                        // Not self-healable: no copy decodes; or an open
                         // tail we must not seal (truncated → would seal below
                         // acked) / seal-and-roll failed. Fail the open loud,
                         // preserving the decode error if any.
@@ -10083,9 +10105,9 @@ async fn recover_partition(
                                 })
                                 .context(format!(
                                     "log_stream extent {eid} chunk @ offset {buf_base} is \
-                                 corrupt and not self-healable (EC / all replicas corrupt / \
-                                 open-tail truncated or seal failed) — recover from a healthy \
-                                 log_stream copy"
+                                 corrupt and not self-healable (no copy that answers decodes \
+                                 it / open-tail truncated or seal failed) — recover from a \
+                                 healthy log_stream copy"
                                 )));
                         }
                     }
@@ -12082,12 +12104,17 @@ mod tests {
         assert!(decode_records_chunk(&inflated, 0).is_err());
     }
 
-    /// WAL self-heal A3: `select_clean_replica_chunk` picks the first replica
-    /// whose window decodes clean and records every corrupt replica's node id
-    /// (read errors are NOT corrupt — I7). All-corrupt → None (caller fails
-    /// loud).
+    /// `select_clean_replica_chunk` picks the first copy whose window decodes
+    /// clean and names every damaged copy by its source. No clean copy → None
+    /// (the caller fails loud).
     #[test]
     fn selfheal_a3_selects_clean_replica_and_records_corrupt() {
+        let node = |node_id: u64| CopySource::Replica { node_id };
+        let pick = |copies: Vec<(CopySource, &Vec<u8>)>, more: u64| {
+            let copies = copies.into_iter().map(|(s, b)| (s, Bytes::copy_from_slice(b))).collect();
+            let (clean, damaged) = select_clean_replica_chunk(copies, more);
+            (clean.map(|(recs, consumed, bytes, source)| (recs.len(), consumed, bytes.to_vec(), source)), damaged)
+        };
         let a = encode_record(1, b"k1", b"v1", 0);
         let b = encode_record(1, b"k2", b"v2", 0);
         let mut clean: Vec<u8> = Vec::new();
@@ -12100,78 +12127,47 @@ mod tests {
         // node 15 = also clean. Mixed order on purpose.
         let mut rotted = clean.clone();
         rotted[b_start + 8] ^= 0xFF;
+        let (picked, damaged) = pick(vec![(node(11), &rotted), (node(13), &clean), (node(15), &clean)], 0);
+        assert_eq!(picked, Some((2, want, clean.clone(), node(13))), "the first clean copy, whole");
+        assert_eq!(damaged, vec![node(11)], "only the rotted copy is named");
 
-        let results = vec![
-            (11u64, Some(rotted.clone())),
-            (13u64, Some(clean.clone())),
-            (15u64, Some(clean.clone())),
-        ];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, /*more=*/ 0);
-        let (recs, consumed, healed) = picked.expect("a clean replica exists → Some");
-        assert_eq!(recs.len(), 2, "clean window decodes both records");
-        assert_eq!(consumed, want, "final chunk fully consumed");
-        assert_eq!(healed, clean, "healed bytes = the clean replica's copy");
-        assert!(corrupt.contains(&11), "rotted node 11 recorded corrupt");
-        assert!(!corrupt.contains(&13) && !corrupt.contains(&15), "clean nodes untouched");
+        // Every copy damaged → None.
+        let (picked, damaged) = pick(vec![(node(11), &rotted), (node(13), &rotted)], 0);
+        assert!(picked.is_none());
+        assert_eq!(damaged, vec![node(11), node(13)]);
 
-        // A read error (None) is NOT corrupt (I7) — node 11 unreachable, the
-        // remaining clean node is used and 11 is NOT in the corrupt set.
-        let results = vec![(11u64, None), (13u64, Some(clean.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
-        assert!(picked.is_some(), "clean node 13 used");
-        assert!(corrupt.is_empty(), "unreachable node is not marked corrupt (I7)");
-
-        // A short read (< want) over a committed window is corrupt.
-        let results = vec![(11u64, Some(clean[..want - 4].to_vec()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
-        assert!(picked.is_none(), "short read → no clean replica");
-        assert!(corrupt.contains(&11), "short-reading node recorded corrupt");
-
-        // All replicas corrupt → None (caller fails the open loud).
-        let results = vec![
-            (11u64, Some(rotted.clone())),
-            (13u64, Some(rotted.clone())),
-            (15u64, Some(rotted.clone())),
-        ];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, 0);
-        assert!(picked.is_none(), "all corrupt → no clean replica");
-        assert_eq!(corrupt.len(), 3, "all three recorded corrupt");
+        // An EC reconstruction is a copy like any other, named by the shard
+        // left out.
+        let without = |shard: usize| CopySource::EcWithoutShard { shard };
+        let (picked, damaged) = pick(vec![(without(1), &rotted), (without(0), &clean)], 0);
+        assert_eq!(picked.map(|p| p.3), Some(without(0)));
+        assert_eq!(damaged, vec![without(1)]);
 
         // Non-final chunk: a leftover (partial record at the window tail) is the
-        // normal cross-chunk carry, NOT corruption. The clean replica is picked
-        // and `consumed < want` is fine.
+        // normal cross-chunk carry, NOT corruption.
         let mut partial: Vec<u8> = Vec::new();
         partial.extend_from_slice(&a);
         partial.extend_from_slice(&b[..b.len() - 3]); // chop B's tail → carry
-        let want_p = partial.len();
-        let results = vec![(13u64, Some(partial.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want_p, /*more=*/ 1 << 20);
-        let (recs, consumed, _) = picked.expect("non-final partial tail is clean");
-        assert_eq!(recs.len(), 1, "only A decodes; B's chopped tail is carry");
-        assert!(consumed < want_p, "leftover carried to next chunk");
-        assert!(corrupt.is_empty(), "non-final leftover is not corruption");
+        let (picked, damaged) = pick(vec![(node(13), &partial)], 1 << 20);
+        assert_eq!(picked, Some((1, a.len(), partial.clone(), node(13))));
+        assert!(damaged.is_empty(), "non-final leftover is not corruption");
 
         // Final chunk ending in the start of a record: a torn tail, clean on
         // every copy that holds it — and still told from a rotted record.
         let mut rotted_then_torn = partial.clone();
         rotted_then_torn[8] ^= 0xFF;
-        let results = vec![(11u64, Some(rotted_then_torn)), (13u64, Some(partial.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want_p, 0);
-        let (recs, consumed, healed) = picked.expect("the copy with only a torn tail is clean");
-        assert_eq!((recs.len(), consumed), (1, a.len()));
-        assert_eq!(healed, partial);
-        assert_eq!(corrupt, HashSet::from([11u64]));
+        let (picked, damaged) = pick(vec![(node(11), &rotted_then_torn), (node(13), &partial)], 0);
+        assert_eq!(picked, Some((1, a.len(), partial.clone(), node(13))));
+        assert_eq!(damaged, vec![node(11)]);
 
         // Not the final window, a payload header length on one copy rotted to
-        // reach past what the extent still holds: that copy is corrupt, not
+        // reach past what the extent still holds: that copy is damaged, not
         // "waiting for bytes", and the other is picked.
         let mut long_header = clean.clone();
         long_header[b_start + 13] ^= 0x04; // val_len += 64 MiB
-        let results = vec![(11u64, Some(long_header)), (13u64, Some(clean.clone()))];
-        let (picked, corrupt) = select_clean_replica_chunk(results, want, /*more=*/ 1 << 20);
-        let (recs, _, healed) = picked.expect("the clean copy");
-        assert_eq!((recs.len(), healed), (2, clean.clone()));
-        assert_eq!(corrupt, HashSet::from([11u64]));
+        let (picked, damaged) = pick(vec![(node(11), &long_header), (node(13), &clean)], 1 << 20);
+        assert_eq!(picked, Some((2, want, clean.clone(), node(13))));
+        assert_eq!(damaged, vec![node(11)]);
     }
 
     // ── Memtable tests ported from Go skiplist tests ─────────────────────────

@@ -4224,6 +4224,98 @@ async fn authoritative_sealed(part_sc: &StreamClient, eid: u64) -> Option<(u64, 
     Some((info.sealed_length, info.refs))
 }
 
+/// GC met a damaged record at `offset` of `extent_id`: the `len` bytes from
+/// there, from the first other copy that decodes (`heal_log_window`), and the
+/// replicas whose copy does not, with the layout they were read under. No copy
+/// decodes → the scan stops and the extent is kept.
+async fn gc_window_from_another_copy(
+    part_sc: &Rc<StreamClient>,
+    extent_id: u64,
+    offset: u64,
+    len: u64,
+    sealed_length: u64,
+    reason: &'static str,
+) -> Result<(Bytes, u64, HashSet<u64>)> {
+    let more = sealed_length.saturating_sub(offset + len);
+    let healed = crate::heal_log_window(part_sc, extent_id, offset, len, more)
+        .await
+        .with_context(|| {
+            format!(
+                "WAL-FAILSTOP: GC hit a damaged log_stream record on extent {extent_id} at \
+                 offset {offset} ({reason}) and no other copy could be read"
+            )
+        })?;
+    let Some((_records, _consumed, bytes)) = healed.clean else {
+        return Err(anyhow!(
+            "WAL-FAILSTOP: GC hit a damaged log_stream record on extent {extent_id} at offset \
+             {offset} ({reason}) and no copy decodes it (tried {:?}) — keeping the extent",
+            healed.tried
+        ));
+    };
+    tracing::warn!(
+        extent_id,
+        offset,
+        reason,
+        corrupt_replicas = ?healed.corrupt_nodes,
+        "GC: damaged record on the copy read; scanning another copy from there"
+    );
+    Ok((bytes, healed.eversion, healed.corrupt_nodes))
+}
+
+/// Before the punch (the manager takes a report only for an extent still on
+/// the reporter's stream): replicas GC found damaged are reported for
+/// isolation when another partition shares the extent, so it outlives this
+/// punch, and the layout is still the one they were read under. An extent the
+/// punch frees needs no rebuild. A skipped or refused report only leaves the
+/// replica to the next reader.
+async fn report_damaged_log_replicas(
+    part: &Rc<RefCell<PartitionData>>,
+    part_sc: &Rc<StreamClient>,
+    log_stream_id: u64,
+    extent_id: u64,
+    eversion: u64,
+    nodes: HashSet<u64>,
+) {
+    part_sc.invalidate_extent_cache(extent_id);
+    let ex = match part_sc.get_extent_info(extent_id).await {
+        Ok(ex) => ex,
+        Err(e) => {
+            tracing::warn!(
+                extent_id,
+                error = %format_args!("{e:#}"),
+                "GC: could not read the extent's layout; damaged log replica(s) not reported"
+            );
+            return;
+        }
+    };
+    if ex.refs <= 1 {
+        return;
+    }
+    if ex.eversion != eversion {
+        tracing::warn!(
+            extent_id,
+            read_under = eversion,
+            now = ex.eversion,
+            "GC: the extent's layout changed since the damaged replica(s) were read; not reported"
+        );
+        return;
+    }
+    let part_id = part.borrow().part_id;
+    let nodes: Vec<u64> = nodes.into_iter().collect();
+    match part_sc
+        .report_corrupt_replica(part_id, log_stream_id, extent_id, eversion, nodes.clone())
+        .await
+    {
+        Ok(()) => tracing::warn!(extent_id, corrupt = ?nodes, "GC: reported damaged log replica(s) for isolation"),
+        Err(e) => tracing::warn!(
+            extent_id,
+            error = %format_args!("{e:#}"),
+            "GC: could not report the damaged log replica(s) for isolation"
+        ),
+    }
+    part_sc.invalidate_extent_cache(extent_id);
+}
+
 fn ensure_gc_scan_complete(extent_id: u64, scanned: u64, sealed_length: u64) -> Result<()> {
     if scanned != sealed_length {
         return Err(anyhow!(
@@ -4279,6 +4371,9 @@ pub(crate) async fn run_gc(
     let mut carry: Vec<u8> = Vec::new();
     let mut batch = GcWriteBatch::new();
     let mut rate_limiter = GcRateLimiter::new();
+    // Replicas whose copy of a record did not decode while another's did, and
+    // the layout they were read under (a later layout starts the set again).
+    let mut damaged_replicas: (u64, HashSet<u64>) = (0, HashSet::new());
 
     while cur < sealed_length {
         // Publish how far this extent's scan has got. Once per chunk (64 MiB by
@@ -4313,7 +4408,7 @@ pub(crate) async fn run_gc(
             Bytes::from(b)
         };
 
-        let consumed = process_gc_chunk(
+        let (consumed, damage) = process_gc_chunk(
             part,
             extent_id,
             &rg,
@@ -4326,7 +4421,44 @@ pub(crate) async fn run_gc(
             &rate_ctrl,
         )
         .await?;
-        if consumed < buf.len() {
+        if let Some(reason) = damage {
+            // From the damaged record on, scan another copy's bytes instead.
+            let at = buf_base_offset + consumed as u64;
+            let (rest, eversion, nodes) = gc_window_from_another_copy(
+                &part_sc,
+                extent_id,
+                at,
+                (buf.len() - consumed) as u64,
+                sealed_length,
+                reason,
+            )
+            .await?;
+            if damaged_replicas.0 != eversion {
+                damaged_replicas = (eversion, HashSet::new());
+            }
+            damaged_replicas.1.extend(nodes);
+            let (consumed, damage) = process_gc_chunk(
+                part,
+                extent_id,
+                &rg,
+                at,
+                &rest,
+                sealed_length,
+                &mut moved,
+                &mut batch,
+                &mut rate_limiter,
+                &rate_ctrl,
+            )
+            .await?;
+            if let Some(reason) = damage {
+                return Err(anyhow!(
+                    "run_gc extent {extent_id}: the copy that decoded at {at} no longer does \
+                     at {} ({reason})",
+                    at + consumed as u64
+                ));
+            }
+            carry = rest[consumed..].to_vec();
+        } else if consumed < buf.len() {
             carry = buf[consumed..].to_vec();
         }
 
@@ -4358,6 +4490,11 @@ pub(crate) async fn run_gc(
     // is safe after this.
     flush_gc_batch(part, extent_id, &mut batch, &mut rate_limiter, &rate_ctrl, &mut moved).await?;
 
+    let (eversion, nodes) = damaged_replicas;
+    if !nodes.is_empty() {
+        report_damaged_log_replicas(part, &part_sc, log_stream_id, extent_id, eversion, nodes).await;
+    }
+
     // (MED-2): try-acquire writer pin on this extent BEFORE punch_holes.
     // If a `handle_get → resolve_value` reader is currently in-flight on this
     // extent (rare race window — they typically complete in milliseconds),
@@ -4381,9 +4518,10 @@ pub(crate) async fn run_gc(
 
 /// Process every complete record in `buf`, staging VP rewrites into
 /// `batch` and flushing mid-chunk when the batch fills. Returns how
-/// many bytes were consumed (always at a record boundary). The
-/// remaining `buf.len() - consumed` bytes are an incomplete record
-/// that must be carried into the next chunk.
+/// many bytes were consumed (always at a record boundary) and, when the
+/// record there is damaged, why: the caller reads that window from another
+/// copy. Otherwise the remaining `buf.len() - consumed` bytes are an
+/// incomplete record that must be carried into the next chunk.
 async fn process_gc_chunk(
     part: &Rc<RefCell<PartitionData>>,
     extent_id: u64,
@@ -4399,7 +4537,7 @@ async fn process_gc_chunk(
     batch: &mut GcWriteBatch,
     rate_limiter: &mut GcRateLimiter,
     rate_ctrl: &std::sync::Arc<crate::RateController>,
-) -> Result<usize> {
+) -> Result<(usize, Option<&'static str>)> {
     let mut cursor = 0usize;
     while cursor < buf.len() {
         let record_start = cursor;
@@ -4429,19 +4567,12 @@ async fn process_gc_chunk(
                     // Caller carries this partial record into the next chunk.
                     break;
                 }
-                crate::wal_record::DecodeOne::Corrupt { skip_bytes, reason } => {
-                    // WAL-FAILSTOP: a corrupt record
-                    // means we can't trust which value pointers are live in
-                    // this extent — continuing the GC scan past it could
-                    // punch_holes / reclaim data still referenced by the
-                    // corrupt (unparseable) record. Abort this GC pass loud
-                    // instead of skipping; the classify-cooldown backs it off
-                    // and recovery handles the corrupt replica.
-                    return Err(anyhow::anyhow!(
-                        "WAL-FAILSTOP: GC hit corrupt log_stream record on extent \
-                         {extent_id} at offset {record_start} ({reason}, len={skip_bytes}) — \
-                         aborting GC (refusing to punch holes past unparseable records)"
-                    ));
+                crate::wal_record::DecodeOne::Corrupt { reason, .. } => {
+                    // A damaged record: which value pointers are live past it
+                    // cannot be trusted from these bytes. The caller reads the
+                    // window from another copy, and gives up the extent if
+                    // none decodes.
+                    return Ok((record_start, Some(reason)));
                 }
             };
         let key = key_owned.as_slice();
@@ -4487,7 +4618,7 @@ async fn process_gc_chunk(
             flush_gc_batch(part, extent_id, batch, rate_limiter, rate_ctrl, moved).await?;
         }
     }
-    Ok(cursor)
+    Ok((cursor, None))
 }
 
 /// Whether the scanned value is still its key's live version: `Some` with the

@@ -129,6 +129,14 @@ while another passed is reported (`MSG_REPORT_CORRUPT_REPLICA`, row stream)
 and isolated like a WAL replay's finding; an EC culprit is only logged, and
 its node's scrub reports it. A healthy read pays nothing extra.
 
+A log record that fails its own CRC is handled the same way, by the WAL replay
+and by the GC scan (`heal_log_window`): the window is read again from every
+other copy, the first that decodes is used, and a replica whose copy does not
+is reported (log stream). What the record's bytes are is judged first, on the
+copy at hand (partition-server CLAUDE.md, "WAL-FAILSTOP"): a damaged length
+field is read through, and a record cut off at the extent's end is an append
+that never finished, not rot.
+
 ## Where the CRCs are, and who computes them
 
 1. **On disk: the formats carry their own CRCs, computed by the server.** Every

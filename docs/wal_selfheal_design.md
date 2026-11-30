@@ -26,16 +26,20 @@ Everything lives in `recover_partition` (`crates/partition-server/src/lib.rs`) +
    header and is not corruption. Bytes left over after the final chunk are a torn tail (the
    start of a record that runs past the extent's end, never acked): replay ends before
    them, and a copy holding them is clean.
-2. `self_heal_replay_chunk`: for a **sealed replicated** extent, re-read **the same
-   committed window** from every eligible replica with
-   `StreamClient::read_committed_from_replica(eid, idx, off, len)` (no failover; returns
-   the node_id that served it). The pure function `select_clean_replica_chunk` picks the
-   first one that decodes cleanly and collects the bad node_ids.
+2. `self_heal_replay_chunk` → `heal_log_window`: re-read **the same committed window**
+   from every independent copy of the sealed extent with
+   `StreamClient::read_range_copies(eid, off, len)` — one copy per lit replica, or for an
+   EC extent one reconstruction per data shard the window covers, that shard left out.
+   The pure function `select_clean_replica_chunk` picks the first copy that decodes
+   cleanly; a replica whose copy does not, or that answered short, is a bad node. An EC
+   culprit is only logged (its node's scrub reports it). GC heals a damaged record
+   through the same `heal_log_window` (`run_gc`, from the damaged record to the end of
+   its window) and reports the bad replicas before its punch when the extent is shared.
 3. **Content corruption** in the OPEN tail → `StreamClient::seal_and_roll_tail`
    (seal-over-reachable seals the current tail + rolls a new tail onto healthy nodes);
    in the same pass, re-fetch the now-sealed ExtentInfo and go through the sealed
    cross-replica isolation of step 2 (no reopen needed).
-4. EC extent / all replicas bad / a **truncated** (short) open tail / seal-and-roll
+4. No copy decodes / a **truncated** (short) open tail / seal-and-roll
    failure → no self-heal, fail loud.
 5. After the chunk loop ends and **before the partition serves**: for each bad extent,
    `invalidate_extent_cache` → re-fetch eversion → `report_corrupt_replica`

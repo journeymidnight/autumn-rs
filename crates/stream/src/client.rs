@@ -2368,6 +2368,10 @@ async fn launch_append(
 /// What `StreamClient::read_range_copies` found.
 pub struct RangeCopies {
     pub copies: Vec<RangeCopy>,
+    /// Replicas that answered with fewer bytes than asked. Inside a sealed
+    /// extent's length that copy is cut short: as wrong as a copy that fails
+    /// its check, and reported the same way.
+    pub short: Vec<CopySource>,
     /// The layout the copies were read under — what a corrupt report names.
     pub eversion: u64,
     pub sealed: bool,
@@ -4416,6 +4420,7 @@ impl StreamClient {
         self.invalidate_extent_cache(extent_id);
         let ex = self.fetch_extent_info(extent_id).await?;
         let mut copies = Vec::new();
+        let mut short = Vec::new();
         if ex.ec_converted {
             let data_shards = ex.replicates.len();
             let shard_size =
@@ -4472,13 +4477,16 @@ impl StreamClient {
                             source: CopySource::Replica { node_id },
                         })
                     }
-                    Ok((bytes, _, node_id)) => tracing::warn!(
-                        extent_id,
-                        node_id,
-                        got = bytes.len(),
-                        length,
-                        "range copy: replica answered short"
-                    ),
+                    Ok((bytes, _, node_id)) => {
+                        tracing::warn!(
+                            extent_id,
+                            node_id,
+                            got = bytes.len(),
+                            length,
+                            "range copy: replica answered short"
+                        );
+                        short.push(CopySource::Replica { node_id });
+                    }
                     Err(e) => tracing::warn!(
                         extent_id,
                         node_id = node_ids.get(idx).copied().unwrap_or(0),
@@ -4490,6 +4498,7 @@ impl StreamClient {
         }
         Ok(RangeCopies {
             copies,
+            short,
             eversion: ex.eversion,
             sealed: ex.sealed,
         })
