@@ -73,11 +73,7 @@ pub(crate) enum DecodeOne<'a> {
     Incomplete,
     /// Damage: the bytes do not start a record, or no length the record could
     /// have gives a whole record with a matching CRC inside the extent.
-    /// `skip_bytes` is the size the envelope declares, 0 when there is none.
-    Corrupt {
-        skip_bytes: usize,
-        reason: &'static str,
-    },
+    Corrupt { reason: &'static str },
 }
 
 /// The payload length the payload header gives, once the header is all there.
@@ -118,7 +114,6 @@ pub(crate) fn decode_one(bytes: &[u8], more: u64) -> DecodeOne<'_> {
     }
     if bytes[0] != V1_SENTINEL {
         return DecodeOne::Corrupt {
-            skip_bytes: 0,
             reason: "not a record start",
         };
     }
@@ -134,7 +129,6 @@ pub(crate) fn decode_one(bytes: &[u8], more: u64) -> DecodeOne<'_> {
             DecodeOne::Ok(record(bytes, length, false))
         } else {
             DecodeOne::Corrupt {
-                skip_bytes: total,
                 reason: "payload header length disagrees with envelope",
             }
         };
@@ -149,7 +143,6 @@ pub(crate) fn decode_one(bytes: &[u8], more: u64) -> DecodeOne<'_> {
             DecodeOne::Incomplete
         } else {
             DecodeOne::Corrupt {
-                skip_bytes: total,
                 reason: "CRC mismatch",
             }
         };
@@ -168,23 +161,89 @@ pub(crate) fn decode_one(bytes: &[u8], more: u64) -> DecodeOne<'_> {
             }
         }
         return DecodeOne::Corrupt {
-            skip_bytes: total,
             reason: "lengths disagree and the payload header's gives no CRC match",
         };
     }
     // The two lengths agree.
     if bytes.len() >= total {
         DecodeOne::Corrupt {
-            skip_bytes: total,
             reason: "CRC mismatch",
         }
     } else if length > MAX_PAYLOAD {
         DecodeOne::Corrupt {
-            skip_bytes: total,
             reason: "length above any record's",
         }
     } else {
         DecodeOne::Incomplete
+    }
+}
+
+/// Where a damaged record ends, as far as its own length fields say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DamagedSpan {
+    /// It is this many bytes long.
+    Known(usize),
+    /// More of the extent has to be read before it can be told.
+    NeedMore,
+    /// Its length fields do not say, whatever is read.
+    Unknown,
+}
+
+/// How far the damaged record at the start of `bytes` reaches (`decode_one`
+/// said `Corrupt` there), for an operator to give up exactly that record.
+///
+/// Only its own length fields say: both agreeing gives its end; disagreeing,
+/// the one whose end lands on a whole record that decodes, on the extent's
+/// exact end, or (at the extent's end) on the start of a record. The bytes are
+/// never searched for the next record: a value can hold bytes that look like
+/// one. A candidate end past the bytes read, or one that lands on the start of
+/// a record with more of the extent to come, is not judged yet.
+pub(crate) fn damaged_record_span(bytes: &[u8], more: u64) -> DamagedSpan {
+    // What is left at the extent's end and is shorter than any record.
+    if more == 0 && bytes.len() < V1_ENVELOPE_OVERHEAD + PAYLOAD_HEADER {
+        return DamagedSpan::Known(bytes.len());
+    }
+    let inner = inner_length(bytes);
+    let (Some(inner), true) = (inner, bytes.len() >= 1 + 4) else {
+        return DamagedSpan::NeedMore;
+    };
+    let outer = u32::from_le_bytes(bytes[1..5].try_into().unwrap()) as usize;
+    let plausible = |l: usize| (PAYLOAD_HEADER..=MAX_PAYLOAD).contains(&l);
+    if inner == outer {
+        let total = V1_ENVELOPE_OVERHEAD + outer;
+        return match (plausible(outer), total <= bytes.len(), more) {
+            (false, ..) => DamagedSpan::Unknown,
+            (true, true, _) => DamagedSpan::Known(total),
+            // It runs past the extent's end: the rest of the extent.
+            (true, false, 0) => DamagedSpan::Known(bytes.len()),
+            (true, false, _) => DamagedSpan::NeedMore,
+        };
+    }
+    // `Some(true)`: the candidate lands; `Some(false)`: it does not; `None`:
+    // not judged yet.
+    let lands = |l: usize| -> Option<bool> {
+        if !plausible(l) {
+            return Some(false);
+        }
+        let total = V1_ENVELOPE_OVERHEAD + l;
+        if total >= bytes.len() {
+            return match (more, total == bytes.len()) {
+                (0, at_end) => Some(at_end),
+                _ => None,
+            };
+        }
+        match decode_one(&bytes[total..], more) {
+            DecodeOne::Ok(_) => Some(true),
+            DecodeOne::Incomplete if more == 0 => Some(true),
+            DecodeOne::Incomplete => None,
+            DecodeOne::Corrupt { .. } => Some(false),
+        }
+    };
+    match (lands(outer), lands(inner)) {
+        (None, _) | (_, None) => DamagedSpan::NeedMore,
+        (Some(true), Some(false)) => DamagedSpan::Known(V1_ENVELOPE_OVERHEAD + outer),
+        (Some(false), Some(true)) => DamagedSpan::Known(V1_ENVELOPE_OVERHEAD + inner),
+        _ => DamagedSpan::Unknown,
     }
 }
 
@@ -495,5 +554,67 @@ mod tests {
             DecodeOne::Incomplete => {}
             _ => panic!("expected Incomplete on truncated tail"),
         }
+    }
+
+    /// The span of a damaged record comes from its own length fields, never
+    /// from searching the bytes after it.
+    #[test]
+    fn a_damaged_records_span_is_what_its_lengths_say() {
+        use DamagedSpan::{Known, NeedMore, Unknown};
+        let a = encode_v1(1, b"key-a", &[7u8; 40], 0);
+        let b = encode_v1(1, b"key-b", &[8u8; 12], 0);
+        let two = |a: &[u8]| [a, &b[..]].concat();
+
+        // Content rot: both lengths agree, whatever follows.
+        let mut rot = a.clone();
+        rot[30] ^= 0x01;
+        assert!(matches!(decode_one(&two(&rot), 0), DecodeOne::Corrupt { .. }));
+        assert_eq!(damaged_record_span(&two(&rot), 0), Known(a.len()));
+        assert_eq!(damaged_record_span(&rot, 0), Known(a.len()), "the last record");
+        assert_eq!(damaged_record_span(&[&rot[..], &rot[..]].concat(), 0), Known(a.len()), "the next one damaged too");
+
+        // The sentinel alone damaged: the lengths still agree. Cut by the
+        // window, its end is past the bytes read; at the extent's end the
+        // rest of the extent is all there is.
+        let mut no_sentinel = a.clone();
+        no_sentinel[0] = 0x7f;
+        assert_eq!(damaged_record_span(&two(&no_sentinel), 0), Known(a.len()));
+        assert_eq!(damaged_record_span(&no_sentinel[..30], 100), NeedMore);
+        assert_eq!(damaged_record_span(&no_sentinel[..30], 0), Known(30));
+        assert_eq!(damaged_record_span(&no_sentinel[..10], 100), NeedMore, "the payload header is not all there");
+        assert_eq!(damaged_record_span(&no_sentinel[..10], 0), Known(10), "shorter than any record");
+
+        // The payload header's length damaged: the envelope's lands on `b`.
+        let mut header = a.clone();
+        header[6] ^= 0x01; // key_len
+        assert!(matches!(decode_one(&two(&header), 0), DecodeOne::Corrupt { .. }));
+        assert_eq!(damaged_record_span(&two(&header), 0), Known(a.len()));
+        assert_eq!(damaged_record_span(&header, 0), Known(a.len()), "it lands on the extent's end");
+        assert_eq!(damaged_record_span(&header, 100), NeedMore, "more of the extent follows: not judged yet");
+        // The start of a record at the candidate end is evidence only at the
+        // extent's end (a torn tail).
+        let torn = [&header[..], &b[..10]].concat();
+        assert_eq!(damaged_record_span(&torn, 0), Known(a.len()));
+        assert_eq!(damaged_record_span(&torn, 100), NeedMore);
+
+        // Envelope length and content both damaged: the payload header's lands.
+        let mut both = a.clone();
+        both[1] ^= 0x04;
+        both[30] ^= 0x01;
+        assert!(matches!(decode_one(&two(&both), 0), DecodeOne::Corrupt { .. }));
+        assert_eq!(damaged_record_span(&two(&both), 0), Known(a.len()));
+
+        // Neither length lands on a record: not known, whatever is read. A
+        // value that looks like a record is not searched for.
+        let mut lost = a.clone();
+        lost[1] ^= 0x04;
+        lost[6] ^= 0x02;
+        let embedded = [&lost[..], &b[..], &b[..]].concat();
+        assert_eq!(damaged_record_span(&embedded, 0), Unknown);
+        // Agreeing lengths no record can have.
+        let mut absurd = a.clone();
+        absurd[4] ^= 0x40;
+        absurd[13] ^= 0x40;
+        assert_eq!(damaged_record_span(&two(&absurd), 1 << 40), Unknown);
     }
 }

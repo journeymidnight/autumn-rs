@@ -84,6 +84,9 @@ via the shared `ConnPool`. RPC families:
   see "Extent arbiter").
 - **Runtime parameters**: get_runtime_config (`0x67`), set_runtime_config
   (`0x68`, admin), see "Runtime overrides" under Parameters.
+- **Unreadable log records**: report_wal_damage (`0x6A`, peer),
+  wal_drop_record (`0x6B`, admin), wal_damage_list (`0x6C`, admin), see
+  "Unreadable log records".
 
 `extent_health_report` calls a slot unhealthy when its node is Suspected /
 Fenced / Maintenance, or when `avali` is clear **on a SEALED extent**. The
@@ -272,7 +275,7 @@ work here.
 
 **ALL ARE SPLIT.** extent=4, stream=5, node=6, disk=7, partition=8,
 region=9, audit=1, principalAccount=2, namespace=3, recoveryAttempt=10,
-member=11, runtimeOverride=12; the next record takes 13.
+member=11, runtimeOverride=12, walDrop=13; the next record takes 14.
 `MetadataState` (now `src/store.rs`, moved here from `autumn-common`) holds the
 RECORDS, not the wire structs — which is what gives a purely persistent field
 somewhere to live. `RangeRecord` is a FIELD of the partition and region records
@@ -337,6 +340,7 @@ All writes go through the leader-fenced `txn_fenced` (below). On promotion
 | `inode_leases/<ino>` | writer lease | reader leases are memory-only |
 | `namespace/<name>` | `persist::NamespaceRecord` | registry |
 | `runtimeConfig/<role.flag>` | `persist::RuntimeOverrideRecord` | operator runtime overrides |
+| `walDrop/<extent>/<offset>` | `persist::WalDropRecord` | a log record an operator gave up; dropped with its extent |
 | `principal/<name>` | `persist::PrincipalAccountRecord` | authz principal DB |
 | `autoPolicy/config`, `autoPolicy/cooldowns` | policy state | leader-owned |
 | `autumn-rs/cluster_id` | UUID | CAS-imprinted once |
@@ -2117,6 +2121,48 @@ failure reason the fire-and-forget maintenance ops used to drop.
   path, no divergent sync/async behavior. `MSG_OP_SUBMIT` is leader- + admin-gated
   (`is_admin_mgr_msg`); `MSG_OP_QUERY` is leader-gated (a follower's ledger is
   empty).
+
+## Unreadable log records (`wal_drop.rs`)
+
+A partition server never drops a log record on its own judgement. When a
+replay or a GC scan meets a record no copy decodes, it stops and reports it:
+`MSG_REPORT_WAL_DAMAGE` (peer, leader-gated; the extent must be on the
+partition's log stream) with the extent, the offset, the record's length when
+the reader could tell it (0 = unknown) and how many readable records follow.
+The leader keeps the latest report per (partition, extent, offset) in memory
+(`wal_reports`; cleared at replay — each reader reports again on its next
+attempt — and forgotten once 10 min old, at the next report or listing) and
+answers with the drops confirmed on that extent. A report is not fenced by the
+partition's owner epoch: any member may file one, which is why a confirmation
+binds what the operator was shown (below).
+
+`MSG_WAL_DROP_RECORD` (admin, leader-gated, serialized on `wal_drop_lock`,
+audited as `AUDIT_OP_WAL_DROP` / `_CANCEL`, refusals included) confirms or
+withdraws one drop. A confirmation is taken only for a record a partition
+reported in the last 10 min, on an extent still on that partition's log, with
+a known length equal to the one in the request (`WalDropRecordReq.len`, which
+the operator reads off the preview and passes as `--len`: a newer report of
+another length is refused with "now reports N bytes"). It stores that length: `walDrop/<extent>/<offset>`
+→ `WalDropRecord {extent, offset, len, part, by, at}` (record type 13),
+etcd-first, replayed by the next leader. A confirmation covers only its
+length: when the reader later reports another at the same offset, the record
+is listed as pending again and can be confirmed anew (the row is replaced). The reader applies it only when its
+own reading of the record gives the same offset and length and no copy decodes
+it (partition-server CLAUDE.md, "WAL-FAILSTOP"). The row is keyed by the
+extent, not the partition: the bytes are what is given up, and every partition
+whose log lists the extent gets it with its report. It is deleted with the
+extent (`forget_wal_drops`, beside the corrupt and repair marks).
+`MSG_WAL_DAMAGE_LIST` serves both sets to `autumn-op wal-drop-record`; for one
+partition, the confirmed set is every drop on an extent its log lists.
+
+Tests: `wal_drop::tests` (no confirmation without a recent report, with another
+length than shown, without a known length, or for an extent off the log; a new
+length is pending again and re-confirmable; the reader gets the drop for its
+extent only; a sibling sharing the extent sees it; cancel; deletion with the
+extent), `tests/wal_drop_etcd.rs` (audited; the next leader holds the
+confirmation and answers a report with it, and holds no report; red when replay
+does not install the rows), `tests/system_wal_drop_record.rs` (below, in the
+partition-server guide).
 
 ## Extent health (`extent_health.rs`)
 

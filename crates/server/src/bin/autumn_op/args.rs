@@ -46,6 +46,16 @@ node-lifecycle admin commands:
   manager-remove <manager_id> --by alice
                                drop a stopped manager from the expected fleet
 
+log records no copy can read (a partition that will not open, a GC that keeps an extent):
+  wal-drop-record [PARTID]     what partitions reported unreadable, and the drops confirmed
+  wal-drop-record <PARTID> --extent E --offset O --by alice
+                               show that one record: what giving it up would drop
+  wal-drop-record <PARTID> --extent E --offset O --len N --by alice --yes
+                               confirm it, at the length shown (the reader skips it,
+                               only while no copy decodes it)
+  wal-drop-record <PARTID> --extent E --offset O --by alice --cancel
+                               withdraw a confirmation
+
 runtime parameters (override a flag on every running manager / PS / EN):
   config keys                  every runtime parameter, its default and range
   config list                  the overrides in force
@@ -307,6 +317,18 @@ pub(crate) enum Command {
     PsRemove {
         ps_id: u64,
         by: String,
+    },
+    /// List (no `--extent`), confirm (`--yes`), preview or cancel the drop of
+    /// one unreadable log record.
+    WalDropRecord {
+        /// 0 = every partition (listing only).
+        part_id: u64,
+        target: Option<(u64, u64)>,
+        /// The record's length as the preview showed it; required by `--yes`.
+        len: Option<u64>,
+        by: String,
+        yes: bool,
+        cancel: bool,
     },
     /// Runtime parameter overrides.
     Config(ConfigCmd),
@@ -704,6 +726,55 @@ pub(crate) fn parse() -> Args {
                 _ => usage(),
             };
             Command::Config(cmd)
+        }
+        "wal-drop-record" => {
+            let part_id: u64 = match raw.get(i).filter(|s| !s.starts_with("--")) {
+                Some(s) => {
+                    i += 1;
+                    s.parse().unwrap_or_else(|_| usage())
+                }
+                None => 0,
+            };
+            let (mut extent, mut offset, mut len, mut by) = (None, None, None, String::new());
+            let (mut yes, mut cancel) = (false, false);
+            while i < raw.len() {
+                match raw[i].as_str() {
+                    "--extent" => {
+                        extent = Some(val(&raw, i + 1).parse::<u64>().unwrap_or_else(|_| usage()));
+                        i += 2;
+                    }
+                    "--offset" => {
+                        offset = Some(val(&raw, i + 1).parse::<u64>().unwrap_or_else(|_| usage()));
+                        i += 2;
+                    }
+                    "--len" => {
+                        len = Some(val(&raw, i + 1).parse::<u64>().unwrap_or_else(|_| usage()));
+                        i += 2;
+                    }
+                    "--by" => {
+                        by = val(&raw, i + 1).to_owned();
+                        i += 2;
+                    }
+                    "--yes" => {
+                        yes = true;
+                        i += 1;
+                    }
+                    "--cancel" => {
+                        cancel = true;
+                        i += 1;
+                    }
+                    // A command that gives data up takes no token it does not know.
+                    _ => usage(),
+                }
+            }
+            // A confirmation names the length the operator was shown; nothing
+            // else takes one.
+            let target = match (extent, offset) {
+                (Some(e), Some(o)) if part_id != 0 && !(yes && cancel) && yes == len.is_some() => Some((e, o)),
+                (None, None) if !yes && !cancel && by.is_empty() && len.is_none() => None,
+                _ => usage(),
+            };
+            Command::WalDropRecord { part_id, target, len, by, yes, cancel }
         }
         "ps-remove" => {
             let ps_id: u64 = raw

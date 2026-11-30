@@ -388,6 +388,9 @@ impl AutumnManager {
             MSG_OP_HISTORY => self.handle_op_history(payload).await,
             MSG_GET_RUNTIME_CONFIG => self.handle_get_runtime_config(),
             MSG_SET_RUNTIME_CONFIG => self.handle_set_runtime_config(payload).await,
+            MSG_REPORT_WAL_DAMAGE => self.handle_report_wal_damage(payload),
+            MSG_WAL_DROP_RECORD => self.handle_wal_drop_record(payload).await,
+            MSG_WAL_DAMAGE_LIST => self.handle_wal_damage_list(payload),
             _ => Err((
                 StatusCode::InvalidArgument,
                 format!("unknown msg_type {msg_type}"),
@@ -3305,6 +3308,9 @@ impl AutumnManager {
                             "could not drop the repair request of a deleted extent"
                         );
                     }
+                    if let Err(e) = self.forget_wal_drops(eid).await {
+                        tracing::warn!(extent_id = eid, error = %e, "could not drop the confirmed wal drops of a deleted extent");
+                    }
                 }
                 // Each enqueue is an etcd CAS via the inflight ledger; errors
                 // are downgraded inside enqueue (WARN-logged) so a single
@@ -3463,6 +3469,9 @@ impl AutumnManager {
                             error = %e,
                             "could not drop the repair request of a deleted extent"
                         );
+                    }
+                    if let Err(e) = self.forget_wal_drops(eid).await {
+                        tracing::warn!(extent_id = eid, error = %e, "could not drop the confirmed wal drops of a deleted extent");
                     }
                 }
                 let _ = self.enqueue_pending_deletes(pending_deletes).await;

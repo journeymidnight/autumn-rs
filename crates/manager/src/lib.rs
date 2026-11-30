@@ -27,6 +27,7 @@ mod recovery_attempt;
 pub mod recovery_rate_limiter;
 mod rpc_handlers;
 mod runtime_config;
+mod wal_drop;
 mod topology_gate;
 mod split_op;
 pub(crate) mod store;
@@ -1268,6 +1269,12 @@ pub struct AutumnManager {
     pub(crate) runtime_overrides: Rc<RefCell<runtime_config::Overrides>>,
     /// Serializes `MSG_SET_RUNTIME_CONFIG` (trial → etcd write → apply).
     pub(crate) runtime_config_lock: Rc<futures::lock::Mutex<()>>,
+    /// Confirmed drops of unreadable log records (`wal_drop.rs`), persisted.
+    pub(crate) wal_drops: Rc<RefCell<wal_drop::Drops>>,
+    /// What partitions reported unreadable. Leader-local, in memory.
+    pub(crate) wal_reports: Rc<RefCell<wal_drop::Reports>>,
+    /// Serializes `MSG_WAL_DROP_RECORD` (read → etcd write → apply).
+    pub(crate) wal_drop_lock: Rc<futures::lock::Mutex<()>>,
 }
 
 impl Default for AutumnManager {
@@ -1391,6 +1398,9 @@ impl AutumnManager {
             namespace_admin_lock: Rc::new(futures::lock::Mutex::new(())),
             runtime_overrides: Rc::new(RefCell::new(BTreeMap::new())),
             runtime_config_lock: Rc::new(futures::lock::Mutex::new(())),
+            wal_drops: Rc::new(RefCell::new(BTreeMap::new())),
+            wal_reports: Rc::new(RefCell::new(BTreeMap::new())),
+            wal_drop_lock: Rc::new(futures::lock::Mutex::new(())),
         }
     }
 
@@ -3256,6 +3266,7 @@ impl AutumnManager {
         // D2: persisted namespace registry.
         let namespace_raw = c.get_prefix(NAMESPACE_PREFIX).await?;
         let runtime_config_raw = c.get_prefix(runtime_config::PREFIX).await?;
+        let wal_drop_raw = c.get_prefix(wal_drop::PREFIX).await?;
         // M2: auto-policy controller config + cooldowns (single keys)
         // so the active policy + mode survive leader failover.
         let autopolicy_config_kv = c.get(b"autoPolicy/config").await?;
@@ -3466,6 +3477,24 @@ impl AutumnManager {
                 set.insert(row.key.clone(), row);
             }
             self.install_replayed_overrides(set);
+        }
+        {
+            let mut drops = wal_drop::Drops::new();
+            for kv in &wal_drop_raw.kvs {
+                let raw = str::from_utf8(&kv.key)
+                    .map_err(|e| anyhow::anyhow!("non-utf8 wal drop key: {e}"))?;
+                let at = wal_drop::parse_key(raw)
+                    .ok_or_else(|| anyhow::anyhow!("invalid wal drop key: {raw}"))?;
+                let row: persist::records::WalDropRecord =
+                    persist::decode(raw, &kv.value).map_err(Self::replay_decode_err)?;
+                if (row.extent_id, row.offset) != at {
+                    return Err(anyhow::anyhow!("{raw}: row names extent {} offset {}", row.extent_id, row.offset));
+                }
+                drops.insert(at, row);
+            }
+            *self.wal_drops.borrow_mut() = drops;
+            // Reports are a term's: each reader reports again.
+            self.wal_reports.borrow_mut().clear();
         }
         // Every replayed PS gets a fresh `--ps-dead-timeout-secs` window from now:
         // with no clock it would never be evicted, and an older clock — a

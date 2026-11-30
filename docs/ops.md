@@ -2133,6 +2133,55 @@ What a log extent's bytes are decides what happens, on whatever copy answers
   the scrub reports it clean, fence that shard's node to have the shard
   rebuilt from the others.
 
+**No copy decodes the record.** Nothing is dropped. The partition does not open
+(`autumn-op status` shows its PS `opening`; the PS log says `WAL-FAILSTOP:
+log_stream extent E offset O: damaged record (…) and no copy that answers
+decodes it. Nothing is dropped: bring another replica of the extent back, or
+see autumn-op wal-drop-record <P>`), or GC keeps the extent. There are two ways
+out:
+
+1. **Bring back a replica that holds the record.** The open retries on its own
+   (with a backoff up to 30 s) and reads it from that replica. The listing
+   names the copies that were tried (`tried [Replica { node_id: 3 }, …]`): a
+   replica missing from it was not asked. If you confirmed a drop and then
+   decide to wait for a replica instead, withdraw it first (`--cancel`): a
+   standing confirmation is applied at the next attempt that still finds no
+   copy answering with the record.
+2. **Give that one record up.** `autumn-op wal-drop-record` lists what
+   partitions reported:
+   ```bash
+   autumn-op wal-drop-record
+   # unreadable partition 25 extent 101 offset 102: 51 bytes, 2 readable record(s)
+   #   after it in the window read. CRC mismatch; no copy that answers decodes it
+   autumn-op wal-drop-record 25 --extent 101 --offset 102 --by alice
+   # shows it again, drops nothing, and prints the confirming command:
+   autumn-op wal-drop-record 25 --extent 101 --offset 102 --len 51 --by alice --yes
+   autumn-op wal-drop-record 25 --extent 101 --offset 102 --by alice --cancel
+   ```
+   The write in that record is lost for good: for a replay, an acked put or
+   delete; for a GC scan, a large value if the record holds a live one (reads
+   of that key then fail, they do not return "not found"; delete the key). The
+   confirmation is stored (it survives a manager restart), audited
+   (`autumn-op audit-log`, `op=wal_drop`), and removed when the extent is
+   deleted. The reader skips exactly those bytes at its next attempt and logs
+   `log record no copy decodes: dropped on an operator's confirmation …
+   confirmed_by=alice`; every other record is replayed. `--yes` needs `--len`,
+   the length the preview showed; if the partition has since reported another,
+   it is refused (`now reports N bytes`) and you look again. A report is kept
+   10 min after the partition last repeated it: an open repeats it every
+   attempt, a GC only when it runs (`autumn-op gc <P>` makes it report again).
+   A record listed with `its end is not known` (its length fields do not say
+   where it ends) cannot be dropped by command; only a replica that holds it
+   helps.
+
+Manual check, on a 3-node dev cluster: put five keys into one partition, `kill
+-9` the PS, flip one content byte of the third record in all three
+`extent-<tail>.dat` files, start the PS. The partition does not open and
+`autumn-op wal-drop-record` lists the record; preview it, then confirm with the
+`--len … --yes` command the preview prints; within 30 s the partition serves, the third key reads `key not found`, the other four
+read their values, and `autumn-op audit-log` shows the confirmation. Automated:
+`cargo test -p autumn-manager --test system_wal_drop_record --test wal_drop_etcd`.
+
 Automated: `cargo test -p autumn-manager --test system_wal_torn_tail --test system_log_damaged_record`.
 
 Unattended, the same thing happens through `auto-policy start gc-only`: the
@@ -2988,7 +3037,7 @@ cargo nextest run -p autumn-stream --lib takeover_probe ec3_fence
 #   commit_length_fences_an_open_extent_not_a_sealed_one                 PASS
 ```
 
-The extent node, the PS and the manager must run the same wire version (91);
+The extent node, the PS and the manager must run the same wire version (92);
 an older extent node is refused at the version handshake.
 
 ## Stale owner-epoch fence self-heal

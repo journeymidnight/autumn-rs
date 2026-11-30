@@ -261,6 +261,41 @@ fn replay_reads_past_a_rotted_replica_and_isolates_it() {
     });
 }
 
+/// Two replicas rotted at different records of one replay window, the third
+/// clean. The open reads from the clean one and has BOTH others isolated: the
+/// one read first, and the one whose damage lies further on.
+#[test]
+fn replay_isolates_every_replica_the_clean_one_proves_wrong() {
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+    let (dirs, addrs) = start_nodes(mgr_addr);
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let log_req = CreateStreamReq { replicates: 3, ec_data_shard: 3, ec_parity_shard: 0 };
+        let c = cluster(mgr_addr, dirs, addrs, log_req).await;
+        let (mgr, tail) = (&c.mgr, c.tail);
+
+        let first = first_replica_read(tail, 0, 3);
+        let replicates = extent_info(mgr, tail).await.replicates;
+        for (slot, record) in [(first, 5), ((first + 1) % 3, 9)] {
+            let dir = &c.dirs[c.node_ids.iter().position(|id| *id == replicates[slot]).expect("the replica's node")];
+            let dat = find_file(dir.path(), &format!("extent-{tail}.dat")).expect("replica .dat");
+            let at = a_content_byte(&std::fs::read(&dat).expect("read .dat"), record);
+            flip(&dat, at);
+        }
+
+        let a2 = pick_addr();
+        let (stop, join) = start_partition_server_stoppable(PS_ID, c.mgr_addr, a2);
+        let router = PsRouter::new(c.mgr_addr, a2);
+        let ps = served(&router, PART, b"k000").await;
+        assert_keys(&ps, PART, 0..KEYS).await;
+        let clean = (first + 2) % 3;
+        assert_eq!(extent_info(mgr, tail).await.avali, 1u32 << clean, "only the clean replica stays in service");
+        drop(ps);
+        stop.shutdown();
+        join.join().expect("join ps");
+    });
+}
+
 /// A replicated log extent shared by a split's two children, the replica GC
 /// reads first rotted inside a record. The left child's GC scans on from
 /// another replica, drops the extent from its log, and reports the rotted

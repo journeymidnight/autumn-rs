@@ -294,6 +294,9 @@ impl AutumnManager {
                     "could not drop the repair request of a deleted extent"
                 );
             }
+            if let Err(e) = self.forget_wal_drops(eid).await {
+                tracing::warn!(extent_id = eid, error = %e, "could not drop the confirmed wal drops of a deleted extent");
+            }
             if let Err(e) = self.enqueue_pending_deletes(vec![d]).await {
                 tracing::warn!(
                     extent_id = eid,
@@ -486,6 +489,9 @@ impl AutumnManager {
                         error = %e,
                         "could not drop the repair request of a deleted extent"
                     );
+                }
+                if let Err(e) = self.forget_wal_drops(eid).await {
+                    tracing::warn!(extent_id = eid, error = %e, "could not drop the confirmed wal drops of a deleted extent");
                 }
             }
             // Each enqueue is an etcd CAS via the inflight ledger, and its

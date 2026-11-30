@@ -39,8 +39,10 @@ Everything lives in `recover_partition` (`crates/partition-server/src/lib.rs`) +
    (seal-over-reachable seals the current tail + rolls a new tail onto healthy nodes);
    in the same pass, re-fetch the now-sealed ExtentInfo and go through the sealed
    cross-replica isolation of step 2 (no reopen needed).
-4. No copy decodes / a **truncated** (short) open tail / seal-and-roll
-   failure → no self-heal, fail loud.
+4. No copy decodes → the record is reported to the manager and the open fails loud;
+   it is skipped only when an operator confirmed dropping exactly that record
+   (`autumn-op wal-drop-record`; partition-server CLAUDE.md, "WAL-FAILSTOP"). A
+   **truncated** (short) open tail / seal-and-roll failure → fail loud.
 5. After the chunk loop ends and **before the partition serves**: for each bad extent,
    `invalidate_extent_cache` → re-fetch eversion → `report_corrupt_replica`
    (`MSG_REPORT_CORRUPT_REPLICA`). The manager clears the bad slot's `avali` bit + bumps

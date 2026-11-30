@@ -3727,17 +3727,29 @@ record and every record after it in the extent are dropped (replay) or punched
 
 **Damage is read from another copy** (`heal_log_window`, the one path for replay
 and GC). `StreamClient::read_range_copies` gives every independent copy of the
-window: one per lit replica, or for an EC extent one reconstruction per data
-shard the window covers with that shard left out. The first copy that decodes
-is used; a replica whose copy does not, or that answered short, is named
-corrupt (only while the extent is sealed); an EC culprit is only logged: a
-scrub isolates the shard when its checksums predate the damage, otherwise the
-shard stays in service until its node is fenced and the shard rebuilt (stream
-CLAUDE.md note 33) — the partition serves meanwhile, so "isolated before
-serving" holds for replicas, not for an EC shard.
-- Replay (`self_heal_replay_chunk`): the whole chunk window; the named replicas
-  are reported and isolated before the partition serves (A5). An open tail is
-  sealed and rolled first (A4).
+window that starts at the damaged record: one per lit replica, or for an EC
+extent one reconstruction per data shard the window covers with that shard
+left out. The question is asked about that ONE record (`select_best_copy`): a
+copy that decodes it is read on from — one with no damage in the window first,
+else the one that decodes furthest — and when the reader reaches that copy's
+own damage it asks again. Judging the window whole was wrong: with an earlier
+record rotted on one replica and a later one on all, no copy's window is
+clean, and the earlier record — intact on the others — was offered to the
+operator for dropping. A replica is named corrupt when its copy is damaged at
+a record the chosen copy decodes, at the record in question or further on in
+the window (or came back short), the extent sealed; a copy damaged where the
+chosen one has not decoded either is not named, and when no copy decodes the
+record nobody is. An EC culprit is only logged: a scrub isolates the
+shard when its checksums predate the damage, otherwise the shard stays in
+service until its node is fenced and the shard rebuilt (stream CLAUDE.md note
+33) — the partition serves meanwhile, so "isolated before serving" holds for
+replicas, not for an EC shard.
+- Replay (`replay_window` → `self_heal_replay_chunk`): from the damaged record
+  to the end of the chunk window, then decoding goes on over the clean copy's
+  bytes (a truncated serving replica is replaced whole first); the named
+  replicas are reported and isolated before the partition serves (A5). An open
+  tail is sealed and rolled first (A4). A replica is named only against a copy
+  that decodes: when none does, nothing says which is wrong.
 - GC (`run_gc` → `gc_window_from_another_copy`): from the damaged record to the
   end of the buffer, then the scan goes on over the clean copy's bytes. The
   named replicas are reported right before the punch, only when the extent
@@ -3745,18 +3757,77 @@ serving" holds for replicas, not for an EC shard.
   the manager takes a report only for an extent still on the reporter's stream,
   and an extent the punch frees needs no rebuild. If the recovery tick takes
   the rebuild's marker before the punch lands, the punch is refused and the
-  next GC pass scans the extent again. No copy decodes → `WAL-FAILSTOP … no
-  copy decodes it (tried […]) — keeping the extent`.
-- A copy is taken when its window decodes with no damaged record (a record it
-  is still waiting bytes for is the next window's to judge). Rot in different
-  records of one window on every replica is therefore not healed, though each
-  record has a good copy somewhere.
+  next GC pass scans the extent again. No copy decodes → the operator decides
+  (below); unconfirmed, `WAL-FAILSTOP … (tried […]) — keeping the extent`.
+- Rot in different records on different replicas is therefore healed record by
+  record; a record damaged on every copy that answers is not.
 - The heal runs on the partition's thread and holds one window per copy; it is
   the failure path only.
 
+**No copy decodes it: the operator decides** (`operator_drop`). The reader
+reports the record to the manager (`StreamClient::report_wal_damage`: extent,
+offset, length, readable records after it, the copies tried) and stops: the
+open fails with `WAL-FAILSTOP … no copy that answers decodes it (tried […]).
+Nothing is dropped: bring another replica of the extent back, or see autumn-op
+wal-drop-record <part>`, GC keeps the extent. The report's answer lists the
+drops an operator confirmed on that extent; the reader skips a record only
+when a confirmed drop has exactly the offset and length it computes itself,
+logs who confirmed it, and goes on with the next record. Another copy is
+always tried first, on every attempt, so a confirmation is not applied while a
+copy that answers decodes the record. "Answers" is the limit: a confirmation
+standing while the only good replica is down is applied at the next attempt,
+so it is withdrawn before waiting for a replica (docs/ops.md).
+
+The operator is consulted only on that answer. When the copies could not be
+read at all (layout fetch or read failure, an open tail that cannot be sealed)
+`self_heal_replay_chunk` is an `Err` and the open fails without looking up any
+confirmation.
+
+The length comes from the record's own length fields only
+(`wal_record::damaged_record_span`): both agreeing give its end (content rot,
+or a damaged sentinel); disagreeing, the one whose end lands on a record that
+decodes or on the extent's end. The bytes are never searched for the next
+record — a value can hold bytes that look like one — so a record whose lengths
+are both lost has no known end and cannot be dropped by command (manager
+CLAUDE.md, "Unreadable log records"). What counts as landing: a whole record
+that decodes, the extent's exact end, or at the extent's end the start of a
+record (a torn tail). The answer is three-way (`DamagedSpan`): `Known`,
+`Unknown` (the lengths do not say, whatever is read), or `NeedMore` — a
+candidate end past the bytes read, or on the start of a record with more of
+the extent to come, is not judged yet. A record the decoder calls damage
+before it is whole in the window (a damaged sentinel, disagreeing lengths) is
+such a case: the reader carries it and reads on (`OperatorWord::NeedMore`, up
+to two records of `MAX_PAYLOAD`) and reports only once its end is told or
+cannot be, so the length reported does not depend on where a read window
+happened to end.
+
+Tests: `crates/manager/tests/system_wal_drop_record.rs` — one record rotted on
+every replica of the log tail: not served, reported with its offset, length and
+the 34 readable records after it, a confirmation for another offset refused;
+confirmed → served with every other key and no replica isolated. Confirmed
+while no PS runs, then one replica restored: the open reads the record from it
+and nothing is dropped. The record in a flushed extent: GC keeps it and reports,
+reclaims it after the confirmation, and the confirmation goes with the extent.
+An earlier record rotted on the first-read replica only and a later one on
+all, in one window: only the later one is reported, the earlier key is there
+after the drop, and exactly the first-read replica is isolated.
+`system_wal_drop_record_chunked.rs` (1 MiB replay chunks, 300 KiB values): a
+record cut by the read window with its sentinel damaged everywhere is reported
+with its length and can be dropped. Ablations red: a confirmed drop never
+applied; the operator consulted before another copy; replicas named when no
+copy decodes (the open then fails its isolation report forever); a copy taken
+only when its whole window is clean (the earlier record is reported); the end
+of a damaged record never waited for (length 0).
+`wal_record::tests::a_damaged_records_span_is_what_its_lengths_say`,
+`tests::the_copy_that_decodes_the_record_is_taken_whatever_follows` (a copy
+damaged later in the window is named too; one only waiting for bytes proves
+nobody wrong).
+
 Tests: `crates/manager/tests/system_log_damaged_record.rs` — the replica a
 replay reads first rotted mid-log: the partition serves every key and exactly
-that replica is dark; an EC log extent with a rotted data shard (its sidecar
+that replica is dark; two replicas rotted at different records of one window:
+both are dark, only the clean one serves (red when only a copy damaged at the
+first record is named); an EC log extent with a rotted data shard (its sidecar
 gone) is reclaimed by GC; a replicated extent shared by a split's children, the
 replica GC reads first rotted: the left child drops it and that replica is
 isolated. `system_gc_damaged_record_relocation.rs`: live large values before

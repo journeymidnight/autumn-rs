@@ -4544,6 +4544,22 @@ impl StreamClient {
         Ok(())
     }
 
+    /// Tell the manager about a log record no copy decodes, and learn which
+    /// drops an operator confirmed on that extent (`autumn-op wal-drop-record`).
+    pub async fn report_wal_damage(&self, damage: WalDamage) -> Result<Vec<WalDrop>> {
+        let req = manager_rpc::rkyv_encode(&ReportWalDamageReq { damage });
+        let resp_data = self
+            .manager_call(MSG_REPORT_WAL_DAMAGE, req, Duration::from_secs(10))
+            .await?;
+        let resp: ReportWalDamageResp =
+            manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
+        self.note_manager_code(resp.code);
+        if resp.code != CODE_OK {
+            return Err(anyhow!("report_wal_damage refused: {}", resp.message));
+        }
+        Ok(resp.drops)
+    }
+
     /// Report the replicas whose copy of an SST block failed its CRC while
     /// another replica's copy passed (`read_range_copies`), so the manager
     /// isolates them — the row-stream twin of the WAL replay's report, under

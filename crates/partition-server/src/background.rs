@@ -4224,20 +4224,34 @@ async fn authoritative_sealed(part_sc: &StreamClient, eid: u64) -> Option<(u64, 
     Some((info.sealed_length, info.refs))
 }
 
-/// GC met a damaged record at `offset` of `extent_id`: the `len` bytes from
-/// there, from the first other copy that decodes (`heal_log_window`), and the
-/// replicas whose copy does not, with the layout they were read under. No copy
-/// decodes → the scan stops and the extent is kept.
-async fn gc_window_from_another_copy(
+/// How GC gets past a damaged record.
+enum PastDamage {
+    /// The window's bytes from another copy, the layout it was read under and
+    /// the replicas whose copy does not decode.
+    AnotherCopy { bytes: Bytes, eversion: u64, nodes: HashSet<u64> },
+    /// No copy decodes the record and an operator confirmed dropping it: skip
+    /// this many bytes. Nothing in them is relocated.
+    Dropped(usize),
+    /// No copy decodes the record and its end is past the bytes scanned.
+    NeedMore,
+}
+
+/// GC met a damaged record at `offset` of `extent_id` (`window` = the bytes
+/// scanned from there). The first other copy that decodes (`heal_log_window`)
+/// is scanned instead; with none, the record is skipped only on an operator's
+/// confirmation (`operator_drop`), else the scan stops and the extent is kept.
+async fn gc_past_damaged_record(
+    part: &Rc<RefCell<PartitionData>>,
     part_sc: &Rc<StreamClient>,
     extent_id: u64,
     offset: u64,
-    len: u64,
+    window: &Bytes,
     sealed_length: u64,
     reason: &'static str,
-) -> Result<(Bytes, u64, HashSet<u64>)> {
+) -> Result<PastDamage> {
+    let len = window.len() as u64;
     let more = sealed_length.saturating_sub(offset + len);
-    let healed = crate::heal_log_window(part_sc, extent_id, offset, len, more)
+    let healed = crate::heal_log_window(part_sc, extent_id, offset, len, more, true)
         .await
         .with_context(|| {
             format!(
@@ -4245,21 +4259,25 @@ async fn gc_window_from_another_copy(
                  offset {offset} ({reason}) and no other copy could be read"
             )
         })?;
-    let Some((_records, _consumed, bytes)) = healed.clean else {
-        return Err(anyhow!(
-            "WAL-FAILSTOP: GC hit a damaged log_stream record on extent {extent_id} at offset \
-             {offset} ({reason}) and no copy decodes it (tried {:?}) — keeping the extent",
-            healed.tried
-        ));
-    };
-    tracing::warn!(
-        extent_id,
-        offset,
-        reason,
-        corrupt_replicas = ?healed.corrupt_nodes,
-        "GC: damaged record on the copy read; scanning another copy from there"
-    );
-    Ok((bytes, healed.eversion, healed.corrupt_nodes))
+    if let Some(bytes) = healed.copy {
+        tracing::warn!(
+            extent_id,
+            offset,
+            reason,
+            corrupt_replicas = ?healed.corrupt_nodes,
+            "GC: damaged record on the copy read; scanning another copy from there"
+        );
+        return Ok(PastDamage::AnotherCopy { bytes, eversion: healed.eversion, nodes: healed.corrupt_nodes });
+    }
+    let part_id = part.borrow().part_id;
+    match crate::operator_drop(part_sc, part_id, extent_id, offset, window, more, reason, &healed.tried).await {
+        crate::OperatorWord::Skip(span) => Ok(PastDamage::Dropped(span)),
+        crate::OperatorWord::NeedMore => Ok(PastDamage::NeedMore),
+        crate::OperatorWord::Stop => Err(anyhow!(
+            "{} — keeping the extent",
+            crate::unreadable_record_message(part_id, extent_id, offset, reason, &healed.tried)
+        )),
+    }
 }
 
 /// Before the punch (the manager takes a report only for an extent still on
@@ -4408,41 +4426,18 @@ pub(crate) async fn run_gc(
             Bytes::from(b)
         };
 
-        let (consumed, damage) = process_gc_chunk(
-            part,
-            extent_id,
-            &rg,
-            buf_base_offset,
-            &buf,
-            sealed_length,
-            &mut moved,
-            &mut batch,
-            &mut rate_limiter,
-            &rate_ctrl,
-        )
-        .await?;
-        if let Some(reason) = damage {
-            // From the damaged record on, scan another copy's bytes instead.
-            let at = buf_base_offset + consumed as u64;
-            let (rest, eversion, nodes) = gc_window_from_another_copy(
-                &part_sc,
-                extent_id,
-                at,
-                (buf.len() - consumed) as u64,
-                sealed_length,
-                reason,
-            )
-            .await?;
-            if damaged_replicas.0 != eversion {
-                damaged_replicas = (eversion, HashSet::new());
-            }
-            damaged_replicas.1.extend(nodes);
+        // Scan the buffer. From a damaged record on, over another copy's
+        // bytes; past a record no copy decodes only when an operator
+        // confirmed dropping it.
+        let mut base = buf_base_offset;
+        let mut bytes = buf;
+        loop {
             let (consumed, damage) = process_gc_chunk(
                 part,
                 extent_id,
                 &rg,
-                at,
-                &rest,
+                base,
+                &bytes,
                 sealed_length,
                 &mut moved,
                 &mut batch,
@@ -4450,16 +4445,31 @@ pub(crate) async fn run_gc(
                 &rate_ctrl,
             )
             .await?;
-            if let Some(reason) = damage {
-                return Err(anyhow!(
-                    "run_gc extent {extent_id}: the copy that decoded at {at} no longer does \
-                     at {} ({reason})",
-                    at + consumed as u64
-                ));
+            let Some(reason) = damage else {
+                carry = bytes[consumed..].to_vec();
+                break;
+            };
+            let at = base + consumed as u64;
+            let window = bytes.slice(consumed..);
+            match gc_past_damaged_record(part, &part_sc, extent_id, at, &window, sealed_length, reason).await? {
+                PastDamage::AnotherCopy { bytes: rest, eversion, nodes } => {
+                    if damaged_replicas.0 != eversion {
+                        damaged_replicas = (eversion, HashSet::new());
+                    }
+                    damaged_replicas.1.extend(nodes);
+                    base = at;
+                    bytes = rest;
+                }
+                PastDamage::Dropped(span) => {
+                    base = at + span as u64;
+                    bytes = window.slice(span..);
+                }
+                // Its end is past what was read: scan it again with the next chunk.
+                PastDamage::NeedMore => {
+                    carry = window.to_vec();
+                    break;
+                }
             }
-            carry = rest[consumed..].to_vec();
-        } else if consumed < buf.len() {
-            carry = buf[consumed..].to_vec();
         }
 
         // read-side throttle: a 64 MiB chunk read against an
@@ -5152,7 +5162,7 @@ pub(crate) async fn read_value_from_log(
 #[cfg(test)]
 mod gc_streaming_tests {
     use super::ensure_gc_scan_complete;
-    use crate::{decode_records_chunk, encode_record};
+    use crate::{decode_records_until_damage, encode_record};
 
     fn rec(op: u8, key: &[u8], value: &[u8]) -> Vec<u8> {
         encode_record(op, key, value, 0)
@@ -5163,7 +5173,7 @@ mod gc_streaming_tests {
         let prefix = rec(0x80, b"mem/old", &[1; 8192]);
         let live = rec(0x80, b"mem/live", &[2; 8192]);
         let sealed_length = (prefix.len() + live.len()) as u64;
-        assert_eq!(decode_records_chunk(&prefix, 0).unwrap().0.len(), 1);
+        assert_eq!(decode_records_until_damage(&prefix, 0, |_| {}).0.len(), 1);
         for scanned in [0, prefix.len() as u64] {
             let error = ensure_gc_scan_complete(42, scanned, sealed_length).unwrap_err();
             assert!(error.to_string().contains("refusing to punch"));

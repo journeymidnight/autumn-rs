@@ -425,6 +425,9 @@ failover via `rotate_manager` on connection error.
 
 - `mgr_call(msg_type, payload)` — raw manager RPC.
 - `mgr_call_retry(msg_type, payload, max_retries)` — with round-robin retry.
+- `wal_damage_list(part_id)` / `wal_drop_record(req)` — what partitions
+  reported unreadable in their log and the operator's confirmation of a drop
+  (`autumn-op wal-drop-record`), leader-routed.
 - `runtime_config_get()` / `runtime_config_set(key, Option<value>, set_by)` — the
   operator's runtime parameter overrides (`autumn-op config`), leader-routed.
 - `cluster_overview()` / `list_node_states()` — the overview and the EN states,

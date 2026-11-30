@@ -176,6 +176,8 @@ fn op_name(b: u8) -> &'static str {
         AUDIT_OP_REMOVE_PS => "remove_ps",
         AUDIT_OP_REMOVE_MANAGER => "remove_manager",
         AUDIT_OP_RUNTIME_CONFIG => "runtime_config",
+        AUDIT_OP_WAL_DROP => "wal_drop",
+        AUDIT_OP_WAL_DROP_CANCEL => "wal_drop_cancel",
         AUDIT_OP_FORCE_EC_CONVERT => "force_ec_convert",
         AUDIT_OP_FORCE_ABANDON_EC_MARKER => "force_abandon_ec_marker",
         AUDIT_OP_REPAIR => "repair",
@@ -444,6 +446,9 @@ async fn run(args: Args) -> Result<()> {
         Command::Config(cmd) => cmd_config(&client, args.json, cmd).await?,
         Command::PsRemove { ps_id, by } => {
             cmd_remove_member(&client, args.json, MEMBER_ROLE_PS, ps_id, by).await?
+        }
+        Command::WalDropRecord { part_id, target, len, by, yes, cancel } => {
+            cmd_wal_drop_record(&client, args.json, part_id, target, len, by, yes, cancel).await?
         }
         Command::ManagerRemove { manager_id, by } => {
             cmd_remove_member(&client, args.json, MEMBER_ROLE_MANAGER, manager_id, by).await?
@@ -2139,6 +2144,140 @@ async fn cmd_remove_member(
         std::process::exit(2);
     }
     Ok(())
+}
+
+/// `wal-drop-record`: list what partitions cannot read, or preview / confirm
+/// / cancel the drop of one record.
+#[allow(clippy::too_many_arguments)]
+async fn cmd_wal_drop_record(
+    client: &ClusterClient,
+    json: bool,
+    part_id: u64,
+    target: Option<(u64, u64)>,
+    len: Option<u64>,
+    by: String,
+    yes: bool,
+    cancel: bool,
+) -> Result<()> {
+    let damage_json = |d: &WalDamage| {
+        serde_json::json!({
+            "part_id": d.part_id, "extent_id": d.extent_id, "offset": d.offset, "len": d.len,
+            "records_after": d.records_after, "detail": d.detail, "reported_at": d.reported_at,
+        })
+    };
+    let drop_json = |d: &WalDrop| {
+        serde_json::json!({
+            "part_id": d.part_id, "extent_id": d.extent_id, "offset": d.offset, "len": d.len,
+            "by": d.by, "at": d.at,
+        })
+    };
+    let Some((extent_id, offset)) = target else {
+        let list = client.wal_damage_list(part_id).await?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "reported": list.reported.iter().map(damage_json).collect::<Vec<_>>(),
+                    "confirmed": list.confirmed.iter().map(drop_json).collect::<Vec<_>>(),
+                }))?
+            );
+            return Ok(());
+        }
+        if list.reported.is_empty() && list.confirmed.is_empty() {
+            println!("no unreadable log record reported, none confirmed dropped");
+        }
+        for d in &list.reported {
+            println!("{}", describe_wal_damage(d));
+        }
+        for d in &list.confirmed {
+            println!(
+                "confirmed  partition {} extent {} offset {}: {} bytes dropped, by {} at {}",
+                d.part_id, d.extent_id, d.offset, d.len, d.by, d.at
+            );
+        }
+        return Ok(());
+    };
+    if by.is_empty() {
+        bail!("--by is required");
+    }
+    if !yes && !cancel {
+        // Preview: what a confirmation would give up, and the command for it.
+        let list = client.wal_damage_list(part_id).await?;
+        if let Some(d) = list.reported.iter().find(|d| (d.part_id, d.extent_id, d.offset) == (part_id, extent_id, offset)) {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&damage_json(d))?);
+            } else {
+                println!("{}", describe_wal_damage(d));
+                if d.len == 0 {
+                    println!("not dropped. Only a replica that holds the record helps.");
+                } else {
+                    println!("not dropped. Confirming gives this one record up for good:");
+                    println!(
+                        "  autumn-op wal-drop-record {part_id} --extent {extent_id} --offset {offset} --len {} --by {by} --yes",
+                        d.len
+                    );
+                }
+            }
+            return Ok(());
+        }
+        if let Some(d) = list.confirmed.iter().find(|d| (d.extent_id, d.offset) == (extent_id, offset)) {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&drop_json(d))?);
+            } else {
+                println!(
+                    "already confirmed: partition {} extent {} offset {}, {} bytes, by {} at {}",
+                    d.part_id, d.extent_id, d.offset, d.len, d.by, d.at
+                );
+            }
+            return Ok(());
+        }
+        bail!(
+            "partition {part_id} has reported no unreadable record at extent {extent_id} offset {offset} \
+             (`autumn-op wal-drop-record {part_id}` lists what it reported)"
+        );
+    }
+    // The length is the one the operator read off the preview; the manager
+    // refuses if the partition now reports another.
+    let (op, len) = if cancel { (WAL_DROP_CANCEL, 0) } else { (WAL_DROP_CONFIRM, len.unwrap_or(0)) };
+    let resp = client.wal_drop_record(WalDropRecordReq { part_id, extent_id, offset, len, by, op }).await?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "code": resp.code,
+                "message": resp.message,
+                "drop": resp.drop.as_ref().map(drop_json),
+            }))?
+        );
+    } else if resp.code != CODE_OK {
+        println!("wal-drop-record: code={} {}", resp.code, resp.message);
+    } else if let Some(d) = &resp.drop {
+        let what = if cancel { "confirmation withdrawn" } else { "confirmed" };
+        println!(
+            "wal-drop-record: {what}: partition {} extent {} offset {}, {} bytes{}",
+            d.part_id,
+            d.extent_id,
+            d.offset,
+            d.len,
+            if cancel { "" } else { "; the partition skips it at its next attempt, only while no copy decodes it" }
+        );
+    }
+    if resp.code != CODE_OK {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+fn describe_wal_damage(d: &WalDamage) -> String {
+    let span = if d.len == 0 {
+        "its end is not known (it cannot be dropped by command)".to_string()
+    } else {
+        format!("{} bytes, {} readable record(s) after it in the window read", d.len, d.records_after)
+    };
+    format!(
+        "unreadable partition {} extent {} offset {}: {span}. {} (reported at {})",
+        d.part_id, d.extent_id, d.offset, d.detail, d.reported_at
+    )
 }
 
 async fn cmd_set_stream_ec(

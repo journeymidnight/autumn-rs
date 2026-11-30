@@ -30,7 +30,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use super::{
     PersistRecord, RECORD_TYPE_AUDIT, RECORD_TYPE_DISK, RECORD_TYPE_NAMESPACE,
     RECORD_TYPE_EXTENT, RECORD_TYPE_MEMBER, RECORD_TYPE_NODE, RECORD_TYPE_PARTITION,
-    RECORD_TYPE_REGION, RECORD_TYPE_RUNTIME_OVERRIDE, RECORD_TYPE_STREAM,
+    RECORD_TYPE_REGION, RECORD_TYPE_RUNTIME_OVERRIDE, RECORD_TYPE_STREAM, RECORD_TYPE_WAL_DROP,
     RECORD_TYPE_PRINCIPAL_ACCOUNT,
 };
 
@@ -523,6 +523,29 @@ impl PersistRecord for RuntimeOverrideRecord {
     const RECORD_TYPE: u8 = RECORD_TYPE_RUNTIME_OVERRIDE;
     const FORMAT_VERSION: u8 = 1;
     const NAME: &'static str = "runtime override";
+}
+
+// ── confirmed log record drops ──────────────────────────────────────────────
+
+/// `walDrop/<extent>/<offset>` — an operator confirmed that the unreadable
+/// log record at `[offset, offset+len)` of the extent is given up
+/// (`autumn-op wal-drop-record`).
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub(crate) struct WalDropRecord {
+    pub extent_id: u64,
+    pub offset: u64,
+    pub len: u64,
+    /// The partition whose report was confirmed.
+    pub part_id: u64,
+    pub by: String,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+impl PersistRecord for WalDropRecord {
+    const RECORD_TYPE: u8 = RECORD_TYPE_WAL_DROP;
+    const FORMAT_VERSION: u8 = 1;
+    const NAME: &'static str = "wal drop";
 }
 
 // ── streams ─────────────────────────────────────────────────────────────────

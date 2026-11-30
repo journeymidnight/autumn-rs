@@ -1896,6 +1896,57 @@ impl ClusterClient {
         Ok(resp.entries)
     }
 
+    /// The log records partitions reported unreadable and the drops an
+    /// operator confirmed (`MSG_WAL_DAMAGE_LIST`, admin; `part_id` 0 = all).
+    /// Leader-routed.
+    pub async fn wal_damage_list(
+        &self,
+        part_id: u64,
+    ) -> Result<autumn_rpc::manager_rpc::WalDamageListResp> {
+        use autumn_rpc::manager_rpc::{WalDamageListReq, WalDamageListResp, MSG_WAL_DAMAGE_LIST};
+        let managers = self.manager_addrs.len().max(1) as u32;
+        let resp: WalDamageListResp = self
+            .mgr_call_leader(
+                MSG_WAL_DAMAGE_LIST,
+                rkyv_encode(&WalDamageListReq { part_id }),
+                "wal_damage_list",
+                managers,
+                managers + 2,
+                |b| {
+                    let r: WalDamageListResp = rkyv_decode(b).map_err(|e| anyhow!("{e}"))?;
+                    Ok((r.code, r))
+                },
+            )
+            .await?;
+        if resp.code != autumn_rpc::manager_rpc::CODE_OK {
+            return Err(anyhow!("wal_damage_list failed: {}", resp.message));
+        }
+        Ok(resp)
+    }
+
+    /// Confirm or withdraw the drop of one unreadable log record
+    /// (`MSG_WAL_DROP_RECORD`, admin). Leader-routed. The reply's code says
+    /// whether the manager took it.
+    pub async fn wal_drop_record(
+        &self,
+        req: autumn_rpc::manager_rpc::WalDropRecordReq,
+    ) -> Result<autumn_rpc::manager_rpc::WalDropRecordResp> {
+        use autumn_rpc::manager_rpc::{WalDropRecordResp, MSG_WAL_DROP_RECORD};
+        let managers = self.manager_addrs.len().max(1) as u32;
+        self.mgr_call_leader(
+            MSG_WAL_DROP_RECORD,
+            rkyv_encode(&req),
+            "wal_drop_record",
+            managers,
+            managers + 2,
+            |b| {
+                let r: WalDropRecordResp = rkyv_decode(b).map_err(|e| anyhow!("{e}"))?;
+                Ok((r.code, r))
+            },
+        )
+        .await
+    }
+
     /// Set (`Some`) or drop (`None`) one runtime override
     /// (`MSG_SET_RUNTIME_CONFIG`, admin). Leader-routed.
     pub async fn runtime_config_set(

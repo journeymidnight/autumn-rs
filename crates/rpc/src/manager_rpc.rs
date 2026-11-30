@@ -1778,6 +1778,104 @@ pub const MSG_SET_RUNTIME_CONFIG: u8 = 0x68;
 /// sealed length, `last_ex_info` = the sealed tail). Leader-gated; a peer call.
 pub const MSG_SEAL_TAIL: u8 = 0x69;
 
+/// A partition server met a log record that no copy decodes (a replay, or a
+/// GC scan). The manager keeps the report for `autumn-op wal-drop-record` to
+/// show, and answers with the drops an operator confirmed on that extent.
+/// Request: `ReportWalDamageReq`; response: `ReportWalDamageResp`.
+/// Leader-gated; a peer call.
+pub const MSG_REPORT_WAL_DAMAGE: u8 = 0x6A;
+/// Confirm (or withdraw) dropping one unreadable log record a partition
+/// reported. Request: `WalDropRecordReq`; response: `WalDropRecordResp`.
+/// Leader-gated; admin only; audited.
+pub const MSG_WAL_DROP_RECORD: u8 = 0x6B;
+/// What partitions reported unreadable, and what was confirmed. Request:
+/// `WalDamageListReq`; response: `WalDamageListResp`. Leader-gated; admin only.
+pub const MSG_WAL_DAMAGE_LIST: u8 = 0x6C;
+
+/// A log record no copy decodes.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct WalDamage {
+    pub part_id: u64,
+    pub extent_id: u64,
+    /// Where the record starts in the extent.
+    pub offset: u64,
+    /// The record's length, as its own length fields say. 0 = they do not
+    /// say; such a record cannot be dropped by command.
+    pub len: u64,
+    /// Readable records after it in the window the reporter read.
+    pub records_after: u32,
+    /// Why it does not decode, and the copies that were tried.
+    pub detail: String,
+    /// Unix seconds of the latest report (set by the manager).
+    pub reported_at: i64,
+}
+
+/// A drop an operator confirmed: the reader skips exactly `[offset,
+/// offset+len)` of `extent_id` when no copy decodes the record there.
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+pub struct WalDrop {
+    pub extent_id: u64,
+    pub offset: u64,
+    pub len: u64,
+    /// The partition whose report was confirmed.
+    pub part_id: u64,
+    pub by: String,
+    /// Unix seconds.
+    pub at: i64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ReportWalDamageReq {
+    pub damage: WalDamage,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct ReportWalDamageResp {
+    pub code: u8,
+    pub message: String,
+    /// The confirmed drops on the reported extent.
+    pub drops: Vec<WalDrop>,
+}
+
+pub const WAL_DROP_CONFIRM: u8 = 1;
+pub const WAL_DROP_CANCEL: u8 = 2;
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct WalDropRecordReq {
+    pub part_id: u64,
+    pub extent_id: u64,
+    pub offset: u64,
+    /// Confirm: the record's length as the operator was shown it. The manager
+    /// refuses when its current report says another. Ignored by a cancel.
+    pub len: u64,
+    pub by: String,
+    /// `WAL_DROP_CONFIRM` or `WAL_DROP_CANCEL`.
+    pub op: u8,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct WalDropRecordResp {
+    pub code: u8,
+    pub message: String,
+    /// The drop as recorded (confirm) or as it was (cancel).
+    pub drop: Option<WalDrop>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct WalDamageListReq {
+    /// 0 = every partition.
+    pub part_id: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Debug, Clone, Default)]
+pub struct WalDamageListResp {
+    pub code: u8,
+    pub message: String,
+    /// Reported in the last few minutes and not confirmed.
+    pub reported: Vec<WalDamage>,
+    pub confirmed: Vec<WalDrop>,
+}
+
 /// One runtime override. `key` = `<role>.<flag>` (`ps.gc-rate-bytes-per-sec`).
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct RuntimeConfigEntry {
@@ -2095,6 +2193,9 @@ pub const AUDIT_OP_REMOVE_PS: u8 = 16;
 pub const AUDIT_OP_REMOVE_MANAGER: u8 = 17;
 /// `reason` carries `<key> = <value>` or `unset <key>`.
 pub const AUDIT_OP_RUNTIME_CONFIG: u8 = 18;
+/// `extent_id` is the extent; `reason` carries the partition, offset and length.
+pub const AUDIT_OP_WAL_DROP: u8 = 19;
+pub const AUDIT_OP_WAL_DROP_CANCEL: u8 = 20;
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, Default)]
 pub struct MgrAuditEntry {
@@ -2809,6 +2910,8 @@ pub fn is_admin_mgr_msg(msg_type: u8) -> bool {
             | MSG_AUTOPOLICY_GET
             | MSG_AUTOPOLICY_SET
             | MSG_SET_RUNTIME_CONFIG
+            | MSG_WAL_DROP_RECORD
+            | MSG_WAL_DAMAGE_LIST
     )
     // MSG_REGISTER_NODE is NOT listed: the EXTENT NODE self-registers with it
     // over its Peer connection at startup and after a manager restart
