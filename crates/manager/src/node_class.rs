@@ -201,7 +201,6 @@ impl AutumnManager {
             self.store.inner.borrow_mut().disks.entry(disk_id).or_insert_with(|| {
                 crate::persist::records::DiskRecord {
                     disk_id,
-                    online: true,
                     uuid: format!("disk-{disk_id}"),
                 }
             });

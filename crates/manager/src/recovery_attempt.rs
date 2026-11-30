@@ -236,7 +236,6 @@ mod tests {
                 DiskRecord {
                     disk_id: 90,
                     uuid: "disk".into(),
-                    online: true,
                 },
             );
         }

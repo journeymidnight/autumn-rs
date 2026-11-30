@@ -35,6 +35,10 @@ pub(crate) struct MetadataState {
     pub extents: HashMap<u64, crate::persist::records::ExtentRecord>,
     pub nodes: HashMap<u64, crate::persist::records::NodeRecord>,
     pub disks: HashMap<u64, crate::persist::records::DiskRecord>,
+    /// Disks the manager holds offline: a node that did not answer `df`, a
+    /// disk its node reported faulted, a node a quorum of partition servers
+    /// reported. Live state, never persisted; absent = online.
+    pub offline_disks: HashSet<u64>,
     pub owner_epochs: HashMap<String, i64>,
     pub next_revision: i64,
     pub partitions: HashMap<u64, crate::persist::records::PartitionRecord>,
@@ -81,6 +85,11 @@ pub struct EnDfReport {
 }
 
 impl MetadataState {
+    /// `None` for a disk with no record.
+    pub fn disk_online(&self, disk_id: u64) -> Option<bool> {
+        self.disks.contains_key(&disk_id).then(|| !self.offline_disks.contains(&disk_id))
+    }
+
     pub fn alloc_ids(&mut self, count: u64) -> (u64, u64) {
         let start = self.next_id.max(1);
         let end = start + count;

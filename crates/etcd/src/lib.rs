@@ -121,6 +121,36 @@ impl EtcdConfig {
             credentials: None,
         }
     }
+
+    /// TLS from `cacert` (with an optional client `cert` + `key`) and the
+    /// etcd user with the password in `password_file` (trailing newline
+    /// dropped): what `--etcd-cacert` / `--etcd-cert` / `--etcd-key` /
+    /// `--etcd-user` / `--etcd-password-file` name. A file that does not
+    /// load is an error.
+    pub fn from_files(
+        endpoints: Vec<EtcdEndpoint>,
+        cacert: Option<&Path>,
+        cert: Option<&Path>,
+        key: Option<&Path>,
+        user: Option<String>,
+        password_file: Option<&Path>,
+    ) -> Result<Self> {
+        let tls = match cacert {
+            None => None,
+            Some(ca) => Some(TlsConfig::from_pem_files(ca, cert.zip(key)).context("etcd TLS")?),
+        };
+        let credentials = match (user, password_file) {
+            (Some(user), Some(path)) => {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("read --etcd-password-file {}", path.display()))?;
+                let password = text.trim_end_matches(['\n', '\r']).to_string();
+                anyhow::ensure!(!password.is_empty(), "--etcd-password-file {} is empty", path.display());
+                Some(Credentials { user, password })
+            }
+            _ => None,
+        };
+        Ok(Self { endpoints, tls, credentials })
+    }
 }
 
 /// A connection that moves to the next endpoint when the current one fails.

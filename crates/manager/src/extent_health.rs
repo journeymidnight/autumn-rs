@@ -232,7 +232,7 @@ impl FactSources<'_> {
                     .get(&ex.extent_id)
                     .is_some_and(|bits| bits & (1u32 << slot) != 0),
             disk_faulted: disk_id.is_some_and(|d| self.faulted.contains(&d)),
-            disk_online: disk_id.and_then(|d| s.disks.get(&d)).map(|d| d.online),
+            disk_online: disk_id.and_then(|d| s.disk_online(d)),
         }
     }
 }

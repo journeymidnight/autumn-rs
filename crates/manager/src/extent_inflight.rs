@@ -1229,7 +1229,7 @@ mod tests {
             },
         );
         let task = RecoveryTask { extent_id: 20, replace_id: 1, node_id: 9, start_time: 0 };
-        m.store.inner.borrow_mut().disks.get_mut(&90).unwrap().online = false;
+        m.store.inner.borrow_mut().offline_disks.insert(90);
         assert!(m.capture_recovery_attempt(&task).is_ok());
         m.faulted_disks.borrow_mut().insert(90);
         assert!(m.capture_recovery_attempt(&task).is_err());
@@ -1292,7 +1292,6 @@ mod tests {
                 10,
                 crate::persist::records::DiskRecord {
                     disk_id: 10,
-                    online: true,
                     uuid: String::new(),
                 },
             );
@@ -1347,10 +1346,8 @@ mod tests {
             m.store
                 .inner
                 .borrow_mut()
-                .disks
-                .get_mut(&10)
-                .unwrap()
-                .online = false;
+                .offline_disks
+                .insert(10);
             assert!(m
                 .release_recovery_markers_for_healthy_slots()
                 .await
@@ -1358,10 +1355,8 @@ mod tests {
             m.store
                 .inner
                 .borrow_mut()
-                .disks
-                .get_mut(&10)
-                .unwrap()
-                .online = true;
+                .offline_disks
+                .remove(&10);
             m.extent_corrupt_slots.borrow_mut().insert(20, 1);
             assert!(m
                 .release_recovery_markers_for_healthy_slots()
@@ -1452,7 +1447,6 @@ mod tests {
                 10,
                 crate::persist::records::DiskRecord {
                     disk_id: 10,
-                    online: true,
                     uuid: String::new(),
                 },
             );
@@ -1525,7 +1519,6 @@ mod tests {
                 10,
                 crate::persist::records::DiskRecord {
                     disk_id: 10,
-                    online: true,
                     uuid: String::new(),
                 },
             );
@@ -1553,7 +1546,6 @@ mod tests {
                 90,
                 crate::persist::records::DiskRecord {
                     disk_id: 90,
-                    online: true,
                     ..Default::default()
                 },
             );
@@ -1625,7 +1617,6 @@ mod tests {
                     disk,
                     crate::persist::records::DiskRecord {
                         disk_id: disk,
-                        online: true,
                         uuid: String::new(),
                     },
                 );
@@ -1724,7 +1715,6 @@ mod tests {
                 10,
                 crate::persist::records::DiskRecord {
                     disk_id: 10,
-                    online: true,
                     uuid: String::new(),
                 },
             );
@@ -1808,7 +1798,6 @@ mod tests {
                     disk,
                     crate::persist::records::DiskRecord {
                         disk_id: disk,
-                        online: true,
                         uuid: String::new(),
                     },
                 );
@@ -1954,7 +1943,6 @@ mod tests {
                     disk,
                     crate::persist::records::DiskRecord {
                         disk_id: disk,
-                        online: true,
                         uuid: String::new(),
                     },
                 );

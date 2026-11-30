@@ -319,7 +319,7 @@ All writes go through the leader-fenced `txn_fenced` (below). On promotion
 | Prefix / key | Value | Notes |
 |---|---|---|
 | `nodes/<id>` | `persist::NodeRecord` | EN record; identity is `node_uuid`, not address |
-| `disks/<id>` | `persist::DiskRecord` | manager-allocated `disk_id` |
+| `disks/<id>` | `persist::DiskRecord` (format 2: id + uuid; `disk_convert` from 1) | manager-allocated `disk_id` |
 | `streams/<id>` | `persist::StreamRecord` | membership RMW is value-CAS'd |
 | `extents/<id>` | `persist::ExtentRecord` | `refs` RMW is value-CAS'd |
 | `partitions/<id>` | `persist::PartitionRecord` | key range |
@@ -983,9 +983,9 @@ Its fence input is the same as the dispatcher's: the slot's disk class being
 needed more; Maintenance can no longer be written over a fence.)
 
 One state looks healthy but must KEEP the marker (found in review): between a
-promotion and the source node's first `df`, `faulted_disks` is empty and
-`disks/<id>` replays `online: true`, so a genuinely faulted disk reads as
-healthy. For DISPATCH that gap is the safe direction (keep the copy); for
+promotion and the source node's first `df`, `faulted_disks` and
+`offline_disks` are empty (both live state, never replayed), so a genuinely
+faulted disk reads as healthy. For DISPATCH that gap is the safe direction (keep the copy); for
 RELEASE the sign flips and it would discard a real, possibly mid-copy rebuild
 after an ordinary failover. `has_first_hand_df` gates on `node_max_free`,
 which only a successful `df` writes and replay never seeds.
@@ -1104,7 +1104,8 @@ reports it `online: true`. That mapping (`DiskFS::online()` is
 itself, and `health_state_machine_transitions` pins it.
 
 `apply_df_disk_health` also stores the payload's per-disk `online` into
-`s.disks`, and only for disks the reporting node OWNS. It used to set every one
+`offline_disks` (`MetadataState`, memory only; `disks/<id>` holds the disk's
+identity alone, format 2), and only for disks the reporting node OWNS. It used to set every one
 of the node's disks online on any successful df — on the stated grounds that
 the payload's disk ids were EN-local and unrelated to the manager's, which is
 false — and since a node with one dead disk still answers df, that overwrote
@@ -1466,8 +1467,8 @@ unregistered / tombstoned / `Fenced` → `Fence`; `Maintenance` → `Suspected`;
 auto-state (`Online` → `Health`). An override only makes a node worse.
 `disk_class`: the node's class, narrowed by what the node itself reports in its df —
 Faulted → `Fence`, Full → `Full` (keeps its copies and the work on them, takes no new
-data). A disk record's `online` bit plays no part: a single df timeout clears it
-node-wide. `Classes` (`classes()`) snapshots both for a pass over many extents.
+data). A disk's online state (`offline_disks`) plays no part: a single df
+timeout clears it node-wide. `Classes` (`classes()`) snapshots both for a pass over many extents.
 Abnormal = `Suspected` | `Fence`: the work it takes part in is cancelled. A node
 carries one override: `set_node_maintenance` refuses a `Fenced` node.
 
@@ -1618,8 +1619,9 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
 - **Nodes, owner locks and inode leases compare too; a debug build checks it.**
   `nodes/<id>` compares with memory's record (absent for a new node, each new disk
   absent); `node_override/<id>` and `decommissioned/<id>` with memory's override and
-  tombstone; a removed node's `disks/<id>` with the registered record — `online`
-  changes in memory only (`disk_record_was`). Owner locks and inode leases are in
+  tombstone; a removed node's `disks/<id>` with memory's record. A disk's
+  online state is not in the record (`offline_disks`, memory only), so the
+  recovery commit's compare of its target disk no longer depends on it. Owner locks and inode leases are in
   their own bullets. In a debug build `fenced_txn` asserts every put and delete has
   a compare on its own key and that no delete is a range; leader election and
   presence write through the raw client, not `fenced_txn`.

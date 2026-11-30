@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use autumn_manager::AutumnManager;
 use autumn_params::manager::ManagerParams;
 use autumn_params::Positional;
-use autumn_etcd::{Credentials, EtcdConfig, EtcdEndpoint, TlsConfig};
+use autumn_etcd::{EtcdConfig, EtcdEndpoint};
 
 // allocator hygiene — see crates/server/src/bin/extent_node.rs for
 // the rationale and the MALLOC_CONF tuning explanation. Manager's peak
@@ -58,26 +58,14 @@ fn resolve_address_flags(params: &ManagerParams) -> Result<Vec<EtcdEndpoint>, St
 /// TLS and the etcd user from their flags; a file that does not load stops
 /// the start.
 fn etcd_config(params: &ManagerParams, endpoints: Vec<EtcdEndpoint>) -> Result<EtcdConfig> {
-    let tls = match params.etcd_cacert.get() {
-        None => None,
-        Some(ca) => {
-            let cert = params.etcd_cert.get();
-            let key = params.etcd_key.get();
-            let client = cert.as_deref().zip(key.as_deref());
-            Some(TlsConfig::from_pem_files(&ca, client).context("etcd TLS")?)
-        }
-    };
-    let credentials = match (params.etcd_user.get(), params.etcd_password_file.get()) {
-        (Some(user), Some(path)) => {
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("read --etcd-password-file {}", path.display()))?;
-            let password = text.trim_end_matches(['\n', '\r']).to_string();
-            anyhow::ensure!(!password.is_empty(), "--etcd-password-file {} is empty", path.display());
-            Some(Credentials { user, password })
-        }
-        _ => None,
-    };
-    Ok(EtcdConfig { endpoints, tls, credentials })
+    EtcdConfig::from_files(
+        endpoints,
+        params.etcd_cacert.get().as_deref(),
+        params.etcd_cert.get().as_deref(),
+        params.etcd_key.get().as_deref(),
+        params.etcd_user.get(),
+        params.etcd_password_file.get().as_deref(),
+    )
 }
 
 #[compio::main]

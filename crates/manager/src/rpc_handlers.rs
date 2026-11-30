@@ -1503,11 +1503,7 @@ impl AutumnManager {
             for (idx, uuid) in req.disk_uuids.iter().enumerate() {
                 let disk_id = node_id + idx as u64 + 1;
                 disk_ids.push(disk_id);
-                let disk = crate::persist::records::DiskRecord {
-                    disk_id,
-                    online: true,
-                    uuid: uuid.clone(),
-                };
+                let disk = crate::persist::records::DiskRecord { disk_id, uuid: uuid.clone() };
                 disk_infos.push(disk);
                 uuid_map.push((uuid.clone(), disk_id));
             }
@@ -1950,7 +1946,7 @@ impl AutumnManager {
         // Both registries cross to the wire here, and only here.
         let nodes = s.nodes.iter().map(|(&id, n)| (id, n.into())).collect();
         // The registry crosses to the wire here; the stored form is the record.
-        let disks_info = s.disks.iter().map(|(&id, d)| (id, d.into())).collect();
+        let disks_info = s.disks.iter().map(|(&id, d)| (id, d.wire(!s.offline_disks.contains(&id)))).collect();
         Ok(rkyv_encode(&NodesInfoResp {
             code: CODE_OK,
             message: String::new(),
@@ -5979,7 +5975,7 @@ impl AutumnManager {
 
     /// PS pushes a per-replica failure observation; manager
     /// debounces with a 60 s sliding window and 3-distinct-reporter
-    /// quorum before flipping `node.disks[*].online = false`. The flip
+    /// quorum before marking `node.disks` offline (`offline_disks`). The flip
     /// is in-memory only and the call is fire-and-forget on the wire
     /// — leader-fence isn't required for correctness because
     /// `disk_status_update_loop` (every 10 s) is the authoritative
@@ -7371,7 +7367,7 @@ impl AutumnManager {
                 let s = self.store.inner.borrow();
                 cmp.push(Self::compare_was(&node_key, s.nodes.get(&req.node_id).map(crate::persist::encode)));
                 for (did, k) in disk_ids.iter().zip(&disk_keys) {
-                    cmp.push(Self::compare_was(k, s.disks.get(did).map(Self::disk_record_was)));
+                    cmp.push(Self::compare_was(k, s.disks.get(did).map(crate::persist::encode)));
                 }
             }
             let mut deletes = vec![override_key.clone(), node_key.clone()];
@@ -7390,6 +7386,7 @@ impl AutumnManager {
             s.en_reports.remove(&req.node_id);
             for did in &disk_ids {
                 s.disks.remove(did);
+                s.offline_disks.remove(did);
             }
         }
         self.node_overrides.borrow_mut().remove(&req.node_id);
@@ -9077,7 +9074,6 @@ mod cluster_df_disk_tests {
                     *d,
                     crate::persist::records::DiskRecord {
                         disk_id: *d,
-                        online: true,
                         uuid: format!("uuid-{d}"),
                     },
                 );

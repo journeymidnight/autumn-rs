@@ -309,12 +309,7 @@ mod tests {
         assert_eq!(back.control_address, "ctrl");
         assert_eq!(back.node_uuid, "uuid");
 
-        let disk = MgrDiskInfo {
-            disk_id: 5,
-            online: false,
-            uuid: "duuid".to_string(),
-        };
-        let back: MgrDiskInfo = (&DiskRecord::from(&disk)).into();
+        let back = DiskRecord { disk_id: 5, uuid: "duuid".to_string() }.wire(false);
         assert_eq!(back.disk_id, 5);
         assert!(!back.online);
         assert_eq!(back.uuid, "duuid");
@@ -365,53 +360,25 @@ mod tests {
 
 // ── disks ───────────────────────────────────────────────────────────────────
 
-/// `disks/<id>` — one disk on one extent node.
-///
-/// `online` is the manager's own bookkeeping, NOT the node's per-disk health
-/// verdict: it carries three different meanings (the node said faulted, the
-/// node did not answer `df` at all, a quorum of partition servers reported the
-/// node). Recovery keys on `faulted_disks`, which is in-memory and leader-local
-/// — see the recovery section of this crate's guide.
+/// `disks/<id>` — one disk on one extent node: its identity, written once at
+/// registration. Whether it is online is live state and stays in memory
+/// (`MetadataState::offline_disks`).
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, Default)]
 pub(crate) struct DiskRecord {
     pub disk_id: u64,
-    pub online: bool,
     pub uuid: String,
 }
 
 impl PersistRecord for DiskRecord {
     const RECORD_TYPE: u8 = RECORD_TYPE_DISK;
-    const FORMAT_VERSION: u8 = 1;
+    /// 2: `online` left the record (`autumn-convert disk-records`).
+    const FORMAT_VERSION: u8 = 2;
     const NAME: &'static str = "disk";
 }
 
-impl From<&MgrDiskInfo> for DiskRecord {
-    fn from(d: &MgrDiskInfo) -> Self {
-        let MgrDiskInfo {
-            disk_id,
-            online,
-            uuid,
-        } = d;
-        Self {
-            disk_id: *disk_id,
-            online: *online,
-            uuid: uuid.clone(),
-        }
-    }
-}
-
-impl From<&DiskRecord> for MgrDiskInfo {
-    fn from(r: &DiskRecord) -> Self {
-        let DiskRecord {
-            disk_id,
-            online,
-            uuid,
-        } = r;
-        Self {
-            disk_id: *disk_id,
-            online: *online,
-            uuid: uuid.clone(),
-        }
+impl DiskRecord {
+    pub(crate) fn wire(&self, online: bool) -> MgrDiskInfo {
+        MgrDiskInfo { disk_id: self.disk_id, online, uuid: self.uuid.clone() }
     }
 }
 

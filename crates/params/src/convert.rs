@@ -18,7 +18,29 @@ crate::params! {
         keep_newest: Vec<u64>;
         /// The partition servers' `--max-extent-size-bytes`.
         max_extent_size_bytes: u64 = 16 * crate::GIB, [crate::GIB, 64 * crate::GIB];
+        /// The managers' etcd endpoints (`disk-records`).
+        etcd: Vec<String>;
+        /// The managers' `--etcd-user`.
+        etcd_user: Option<String>;
+        /// The managers' `--etcd-password-file`.
+        etcd_password_file: Option<std::path::PathBuf>;
+        /// The managers' `--etcd-cacert`.
+        etcd_cacert: Option<std::path::PathBuf>;
+        /// The managers' `--etcd-cert`.
+        etcd_cert: Option<std::path::PathBuf>;
+        /// The managers' `--etcd-key`.
+        etcd_key: Option<std::path::PathBuf>;
     }
 }
 
-impl crate::CrossCheck for ConvertParams {}
+impl crate::CrossCheck for ConvertParams {
+    fn cross_check(&self) -> Result<(), String> {
+        crate::check_etcd_flags(
+            self.etcd_user.get().is_some(),
+            self.etcd_password_file.get().is_some(),
+            self.etcd_cacert.get().is_some(),
+            self.etcd_cert.get().is_some(),
+            self.etcd_key.get().is_some(),
+        )
+    }
+}

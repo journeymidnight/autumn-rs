@@ -9,6 +9,12 @@
 //!                    [--max-extent-size-bytes N]
 //!     every PS stopped, manager and extent nodes up: each partition's
 //!     checkpoint record to the current form (a CRC; a kind when it has none)
+//!
+//! autumn-convert disk-records --etcd HOST:PORT,... [--etcd-user U
+//!                    --etcd-password-file F] [--etcd-cacert F [--etcd-cert F
+//!                    --etcd-key F]] [--dry-run]
+//!     every manager stopped: each disks/<id> record without `online`
+//!     (`autumn_manager::disk_convert`)
 //! ```
 
 use std::process::ExitCode;
@@ -24,7 +30,7 @@ use autumn_partition_server::checkpoint_convert::{convert_partition, Outcome};
 use autumn_rpc::manager_rpc::{self, rkyv_decode, rkyv_encode};
 use autumn_stream::{normalize_endpoint, ConnPool};
 
-const USAGE: &str = "usage: autumn-convert <checkpoint> [flags]";
+const USAGE: &str = "usage: autumn-convert <checkpoint|disk-records> [flags]";
 
 /// The manager evicts a PS it has not heard from in 10 s.
 const LIVE_PS_HEARTBEAT_SECS: u64 = 10;
@@ -56,6 +62,7 @@ fn main() -> ExitCode {
     };
     let r = match cmd {
         "checkpoint" => rt.block_on(checkpoint_cmd(&p)),
+        "disk-records" => rt.block_on(disk_records_cmd(&p)),
         other => {
             eprintln!("error: unknown subcommand {other:?}\n{USAGE}");
             return ExitCode::from(2);
@@ -68,6 +75,37 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn disk_records_cmd(p: &ConvertParams) -> Result<()> {
+    let mut endpoints: Vec<autumn_etcd::EtcdEndpoint> = Vec::new();
+    for item in p.etcd.get().join(",").split(',').filter(|s| !s.trim().is_empty()) {
+        let name = autumn_etcd::EtcdEndpoint::new(item).server_name;
+        for sa in autumn_transport::resolve_host_port(item).map_err(|e| anyhow!("--etcd: {e}"))? {
+            endpoints.push(autumn_etcd::EtcdEndpoint { addr: sa.to_string(), server_name: name.clone() });
+        }
+    }
+    if endpoints.is_empty() {
+        bail!("--etcd is required");
+    }
+    let config = autumn_etcd::EtcdConfig::from_files(
+        endpoints,
+        p.etcd_cacert.get().as_deref(),
+        p.etcd_cert.get().as_deref(),
+        p.etcd_key.get().as_deref(),
+        p.etcd_user.get(),
+        p.etcd_password_file.get().as_deref(),
+    )?;
+    let etcd = autumn_etcd::EtcdClient::connect_with(config, Duration::from_secs(10)).await?;
+    let dry_run = p.dry_run.get();
+    let report = autumn_manager::disk_convert::convert_disk_records(&etcd, dry_run).await?;
+    println!(
+        "disk records: {} {}, {} already converted",
+        report.converted,
+        if dry_run { "to convert" } else { "converted" },
+        report.already
+    );
+    Ok(())
 }
 
 struct Mgr {

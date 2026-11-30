@@ -614,7 +614,6 @@ mod tests {
                 disk,
                 crate::persist::records::DiskRecord {
                     disk_id: disk,
-                    online: true,
                     uuid: String::new(),
                 },
             );

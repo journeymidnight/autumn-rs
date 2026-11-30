@@ -301,9 +301,8 @@ impl AutumnManager {
     /// Has THIS leader term applied a `df` from this node, or is it only
     /// repeating what it replayed?
     ///
-    /// `faulted_disks` is leader-local and starts empty, and `disks/<id>` is
-    /// persisted `online: true` from registration and replayed that way — so
-    /// between a promotion and the node's first `df`, a slot on a genuinely
+    /// `faulted_disks` and `offline_disks` are leader-local and start empty —
+    /// so between a promotion and the node's first `df`, a slot on a genuinely
     /// faulted disk reads exactly like a healthy one. For the DISPATCH
     /// direction that gap is the safe one (withhold the rebuild until the node
     /// says again that its disk is bad). Releasing inverts the sign: it would
@@ -349,7 +348,7 @@ impl AutumnManager {
                         }
                     };
                     // `None` is "no disk record", not "offline".
-                    let disk_online = disk_id.and_then(|id| s.disks.get(id)).map(|d| d.online);
+                    let disk_online = disk_id.and_then(|id| s.disk_online(*id));
                     let verdict = slot_verdict(
                         slot_fence,
                         self.slot_is_corrupt(extent_id, slot),
@@ -1559,7 +1558,8 @@ impl AutumnManager {
                 })
                 .cloned()
                 .collect();
-            (extents, s.nodes.clone(), s.disks.clone())
+            let disks: HashMap<u64, bool> = s.disks.keys().map(|&d| (d, !s.offline_disks.contains(&d))).collect();
+            (extents, s.nodes.clone(), disks)
         };
 
         // Repair requests whose premise is gone, withdrawn after the pass.
@@ -1581,9 +1581,7 @@ impl AutumnManager {
                     let parity_slot = slot.checked_sub(ex.replicates.len());
                     parity_slot.and_then(|ps| ex.parity_disks.get(ps).copied())
                 };
-                let disk_online = disk_id
-                    .and_then(|did| disks.get(&did))
-                    .map(|disk| disk.online);
+                let disk_online = disk_id.and_then(|did| disks.get(&did).copied());
                 // A fence node, or a disk its own node reports Faulted.
                 let slot_fence = match disk_id {
                     Some(did) => classes.disk(node_id, did) == crate::node_class::DiskClass::Fence,
@@ -1611,7 +1609,7 @@ impl AutumnManager {
                 // Only on FIRST-HAND evidence: the node is registered, THIS
                 // leader term has applied a `df` from it, and its disk is
                 // reported online. Right after a promotion every replayed node
-                // reads Online and every disk `online: true` until its first
+                // reads Online and every disk online until its first
                 // `df` — a dead node included — and acting on that would drop
                 // every persisted request at each failover, the very thing
                 // persisting them is for. The same predicate guards
@@ -2634,11 +2632,9 @@ impl crate::AutumnManager {
         }
     }
 
-    /// helper: flip `online=false` for every disk owned by `node`
-    /// when its `df` RPC fails. In-memory only — the manager reseeds
-    /// disk state from etcd on leader promotion via `replay_from_etcd`,
-    /// and a recovered node will overwrite `online=true` on the next
-    /// successful `df` poll.
+    /// helper: mark every disk owned by `node` offline when its `df` RPC
+    /// fails. In-memory only (`offline_disks`, cleared on promotion); a
+    /// recovered node brings them back on its next successful `df`.
     pub(crate) fn mark_node_disks_offline(
         store: &crate::store::MetadataStore,
         node: &crate::persist::records::NodeRecord,
@@ -2649,11 +2645,8 @@ impl crate::AutumnManager {
         let mut s = store.inner.borrow_mut();
         let mut changed = false;
         for disk_id in &node.disks {
-            if let Some(disk) = s.disks.get_mut(disk_id) {
-                if disk.online {
-                    disk.online = false;
-                    changed = true;
-                }
+            if s.disks.contains_key(disk_id) {
+                changed |= s.offline_disks.insert(*disk_id);
             }
         }
         if changed {
@@ -2856,14 +2849,15 @@ impl crate::AutumnManager {
                      rebuilt elsewhere"
                 );
             }
-            let Some(disk) = s.disks.get_mut(disk_id) else {
-                continue;
-            };
-            if disk.online == status.online {
+            if !s.disks.contains_key(disk_id) {
                 continue;
             }
-            disk.online = status.online;
-            if status.online {
+            let changed = if status.online {
+                s.offline_disks.remove(disk_id)
+            } else {
+                s.offline_disks.insert(*disk_id)
+            };
+            if changed && status.online {
                 tracing::info!(node_id = node.node_id, disk_id, "df: disk back online");
             }
         }
@@ -4186,7 +4180,6 @@ mod df_disk_health_tests {
                 did,
                 crate::persist::records::DiskRecord {
                     disk_id: did,
-                    online: true,
                     uuid: format!("uuid-{did}"),
                 },
             );
@@ -4224,9 +4217,9 @@ mod df_disk_health_tests {
         let node = node_with_two_disks(&m.store);
         m.apply_df_disk_health(&node, &[(10, status(true)), (11, status(false))]);
         let s = m.store.inner.borrow();
-        assert!(s.disks[&10].online, "the healthy disk stays online");
+        assert!(s.disk_online(10) == Some(true), "the healthy disk stays online");
         assert!(
-            !s.disks[&11].online,
+            s.disk_online(11) == Some(false),
             "the node said this disk is faulted; a successful df must not \
              overwrite that"
         );
@@ -4243,7 +4236,7 @@ mod df_disk_health_tests {
         // (a) the node stops answering df at all.
         AutumnManager::mark_node_disks_offline(&m.store, &node);
         assert!(
-            !m.store.inner.borrow().disks[&10].online,
+            m.store.inner.borrow().disk_online(10) == Some(false),
             "the node-wide path does mark every disk offline"
         );
         assert!(
@@ -4281,7 +4274,7 @@ mod df_disk_health_tests {
         stranger.disks = vec![99];
         m.apply_df_disk_health(&stranger, &[(10, status(false))]);
         assert!(
-            m.store.inner.borrow().disks[&10].online,
+            m.store.inner.borrow().disk_online(10) == Some(true),
             "node 2 does not own disk 10 and must not mark it faulted"
         );
         assert!(!m.faulted_disks.borrow().contains(&10));
@@ -4294,9 +4287,9 @@ mod df_disk_health_tests {
         let m = AutumnManager::new();
         let node = node_with_two_disks(&m.store);
         m.apply_df_disk_health(&node, &[(11, status(false))]);
-        assert!(!m.store.inner.borrow().disks[&11].online);
+        assert!(m.store.inner.borrow().disk_online(11) == Some(false));
         m.apply_df_disk_health(&node, &[(11, status(true))]);
-        assert!(m.store.inner.borrow().disks[&11].online);
+        assert!(m.store.inner.borrow().disk_online(11) == Some(true));
     }
 
     /// Absence is not evidence. A disk the payload does not mention keeps
@@ -4309,7 +4302,7 @@ mod df_disk_health_tests {
         m.apply_df_disk_health(&node, &[(11, status(false))]);
         m.apply_df_disk_health(&node, &[(10, status(true))]);
         assert!(
-            !m.store.inner.borrow().disks[&11].online,
+            m.store.inner.borrow().disk_online(11) == Some(false),
             "disk 11 was not in the second report and must keep its state"
         );
     }

@@ -574,7 +574,18 @@ changes a persisted format incompatibly is a minor-version bump, and the
 subcommand is deleted later (docs/ops.md, "Persisted formats and conversions").
 The binary is the CLI and the cluster plumbing; each conversion lives beside the
 format it produces and holds the old form itself:
-`autumn_partition_server::checkpoint_convert`.
+`autumn_partition_server::checkpoint_convert`, `autumn_manager::disk_convert`.
+
+- `disk-records --etcd … [--etcd-user/--etcd-password-file, --etcd-cacert/
+  --etcd-cert/--etcd-key]` (anything before 0.4.0 → 0.4.0): every
+  `disks/<id>` from format 1 (it carried `online`) to 2, with every manager
+  stopped — refused while the leader key or a `managerAlive/` key is held.
+  Every value is decoded before any is written (an undecodable one is named
+  and nothing written); each write compares the bytes read and the leader key
+  absent. A dry run reads only and runs beside the managers. Takes the
+  managers' etcd flags (`EtcdConfig::from_files`; `check_etcd_flags` shared
+  with the manager). Test:
+  `crates/manager/tests/convert_disk_records.rs`.
 
 - `checkpoint --manager … --cluster-secret-file …` (anything before 0.4.0 →
   0.4.0): each partition's checkpoint record from the old form (`[len][rkyv]`,

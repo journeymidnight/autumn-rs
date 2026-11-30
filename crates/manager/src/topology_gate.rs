@@ -406,7 +406,6 @@ mod tests {
                     disk,
                     DiskRecord {
                         disk_id: disk,
-                        online: true,
                         ..Default::default()
                     },
                 );

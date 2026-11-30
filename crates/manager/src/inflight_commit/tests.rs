@@ -103,7 +103,6 @@ fn recovery_request_delayed_past_same_assignment_reissue_is_refused() {
             90,
             DiskRecord {
                 disk_id: 90,
-                online: true,
                 ..Default::default()
             },
         );
@@ -175,7 +174,6 @@ fn recovery_response_delayed_past_same_assignment_reissue_keeps_successor() {
             90,
             DiskRecord {
                 disk_id: 90,
-                online: true,
                 ..Default::default()
             },
         );
@@ -246,7 +244,6 @@ fn ec_response_delayed_past_same_assignment_reissue_keeps_successor() {
             90,
             DiskRecord {
                 disk_id: 90,
-                online: true,
                 ..Default::default()
             },
         );
@@ -310,7 +307,6 @@ fn ec_request_delayed_past_same_assignment_reissue_is_refused() {
             90,
             DiskRecord {
                 disk_id: 90,
-                online: true,
                 ..Default::default()
             },
         );

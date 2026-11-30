@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod authz;
+pub mod disk_convert;
 mod extent_corrupt;
 mod extent_health;
 mod extent_repair;
@@ -3356,6 +3357,8 @@ impl AutumnManager {
             let mut s = self.store.inner.borrow_mut();
             s.nodes = decoded_nodes;
             s.disks = decoded_disks;
+            // Live state: the new leader's df loop relearns it.
+            s.offline_disks.clear();
             s.streams = decoded_streams;
             s.extents = decoded_extents;
             s.owner_epochs = decoded_owner_revs;
@@ -5154,12 +5157,6 @@ impl AutumnManager {
         Ok(())
     }
 
-    /// What `disks/<id>` holds for a disk memory has: the registered record.
-    /// `online` changes in memory only (df), never in etcd.
-    pub(crate) fn disk_record_was(disk: &crate::persist::records::DiskRecord) -> Vec<u8> {
-        crate::persist::encode(&crate::persist::records::DiskRecord { online: true, ..disk.clone() })
-    }
-
     /// Writes the stream record if etcd still holds `baseline` (the record it
     /// was computed from); a concurrent membership change is `Precondition`.
     async fn mirror_stream_meta_update_cas(
@@ -5533,7 +5530,6 @@ mod tests {
             disk_id,
             crate::persist::records::DiskRecord {
                 disk_id,
-                online: true,
                 uuid: format!("uuid-{disk_id}"),
             },
         );
@@ -6114,9 +6110,8 @@ mod tests {
         assert_eq!(r.code, CODE_OK);
 
         let s = m.store.inner.borrow();
-        let disk = s.disks.get(&70).unwrap();
         assert!(
-            disk.online,
+            s.disk_online(70) == Some(true),
             "node 7's disk must still be online below quorum"
         );
     }
@@ -6132,9 +6127,8 @@ mod tests {
         }
 
         let s = m.store.inner.borrow();
-        let disk = s.disks.get(&70).unwrap();
         assert!(
-            !disk.online,
+            s.disk_online(70) == Some(false),
             "node 7's disk must be flipped offline at 3 distinct reporters"
         );
     }
@@ -6153,8 +6147,7 @@ mod tests {
         }
 
         let s = m.store.inner.borrow();
-        let disk = s.disks.get(&70).unwrap();
-        assert!(disk.online, "duplicate reporter must not trip quorum");
+        assert!(s.disk_online(70) == Some(true), "duplicate reporter must not trip quorum");
     }
 
     // An orphan (refs == 0, in no stream) is reclaimed by the sweep; a stream
@@ -8997,7 +8990,6 @@ mod tests {
                 did,
                 crate::persist::records::DiskRecord {
                     disk_id: did,
-                    online: true,
                     uuid: format!("uuid-{nid}"),
                 },
             );

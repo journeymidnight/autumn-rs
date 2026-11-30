@@ -5681,8 +5681,8 @@ enveloped etcd records (`[AUMG][record_type][format_version]`,
 SST/WAL/checkpoint and the extent node's `.meta`/`.ck`. A value in another shape
 is refused: the manager will not take leadership, a fs client will not mount, a
 partition will not open. The manager's bare keys (`opLog/`, `extent_inflight/`,
-`autoPolicy/*`, …) carry no version; an undecodable one is skipped with a
-warning, so a layout change there must be handled explicitly by its release.
+`autoPolicy/*`, …) carry no version, so a layout change there must be handled
+explicitly by its release.
 There is no dual-read.
 
 A release that changes a persisted format incompatibly is a minor-version bump
@@ -5706,14 +5706,18 @@ it lists every table and supersedes the records before it).
 ```bash
 # 0. On the old release, with every partition open (a merged partition must
 #    have opened once since its merge), stop the policy, then every PS.
-#    Managers, extent nodes and etcd stay up.
-# 1. Start the 0.4.0 managers and extent nodes, not the PS.
-# 2. Checkpoints (waits until no PS has heartbeated for 10 s).
+#    Extent nodes and etcd stay up. The disk-record dry run reads only:
+autumn-convert disk-records --etcd ETCD:2379 --dry-run   # → N to convert
+# 1. Stop every manager. Disk records (next section); refused until the
+#    managers' etcd leases have expired (--leader-lease-ttl-secs after the stop).
+autumn-convert disk-records --etcd ETCD:2379   # → disk records: N converted, 0 already converted
+# 2. Start the 0.4.0 managers and extent nodes, not the PS.
+# 3. Checkpoints (waits until no PS has heartbeated for 10 s).
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F --dry-run
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F [--parallel 4]
 #   → part P: converted ... checkpoint: N converted, 0 already done or empty, 0 failed
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F   # → 0 converted
-# 3. Start the 0.4.0 PS; rebalance (below); restore the policy.
+# 4. Start the 0.4.0 PS; rebalance (below); restore the policy.
 ```
 
 Per partition it takes the owner lock, fences and seals the meta tail, appends
@@ -5751,6 +5755,26 @@ open does):
   deletes neither.
 
 A run stopped anywhere is run again; `--dry-run` only reads.
+
+#### Upgrading to 0.4.0: the disk records
+
+A disk's `disks/<id>` record no longer carries `online`. Whether a disk is
+online is live state the manager keeps in memory from the nodes' `df`
+answers; the stored value was the one registration wrote and never changed.
+A 0.4.0 manager does not take leadership over a record in the old form
+(`disks/N: disk record is at format version 1, this binary speaks 2. An older
+release wrote this record and its conversion has not run against the STOPPED
+cluster`).
+
+`autumn-convert disk-records` talks to etcd directly, with the managers'
+etcd flags (`--etcd`, and `--etcd-user`/`--etcd-password-file`,
+`--etcd-cacert`/`--etcd-cert`/`--etcd-key` when they use them). It refuses
+while any manager runs (`a manager runs (... is held): stop every manager
+first`), decodes every record before writing any (an undecodable one names
+its key and nothing is written), and each write compares what it read and
+that no manager leads (`... changed during the conversion, or a manager
+started`). A rerun reports the converted records as `already converted`;
+`--dry-run` only reads, and runs beside the managers.
 
 #### A checkpoint record no copy can read
 

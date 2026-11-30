@@ -256,15 +256,13 @@ impl crate::CrossCheck for ManagerParams {
         if !self.etcd.get().is_empty() && self.manager_id.get() == 0 {
             return Err("--manager-id <N> (non-zero) is required with --etcd".into());
         }
-        if self.etcd_user.get().is_some() != self.etcd_password_file.get().is_some() {
-            return Err("--etcd-user and --etcd-password-file go together".into());
-        }
-        if self.etcd_cert.get().is_some() != self.etcd_key.get().is_some() {
-            return Err("--etcd-cert and --etcd-key go together".into());
-        }
-        if self.etcd_cert.get().is_some() && self.etcd_cacert.get().is_none() {
-            return Err("--etcd-cert needs --etcd-cacert".into());
-        }
+        crate::check_etcd_flags(
+            self.etcd_user.get().is_some(),
+            self.etcd_password_file.get().is_some(),
+            self.etcd_cacert.get().is_some(),
+            self.etcd_cert.get().is_some(),
+            self.etcd_key.get().is_some(),
+        )?;
         if self.policy_required_buckets.get() > self.policy_window_buckets.get() {
             return Err(format!(
                 "--policy-required-buckets {} exceeds --policy-window-buckets {}",

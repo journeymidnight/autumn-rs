@@ -301,6 +301,27 @@ impl Spec {
 
 /// Checks that span several parameters of one struct. Every parameter struct
 /// implements it (most with the empty default).
+/// The etcd connection flags that go together, as the manager and
+/// `autumn-convert` take them.
+pub fn check_etcd_flags(
+    user: bool,
+    password_file: bool,
+    cacert: bool,
+    cert: bool,
+    key: bool,
+) -> Result<(), String> {
+    if user != password_file {
+        return Err("--etcd-user and --etcd-password-file go together".into());
+    }
+    if cert != key {
+        return Err("--etcd-cert and --etcd-key go together".into());
+    }
+    if cert && !cacert {
+        return Err("--etcd-cert needs --etcd-cacert".into());
+    }
+    Ok(())
+}
+
 pub trait CrossCheck {
     fn cross_check(&self) -> Result<(), String> {
         Ok(())
