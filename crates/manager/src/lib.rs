@@ -915,6 +915,11 @@ pub struct AutumnManager {
     /// Serializes every write of a `psMembers/` record (registration, eviction,
     /// remove), so a remove cannot interleave a registration of the same id.
     pub(crate) ps_member_lock: Rc<futures::lock::Mutex<()>>,
+    /// Serializes the writers of the partition-layer records (`psNodes/`,
+    /// `partitions/`, `regions/`) that place regions: each compares only the
+    /// records it writes, and placement reads the others (which PS exist,
+    /// what they hold).
+    pub(crate) partition_layer_lock: Rc<futures::lock::Mutex<()>>,
     /// `--manager-id` and address; `None` in memory mode.
     pub(crate) identity: Option<Rc<manager_members::ManagerIdentity>>,
     /// The lease holding `managerAlive/<id>`.
@@ -1317,6 +1322,7 @@ impl AutumnManager {
             recovery_attempts: Rc::new(RefCell::new(HashMap::new())),
             node_lifecycle_lock: Rc::new(futures::lock::Mutex::new(())),
             ps_member_lock: Rc::new(futures::lock::Mutex::new(())),
+            partition_layer_lock: Rc::new(futures::lock::Mutex::new(())),
             identity: None,
             presence_lease: Rc::new(Cell::new(0)),
             manager_member_lock: Rc::new(futures::lock::Mutex::new(())),
@@ -4181,45 +4187,49 @@ impl AutumnManager {
             tracing::warn!("PS {ps_id} heartbeat timed out, removing and reassigning regions");
         }
 
-        // The member stays; it only records when the PS went.
+        // The member stays; it only records when the PS went. Stamped in the
+        // txn that takes the PS out of the live registry and places its
+        // regions elsewhere; the next tick tries again if it is refused.
         let left_at_ms = Self::now_s_ms().1;
-        let mut member_puts = Vec::new();
+        let (mut members, mut left) = (LayerTxn::default(), Vec::new());
+        {
+            let s = self.store.inner.borrow();
+            for ps_id in &dead_ps {
+                if let Some(m) = s.ps_members.get(ps_id) {
+                    let key = format!("{PS_MEMBERS_PREFIX}{ps_id}");
+                    let next = crate::persist::records::MemberRecord { left_at_ms, ..m.clone() };
+                    members.cmp.push(Self::compare_was(&key, Some(crate::persist::encode(m))));
+                    members.puts.push((key, crate::persist::encode(&next)));
+                    left.push((*ps_id, next));
+                }
+            }
+        }
+        let evicted = self
+            .commit_partition_layer_with(members, |s| {
+                for ps_id in &dead_ps {
+                    s.ps_nodes.remove(ps_id);
+                }
+                Self::rebalance_regions(s);
+            })
+            .await;
+        if let Err(e) = evicted {
+            tracing::error!("evict PS {dead_ps:?} failed: {e}");
+            return;
+        }
         {
             let mut s = self.store.inner.borrow_mut();
+            for (ps_id, m) in left {
+                s.ps_members.insert(ps_id, m);
+            }
             for ps_id in &dead_ps {
-                s.ps_nodes.remove(ps_id);
                 s.ps_slot_caps.remove(ps_id);
                 s.ps_open_parts.remove(ps_id);
                 s.ps_metrics_addrs.remove(ps_id);
-                if let Some(m) = s.ps_members.get_mut(ps_id) {
-                    m.left_at_ms = left_at_ms;
-                    member_puts.push((
-                        format!("{PS_MEMBERS_PREFIX}{ps_id}"),
-                        crate::persist::encode(&*m),
-                    ));
-                }
-            }
-            Self::rebalance_regions(&mut s);
-        }
-        {
-            let mut hb = self.ps_last_heartbeat.borrow_mut();
-            for ps_id in &dead_ps {
-                hb.remove(ps_id);
             }
         }
-
-        // `mirror_partition_snapshot` never deletes, so the evicted
-        // `psNodes/` keys go here, or a successor would replay them as live.
-        if let Some(etcd) = &self.etcd {
-            let deletes: Vec<String> =
-                dead_ps.iter().map(|id| format!("psNodes/{id}")).collect();
-            if let Err(e) = etcd.put_and_delete_txn(member_puts, deletes).await {
-                tracing::error!("delete evicted psNodes/ keys failed: {e}");
-            }
-        }
-
-        if let Err(e) = self.mirror_partition_snapshot().await {
-            tracing::error!("mirror after PS eviction failed: {e}");
+        let mut hb = self.ps_last_heartbeat.borrow_mut();
+        for ps_id in &dead_ps {
+            hb.remove(ps_id);
         }
     }
 
@@ -4629,6 +4639,8 @@ impl AutumnManager {
         modified_extents: &[ExtentRecord],
         left: PartitionRecord,
         right: PartitionRecord,
+        // The region records the commit wrote.
+        regions: [RegionRecord; 2],
     ) {
         for ex in modified_extents {
             state.extents.insert(ex.extent_id, ex.clone());
@@ -4638,19 +4650,22 @@ impl AutumnManager {
         }
         state.partitions.insert(left.part_id, left);
         state.partitions.insert(right.part_id, right);
-        Self::rebalance_regions(state);
+        for r in regions {
+            state.regions.insert(r.part_id, r);
+        }
     }
 
     /// apply computed merge mutations. Mirror of `apply_split_mutations`.
     /// Caller (handle_multi_modify_merge Phase 3) verifies eversion drift
-    /// before invoking. Drops victim partition + its three stream metas;
-    /// rebalances regions to remove the victim's region.
+    /// before invoking. Drops victim partition + its three stream metas and
+    /// its region; installs the survivor's region as the commit wrote it.
     #[allow(clippy::too_many_arguments)]
     fn apply_merge_mutations(
         state: &mut crate::store::MetadataState,
         survivor_streams: &[StreamRecord],
         modified_extents: &[ExtentRecord],
         survivor_meta: PartitionRecord,
+        survivor_region: RegionRecord,
         victim_part_id: u64,
         victim_log_stream: u64,
         victim_row_stream: u64,
@@ -4673,8 +4688,8 @@ impl AutumnManager {
         state.streams.remove(&victim_row_stream);
         state.streams.remove(&victim_meta_stream);
         state.regions.remove(&victim_part_id);
-
-        Self::rebalance_regions(state);
+        state.part_addrs.remove(&victim_part_id);
+        state.regions.insert(survivor_region.part_id, survivor_region);
     }
 
     fn extent_nodes(extent: &ExtentRecord) -> Vec<u64> {
@@ -5139,7 +5154,16 @@ impl AutumnManager {
     /// `extents/<id>` compares — against the record it was decided on, or this
     /// for a new one.
     pub(crate) fn extent_absent(extent_id: u64) -> autumn_etcd::proto::Compare {
-        autumn_etcd::Cmp::create_revision(format!("extents/{extent_id}"), 0)
+        Self::compare_was(&format!("extents/{extent_id}"), None)
+    }
+
+    /// The compare for writing `key`: it still holds `old`, the value the
+    /// write was decided on; `None` = it holds nothing.
+    pub(crate) fn compare_was(key: &str, old: Option<Vec<u8>>) -> autumn_etcd::proto::Compare {
+        match old {
+            Some(v) => autumn_etcd::Cmp::value(key, v),
+            None => autumn_etcd::Cmp::create_revision(key, 0),
+        }
     }
 
     /// `sealed_old` is `Some` only when this alloc actually re-sealed the old
@@ -5237,27 +5261,137 @@ impl AutumnManager {
         Ok(())
     }
 
-    async fn mirror_partition_snapshot(&self) -> Result<(), AppError> {
-        if let Some(etcd) = &self.etcd {
-            let (ps_nodes, partitions, regions) = {
-                let s = self.store.inner.borrow();
-                (s.ps_nodes.clone(), s.partitions.clone(), s.regions.clone())
-            };
-            let mut kvs = Vec::with_capacity(ps_nodes.len() + partitions.len() + regions.len());
-            for (ps_id, addr) in ps_nodes {
-                kvs.push((format!("psNodes/{ps_id}"), addr.into_bytes()));
-            }
-            for (part_id, part) in partitions {
-                kvs.push(Self::persist_kv_entry("partitions", part_id, &part));
-            }
-            for (part_id, region) in regions {
-                kvs.push(Self::persist_kv_entry("regions", part_id, &region));
-            }
-            etcd.put_msgs_txn(kvs).await?;
-        }
-        Ok(())
+    /// Change the partition-layer records (`psNodes/<id>`, `partitions/<id>`,
+    /// `regions/<id>`) etcd-first. `change` runs on memory and, for these
+    /// three maps, is undone at once; the records it changed are written,
+    /// each compared with its value before (none for a new one), and only
+    /// then applied to memory. A record another writer committed since fails
+    /// the compare: nothing is applied, Precondition.
+    ///
+    /// It replaces a mirror that wrote every one of these records from
+    /// memory after memory was changed. A split or merge writes etcd first
+    /// and memory after, so that mirror, cloned between the two, wrote the
+    /// records the split had just replaced back over them.
+    pub(crate) async fn commit_partition_layer<R>(
+        &self,
+        change: impl FnOnce(&mut crate::store::MetadataState) -> R,
+    ) -> Result<R, AppError> {
+        self.commit_partition_layer_with(LayerTxn::default(), change).await
     }
 
+    /// `commit_partition_layer`, with `extra` written in the same txn (its
+    /// puts and compares; the caller applies it to memory after).
+    async fn commit_partition_layer_with<R>(
+        &self,
+        extra: LayerTxn,
+        change: impl FnOnce(&mut crate::store::MetadataState) -> R,
+    ) -> Result<R, AppError> {
+        let _layer = self.partition_layer_lock.lock().await;
+        let mut txn = extra;
+        let (out, ps_nodes, partitions, regions) = {
+            let mut s = self.store.inner.borrow_mut();
+            let before = (s.ps_nodes.clone(), s.partitions.clone(), s.regions.clone());
+            let out = change(&mut s);
+            let ps_nodes = txn.diff("psNodes/", &before.0, &s.ps_nodes, |a| a.as_bytes().to_vec());
+            let partitions = txn.diff("partitions/", &before.1, &s.partitions, crate::persist::encode);
+            let regions = txn.diff("regions/", &before.2, &s.regions, crate::persist::encode);
+            (s.ps_nodes, s.partitions, s.regions) = before;
+            (out, ps_nodes, partitions, regions)
+        };
+        if txn.puts.is_empty() && txn.deletes.is_empty() {
+            return Ok(out);
+        }
+        if let Some(etcd) = &self.etcd {
+            etcd.put_delete_txn_compare(txn.puts, txn.deletes, txn.cmp).await?;
+        }
+        let mut s = self.store.inner.borrow_mut();
+        apply_layer(&mut s.ps_nodes, ps_nodes);
+        apply_layer(&mut s.partitions, partitions);
+        apply_layer(&mut s.regions, regions);
+        Ok(out)
+    }
+
+}
+
+/// The etcd writes of one `commit_partition_layer`.
+#[derive(Default)]
+pub(crate) struct LayerTxn {
+    puts: Vec<(String, Vec<u8>)>,
+    deletes: Vec<String>,
+    cmp: Vec<autumn_etcd::proto::Compare>,
+}
+
+impl LayerTxn {
+    /// The records of one map that differ between `before` and `after`: each
+    /// is written (or deleted) compared with its value before. Returns them,
+    /// to apply to memory once written.
+    fn diff<M, V>(&mut self, prefix: &str, before: &M, after: &M, encode: impl Fn(&V) -> Vec<u8>) -> Vec<(u64, Option<V>)>
+    where
+        M: LayerMap<V>,
+        V: Clone,
+    {
+        let mut ids: Vec<u64> = before.ids().chain(after.ids()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut changed = Vec::new();
+        for id in ids {
+            let (old, new) = (before.get_id(id).map(&encode), after.get_id(id).map(&encode));
+            if old == new {
+                continue;
+            }
+            let key = format!("{prefix}{id}");
+            self.cmp.push(AutumnManager::compare_was(&key, old));
+            match new {
+                Some(v) => self.puts.push((key, v)),
+                None => self.deletes.push(key),
+            }
+            changed.push((id, after.get_id(id).cloned()));
+        }
+        changed
+    }
+}
+
+/// The two map types the partition-layer records live in.
+trait LayerMap<V> {
+    fn ids(&self) -> impl Iterator<Item = u64> + '_;
+    fn get_id(&self, id: u64) -> Option<&V>;
+    fn set_id(&mut self, id: u64, v: Option<V>);
+}
+
+impl<V> LayerMap<V> for HashMap<u64, V> {
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.keys().copied()
+    }
+    fn get_id(&self, id: u64) -> Option<&V> {
+        self.get(&id)
+    }
+    fn set_id(&mut self, id: u64, v: Option<V>) {
+        match v {
+            Some(v) => self.insert(id, v),
+            None => self.remove(&id),
+        };
+    }
+}
+
+impl<V> LayerMap<V> for BTreeMap<u64, V> {
+    fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.keys().copied()
+    }
+    fn get_id(&self, id: u64) -> Option<&V> {
+        self.get(&id)
+    }
+    fn set_id(&mut self, id: u64, v: Option<V>) {
+        match v {
+            Some(v) => self.insert(id, v),
+            None => self.remove(&id),
+        };
+    }
+}
+
+fn apply_layer<M: LayerMap<V>, V>(map: &mut M, changed: Vec<(u64, Option<V>)>) {
+    for (id, v) in changed {
+        map.set_id(id, v);
+    }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
@@ -6989,11 +7123,13 @@ mod tests {
             }),
         };
 
+        let survivor_region = AutumnManager::compute_region_for_partition(&state, &new_survivor_meta);
         AutumnManager::apply_merge_mutations(
             &mut state,
             &[],
             &[],
             new_survivor_meta,
+            survivor_region,
             2,
             200,
             201,

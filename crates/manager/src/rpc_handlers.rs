@@ -3566,6 +3566,9 @@ impl AutumnManager {
                 part_id: req.part_id,
             }
         };
+        // Taken before anything is read: the extent baselines below are read
+        // with no await before the commit.
+        let _layer = self.partition_layer_lock.lock().await;
         // The ledger has already told its operator how this op ended; a
         // commit now would contradict it.
         if let Some(state) = self.ops.borrow().ended_state(req.op_id) {
@@ -3723,6 +3726,14 @@ impl AutumnManager {
                     );
                 }
 
+                // What the commit writes is what memory takes after it: the
+                // regions placed now, the time stamped now.
+                let (left_region, right_region) = {
+                    let s = self.store.inner.borrow();
+                    (Self::compute_region_for_partition(&s, &left), Self::compute_region_for_partition(&s, &right))
+                };
+                let now = Self::epoch_seconds();
+
                 // Phase 2: Persist ALL mutations to etcd in ONE atomic txn
                 // (partitions + regions are included here, not in a separate
                 // txn, to prevent orphan streams on crash.)
@@ -3749,24 +3760,16 @@ impl AutumnManager {
                         format!("partitions/{}", right.part_id),
                         crate::persist::encode(&right),
                     ));
-                    // Pre-compute region entries for left and right partitions
-                    // so they are included in the same atomic txn.
-                    {
-                        let s = self.store.inner.borrow();
-                        let left_region = Self::compute_region_for_partition(&s, &left);
-                        let right_region = Self::compute_region_for_partition(&s, &right);
-                        kvs.push((
-                            format!("regions/{}", left.part_id),
-                            crate::persist::encode(&left_region),
-                        ));
-                        kvs.push((
-                            format!("regions/{}", right.part_id),
-                            crate::persist::encode(&right_region),
-                        ));
-                    }
+                    kvs.push((
+                        format!("regions/{}", left.part_id),
+                        crate::persist::encode(&left_region),
+                    ));
+                    kvs.push((
+                        format!("regions/{}", right.part_id),
+                        crate::persist::encode(&right_region),
+                    ));
                     // Stamp last_op_at on both children so the
                     // policy engine's cooldown gate is correct.
-                    let now = Self::epoch_seconds();
                     kvs.push((
                         format!("partitionLastOp/{}", left.part_id),
                         now.to_le_bytes().to_vec(),
@@ -3811,7 +3814,30 @@ impl AutumnManager {
                             })
                             .collect()
                     };
-                    etcd.put_delete_txn_cas(kvs, Vec::new(), extent_cas)
+                    let mut cmp: Vec<_> = extent_cas
+                        .into_iter()
+                        .map(|(k, v)| autumn_etcd::Cmp::value(k, v))
+                        .collect();
+                    // The partition-layer records it writes, compared with
+                    // memory as it stands (no await since it was read): a
+                    // rebalance, registration or eviction committed since
+                    // fails the split instead of being overwritten.
+                    {
+                        let s = self.store.inner.borrow();
+                        let last_op = self.last_op_at.borrow();
+                        for st in &new_streams {
+                            cmp.push(Self::compare_was(&format!("streams/{}", st.stream_id), None));
+                        }
+                        for id in [left.part_id, right.part_id] {
+                            cmp.push(Self::compare_was(&format!("partitions/{id}"), s.partitions.get(&id).map(crate::persist::encode)));
+                            cmp.push(Self::compare_was(&format!("regions/{id}"), s.regions.get(&id).map(crate::persist::encode)));
+                            cmp.push(Self::compare_was(
+                                &format!("partitionLastOp/{id}"),
+                                last_op.get(&id).map(|t| t.to_le_bytes().to_vec()),
+                            ));
+                        }
+                    }
+                    etcd.put_delete_txn_compare(kvs, Vec::new(), cmp)
                         .await
                         .map_err(|e| Self::err_to_status(&e))?;
                 }
@@ -3837,10 +3863,10 @@ impl AutumnManager {
                         &modified_extents,
                         left,
                         right,
+                        [left_region, right_region],
                     );
                     drop(s);
-                    // in-memory last_op_at update (mirror of etcd write above)
-                    let now = Self::epoch_seconds();
+                    // in-memory last_op_at update (the value etcd was written)
                     self.last_op_at.borrow_mut().insert(left_id, now);
                     self.last_op_at.borrow_mut().insert(right_id, now);
                     if req.op_id != 0 {
@@ -3926,6 +3952,9 @@ impl AutumnManager {
             // merge fail+retry instead of resurrecting a removed extent or
             // dropping an added tail.
             stream_baselines: Vec<(String, Vec<u8>)>,
+            // The survivor's and the victim's partition records as Phase 1
+            // read them (the merged record is derived from them).
+            partition_baselines: Vec<(String, Vec<u8>)>,
             // Value-CAS baseline for each EXISTING modified extent (the
             // refs-spliced / tail-sealed ones), captured from the SAME Phase-1
             // snapshot `modified_extents` was computed against — NOT re-read at
@@ -4105,6 +4134,10 @@ impl AutumnManager {
                     })
                     .collect();
 
+                let partition_baselines = vec![
+                    (format!("partitions/{}", survivor_meta.part_id), crate::persist::encode(&survivor_meta)),
+                    (format!("partitions/{}", victim_meta.part_id), crate::persist::encode(&victim_meta)),
+                ];
                 let mut new_survivor_meta = survivor_meta.clone();
                 new_survivor_meta.rg = Some(crate::persist::records::RangeRecord {
                     start_key: s_rg.start_key,
@@ -4124,6 +4157,7 @@ impl AutumnManager {
                     new_tail_replicas: target_replicas as u32,
                     pre_bump_eversion,
                     stream_baselines,
+                    partition_baselines,
                     extent_baselines,
                 })
             })()
@@ -4193,6 +4227,7 @@ impl AutumnManager {
         // drifted during the Phase-1.5 awaits (alloc_extent_on_node for
         // E_new across each replica node), the etcd txn we'd send is
         // computed from a stale base. Refuse before committing.
+        let _layer = self.partition_layer_lock.lock().await;
         if let Some((eid, expected, live)) = self.first_eversion_drift(&p1.pre_bump_eversion) {
             return Ok(rkyv_encode(&MultiModifyMergeResp {
                 code: CODE_PRECONDITION,
@@ -4213,9 +4248,12 @@ impl AutumnManager {
             }));
         }
 
+        // What the commit writes is what memory takes after it.
+        let survivor_region = Self::compute_region_for_partition(&self.store.inner.borrow(), &p1.survivor_meta);
+        let now = Self::epoch_seconds();
+
         // Phase 2: single fenced etcd txn.
         if let Some(etcd) = &self.etcd {
-            let now = Self::epoch_seconds();
             let mut kvs = Vec::with_capacity(p1.new_streams.len() + modified_extents.len() + 5);
             for st in &p1.new_streams {
                 kvs.push((
@@ -4233,14 +4271,10 @@ impl AutumnManager {
                 format!("partitions/{}", p1.survivor_meta.part_id),
                 crate::persist::encode(&p1.survivor_meta),
             ));
-            {
-                let s = self.store.inner.borrow();
-                let region = Self::compute_region_for_partition(&s, &p1.survivor_meta);
-                kvs.push((
-                    format!("regions/{}", p1.survivor_meta.part_id),
-                    crate::persist::encode(&region),
-                ));
-            }
+            kvs.push((
+                format!("regions/{}", p1.survivor_meta.part_id),
+                crate::persist::encode(&survivor_region),
+            ));
             kvs.push((
                 format!("partitionLastOp/{}", p1.survivor_meta.part_id),
                 now.to_le_bytes().to_vec(),
@@ -4284,6 +4318,25 @@ impl AutumnManager {
             }));
             // The new tail: no record was ever written under its id.
             cmp.push(Self::extent_absent(p1.new_tail_id));
+            // The partition records as Phase 1 read them (the merged record
+            // is derived from them); the regions and last-op times, computed
+            // after the lock, as memory stands (no await since).
+            cmp.extend(
+                p1.partition_baselines
+                    .iter()
+                    .map(|(k, v)| autumn_etcd::Cmp::value(k.as_bytes(), v.as_slice())),
+            );
+            {
+                let s = self.store.inner.borrow();
+                let last_op = self.last_op_at.borrow();
+                for id in [p1.survivor_meta.part_id, p1.victim_part_id] {
+                    cmp.push(Self::compare_was(&format!("regions/{id}"), s.regions.get(&id).map(crate::persist::encode)));
+                    cmp.push(Self::compare_was(
+                        &format!("partitionLastOp/{id}"),
+                        last_op.get(&id).map(|t| t.to_le_bytes().to_vec()),
+                    ));
+                }
+            }
             etcd.put_delete_txn_compare(kvs, deletes, cmp)
                 .await
                 .map_err(|e| Self::err_to_status(&e))?;
@@ -4298,13 +4351,13 @@ impl AutumnManager {
                 &p1.new_streams,
                 &modified_extents,
                 p1.survivor_meta.clone(),
+                survivor_region,
                 p1.victim_part_id,
                 p1.victim_log,
                 p1.victim_row,
                 p1.victim_meta,
             );
         }
-        let now = Self::epoch_seconds();
         self.last_op_at
             .borrow_mut()
             .insert(p1.survivor_meta.part_id, now);
@@ -4876,12 +4929,10 @@ impl AutumnManager {
     /// PS serves it; clients re-resolve the partition's listener via the
     /// refreshed `part_addr`.
     ///
-    /// Persistence mirrors the eviction path (memory-first, then
-    /// `mirror_partition_snapshot` — the regions/ mirror re-reads the store so
-    /// it captures any concurrent change): apply in-memory, then persist. On a
-    /// mirror failure the in-memory reassignment stands for this leader's life
-    /// but a leader failover replays the (stale) etcd regions — idempotent, the
-    /// operator just re-runs `rebalance`.
+    /// Persisted etcd-first through `commit_partition_layer`: the moved
+    /// regions are written, each compared with its record before, then
+    /// applied to memory. A failure moves nothing; the operator runs
+    /// `rebalance` again.
     ///
     /// SAFETY of moving a partition off a still-LIVE PS (no freeze/drain needed):
     /// the new PS's `open_partition` acquires the per-partition owner epoch
@@ -4908,29 +4959,18 @@ impl AutumnManager {
         let req: RebalanceRegionsReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
 
-        // Compute + apply in-memory under one borrow (no await inside).
-        let moves = {
-            let mut s = self.store.inner.borrow_mut();
-            let moves = Self::compute_rebalance_moves(&s, req.max_moves);
+        let moves = self.commit_partition_layer(|s| {
+            let moves = Self::compute_rebalance_moves(s, req.max_moves);
             for m in &moves {
                 if let Some(r) = s.regions.get_mut(&m.part_id) {
                     r.ps_id = m.to_ps;
                 }
-                // Drop the stale per-partition listener addr (registered by the
-                // OLD PS). `GetRegions` filters `part_addrs` only by "region
-                // still exists", and the client prefers `part_addrs[part_id]`
-                // over the PS base address — so without this a refreshed client
-                // keeps routing to the old PS's (soon-closed) listener until the
-                // new PS reopens + re-registers. Removing it makes the client
-                // fall back to the target PS immediately (self-heal then
-                // installs the new addr on the new PS's first sync).
-                s.part_addrs.remove(&m.part_id);
             }
             moves
-        };
-
-        if !moves.is_empty() {
-            if let Err(err) = self.mirror_partition_snapshot().await {
+        });
+        let moves = match moves.await {
+            Ok(moves) => moves,
+            Err(err) => {
                 return Ok(rkyv_encode(&RebalanceRegionsResp {
                     code: Self::err_to_code(&err),
                     message: format!("rebalance persist failed: {err}"),
@@ -4938,6 +4978,21 @@ impl AutumnManager {
                     moved: 0,
                 }));
             }
+        };
+        if !moves.is_empty() {
+            // Drop the stale per-partition listener addr (registered by the
+            // OLD PS). `GetRegions` filters `part_addrs` only by "region
+            // still exists", and the client prefers `part_addrs[part_id]`
+            // over the PS base address — so without this a refreshed client
+            // keeps routing to the old PS's (soon-closed) listener until the
+            // new PS reopens + re-registers. Removing it makes the client
+            // fall back to the target PS immediately (self-heal then
+            // installs the new addr on the new PS's first sync).
+            let mut s = self.store.inner.borrow_mut();
+            for m in &moves {
+                s.part_addrs.remove(&m.part_id);
+            }
+            drop(s);
             tracing::info!("rebalance: moved {} partition(s)", moves.len());
         }
 
@@ -6016,10 +6071,11 @@ impl AutumnManager {
     /// txn: a member written without it would replay as never registered and
     /// so never be evicted. Caller holds `ps_member_lock`.
     async fn record_ps_member(&self, ps_id: u64, address: &str) -> Result<(), AppError> {
-        let next = {
+        let (next, member_was, node_was) = {
             let s = self.store.inner.borrow();
-            match s.ps_members.get(&ps_id) {
-                Some(m) if m.address == address && m.left_at_ms == 0 => return Ok(()),
+            let live = s.ps_nodes.get(&ps_id).map(String::as_str) == Some(address);
+            let next = match s.ps_members.get(&ps_id) {
+                Some(m) if m.address == address && m.left_at_ms == 0 && live => return Ok(()),
                 Some(m) => MemberRecord {
                     address: address.to_string(),
                     joined_at_ms: m.joined_at_ms,
@@ -6030,16 +6086,18 @@ impl AutumnManager {
                     joined_at_ms: Self::now_s_ms().1,
                     left_at_ms: 0,
                 },
-            }
+            };
+            let member_was = s.ps_members.get(&ps_id).map(crate::persist::encode);
+            (next, member_was, s.ps_nodes.get(&ps_id).map(|a| a.as_bytes().to_vec()))
         };
         if let Some(etcd) = &self.etcd {
-            etcd.put_msgs_txn(vec![
-                (
-                    format!("{PS_MEMBERS_PREFIX}{ps_id}"),
-                    crate::persist::encode(&next),
-                ),
-                (format!("psNodes/{ps_id}"), address.as_bytes().to_vec()),
-            ])
+            let (member_key, node_key) = (format!("{PS_MEMBERS_PREFIX}{ps_id}"), format!("psNodes/{ps_id}"));
+            let cmp = vec![Self::compare_was(&member_key, member_was), Self::compare_was(&node_key, node_was)];
+            etcd.put_delete_txn_compare(
+                vec![(member_key, crate::persist::encode(&next)), (node_key, address.as_bytes().to_vec())],
+                vec![],
+                cmp,
+            )
             .await?;
         }
         self.store.inner.borrow_mut().ps_members.insert(ps_id, next);
@@ -6094,13 +6152,15 @@ impl AutumnManager {
                      eviction before removing it"
                 )));
             }
-            if !s.ps_members.contains_key(&ps_id) {
-                return Err(AppError::NotFound(format!("ps {ps_id} is not a member")));
-            }
         }
+        let was = match self.store.inner.borrow().ps_members.get(&ps_id) {
+            Some(m) => crate::persist::encode(m),
+            None => return Err(AppError::NotFound(format!("ps {ps_id} is not a member"))),
+        };
         if let Some(etcd) = &self.etcd {
-            etcd.put_and_delete_txn(Vec::new(), vec![format!("{PS_MEMBERS_PREFIX}{ps_id}")])
-                .await?;
+            let key = format!("{PS_MEMBERS_PREFIX}{ps_id}");
+            let cmp = vec![Self::compare_was(&key, Some(was))];
+            etcd.put_delete_txn_compare(Vec::new(), vec![key], cmp).await?;
         }
         self.store.inner.borrow_mut().ps_members.remove(&ps_id);
         Ok(())
@@ -6121,19 +6181,19 @@ impl AutumnManager {
             if let Err(err) = self.record_ps_member(ps_id, &req.address).await {
                 return Self::code_resp(Self::err_to_code(&err), err.to_string());
             }
+            // `record_ps_member` wrote `psNodes/<id>`.
             let mut s = self.store.inner.borrow_mut();
             s.ps_nodes.insert(ps_id, req.address);
             Self::record_slot_cap(&mut s, ps_id, req.slot_cap);
             // A (re)registering PS has opened nothing this manager knows of;
             // its first heartbeat says what it has.
             s.ps_open_parts.remove(&ps_id);
-            Self::rebalance_regions(&mut s);
             drop(s);
             self.ps_last_heartbeat
                 .borrow_mut()
                 .insert(ps_id, Instant::now());
         }
-        if let Err(err) = self.mirror_partition_snapshot().await {
+        if let Err(err) = self.commit_partition_layer(Self::rebalance_regions).await {
             return Self::code_resp(Self::err_to_code(&err), err.to_string());
         }
         Self::code_resp(CODE_OK, String::new())
@@ -6151,26 +6211,30 @@ impl AutumnManager {
         let req: UpsertPartitionReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
 
-        let assigned_part_id = {
-            let mut s = self.store.inner.borrow_mut();
-            let mut meta = req.meta;
-            // Auto-assign part_id via alloc_ids when client sends 0
-            if meta.part_id == 0 {
-                let (id, _) = s.alloc_ids(1);
-                meta.part_id = id;
+        let assigned_part_id = self
+            .commit_partition_layer(|s| {
+                let mut meta = req.meta;
+                // Auto-assign part_id via alloc_ids when client sends 0
+                if meta.part_id == 0 {
+                    let (id, _) = s.alloc_ids(1);
+                    meta.part_id = id;
+                }
+                let pid = meta.part_id;
+                s.partitions.insert(pid, (&meta).into());
+                Self::rebalance_regions(s);
+                pid
+            })
+            .await;
+        let assigned_part_id = match assigned_part_id {
+            Ok(pid) => pid,
+            Err(err) => {
+                return Ok(rkyv_encode(&UpsertPartitionResp {
+                    code: Self::err_to_code(&err),
+                    message: err.to_string(),
+                    part_id: 0,
+                }))
             }
-            let pid = meta.part_id;
-            s.partitions.insert(pid, (&meta).into());
-            Self::rebalance_regions(&mut s);
-            pid
         };
-        if let Err(err) = self.mirror_partition_snapshot().await {
-            return Ok(rkyv_encode(&UpsertPartitionResp {
-                code: Self::err_to_code(&err),
-                message: err.to_string(),
-                part_id: 0,
-            }));
-        }
 
         Ok(rkyv_encode(&UpsertPartitionResp {
             code: CODE_OK,

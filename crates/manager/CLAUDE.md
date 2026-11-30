@@ -635,8 +635,8 @@ returns a stale pre-split range.
 
 The active balancer is `compute_rebalance_moves(state, max_moves)` (pure; moves
 until no move ranks strictly better — see the ranking above; deterministic ties):
-`handle_rebalance_regions` rewrites each moved region's `ps_id` in-memory then
-`mirror_partition_snapshot`. `rg` is unchanged so `region_epoch` is NOT bumped (only
+`handle_rebalance_regions` rewrites each moved region's `ps_id` through
+`commit_partition_layer` (below). `rg` is unchanged so `region_epoch` is NOT bumped (only
 the serving PS moved); the PS `sync_regions_once` picks up the `ps_id` change and the
 old PS drops / new PS opens. Exposed as `autumn-op rebalance [MAX_MOVES]` and as the
 auto-policy `POLICY_KIND_REBALANCE` (7) arm. The advisory asks the moves' own
@@ -707,11 +707,12 @@ key family, `psMembers/<id>` → `MemberRecord {address, joined_at_ms,
 left_at_ms}`:
 - `register_ps` makes the id a member (or clears `left_at_ms` and refreshes the
   address); it writes only when the record changes, and then writes
-  `psNodes/<id>` in the same txn — a member replayed without it would never be
+  `psNodes/<id>` in the same txn, both compared with their values before — a member replayed without it would never be
   in the live registry, so never evicted, and would read as neither live nor
   evicted.
 - `evict_silent_ps` keeps the member and stamps `left_at_ms` in the same txn
-  that deletes `psNodes/<id>`.
+  that deletes `psNodes/<id>` and places its regions elsewhere
+  (`commit_partition_layer_with`), each record compared with its value before.
 - `MSG_REMOVE_MEMBER` (Admin; `autumn-op ps-remove <id> --by X`) deletes it,
   refused (`Precondition`) while the id is in the live registry. A removed id
   that starts again simply rejoins; there is no tombstone (a PS holds no data).
@@ -1592,9 +1593,38 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
 
 - **Etcd-first mutation.** Every mutating handler: (1) compute mutations without
   touching the store, (2) persist to etcd, (3) apply to memory. A crash between (1)
-  and (2) leaves etcd and memory consistent. Exception: `register_ps` /
-  `upsert_partition` apply to memory first because `mirror_partition_snapshot` reads
-  the store (idempotent on retry). Any new persistent-state handler MUST follow this.
+  and (2) leaves etcd and memory consistent. Any new persistent-state handler MUST
+  follow this.
+- **Partition-layer records (`psNodes/`, `partitions/`, `regions/`) go through
+  `commit_partition_layer`.** Rebalance, PS registration, partition upsert and PS
+  eviction place regions with `rebalance_regions`, which works on the whole
+  store; the commit runs that change on memory, undoes it at once for these
+  three maps, writes only the records it changed (each compared with its value
+  before, or with none for a new one), and applies them to memory after the
+  write. Split and merge compare the same records (and `partitionLastOp/`)
+  against memory before their own write, and memory takes exactly the region
+  records and the last-op time they wrote (a second `rebalance_regions` or
+  clock read after the await made memory differ from etcd, and every later
+  compare of that record failed). Every writer of these records holds
+  `partition_layer_lock` from before it places regions until memory is
+  applied: each compares only the records it writes, while placement reads the
+  others (which PS exist, which regions they hold), so a rebalance moving a
+  partition to a PS and an eviction of that PS could otherwise both commit.
+  (The merge decides the merged partition record in Phase 1, before the lock,
+  and compares the two partition records with what Phase 1 read, like its
+  stream and extent baselines. `psNodes/<id>` of a registering PS is written
+  by `record_ps_member` under `ps_member_lock`, which the eviction holds too.) These four used to change memory
+  first and then write every record of the three maps from memory
+  (`mirror_partition_snapshot`, deleted): cloned between a split's etcd write and
+  its memory apply, it wrote the pre-split range back, and after the next
+  leader's replay two partitions covered the same keys.
+  `tests/extent_record_races_etcd.rs` (`a_late_partition_upsert_does_not_undo_a_split`:
+  red with every record written; `a_late_rebalance_does_not_undo_a_split`: the
+  split waits for the held rebalance and splits the moved partition, red
+  without the lock; `a_split_slower_than_a_second_does_not_block_the_next`: red
+  with the last-op time read twice). An eviction that is refused leaves the PS
+  in the registry with its heartbeat clock, so the next tick tries again; a PS
+  removal compares the member record too.
 - **Leader fence on every etcd write** (`txn_fenced` → `fenced_txn`). Prepends
   `Cmp::mod_revision("autumn-rs/stream-manager/leader") == fence_rev` to the txn
   (`fence_rev` = the key's revision as this leader last wrote it). A failed compare

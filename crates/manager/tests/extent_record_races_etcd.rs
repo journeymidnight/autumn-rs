@@ -12,6 +12,15 @@
 //!   holding it.
 //! - An allocation sealing the stream's open tail while a split seals it and
 //!   adds a reference: the same lost reference, from the allocation.
+//! - A partition upsert, which wrote every partition and region record from
+//!   memory, cloned before a split and written after it: the split's narrowed
+//!   range was replaced by the range before it, so after the next leader's
+//!   replay two partitions covered the same keys. Writers of these records now
+//!   take one lock, so the split waits for the held write instead.
+//! - A rebalance moving the partition's region to another PS, decided before
+//!   a split and written after it: the same, from the region record.
+//! - A split whose etcd write takes more than a second: the next split of the
+//!   same partition compares against what the first one wrote.
 //!
 //! Spawns `etcd` from `$PATH`.
 
@@ -179,6 +188,15 @@ async fn wait_parked(before: u64, what: &str) {
     }
 }
 
+/// A split sent on its own task.
+fn spawn_split(mgr: &Rc<RpcClient>, req: MultiModifySplitReq) -> compio::runtime::JoinHandle<CodeResp> {
+    let m = mgr.clone();
+    compio::runtime::spawn(async move {
+        let resp = m.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&req)).await.expect("split");
+        rkyv_decode::<CodeResp>(&resp).expect("decode")
+    })
+}
+
 fn split_req(c: &Cluster) -> MultiModifySplitReq {
     MultiModifySplitReq {
         part_id: PART,
@@ -332,5 +350,147 @@ fn a_late_tail_seal_does_not_undo_a_splits_reference() {
             (2, 2),
             "etcd lost the split's reference: {replayed:?}"
         );
+    });
+}
+
+async fn regions(mgr: &RpcClient) -> Vec<(u64, MgrRegionInfo)> {
+    let resp = mgr.call(MSG_GET_REGIONS, bytes::Bytes::new()).await.expect("get regions");
+    let r: GetRegionsResp = rkyv_decode(&resp).expect("decode");
+    assert_eq!(r.code, CODE_OK, "get regions: {}", r.message);
+    r.regions
+}
+
+fn range_of(regions: &[(u64, MgrRegionInfo)], part: u64) -> (Vec<u8>, Vec<u8>) {
+    let (_, r) = regions.iter().find(|(id, _)| *id == part).unwrap_or_else(|| panic!("region of {part}: {regions:?}"));
+    let rg = r.rg.as_ref().expect("range");
+    (rg.start_key.clone(), rg.end_key.clone())
+}
+
+#[test]
+fn a_late_partition_upsert_does_not_undo_a_split() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        // A PS, so the partitions have regions.
+        let req = RegisterPsReq { ps_id: 41, address: "127.0.0.1:1".into(), slot_cap: 0 };
+        let r: CodeResp = rkyv_decode(&mgr.call(MSG_REGISTER_PS, rkyv_encode(&req)).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "register ps: {}", r.message);
+        assert_eq!(range_of(&regions(&mgr).await, PART), (b"a".to_vec(), b"z".to_vec()));
+
+        // Another partition's upsert, its etcd write held before it is sent.
+        const OTHER: u64 = 27002;
+        let (log, row, meta) = (create_stream(&mgr, 3).await, create_stream(&mgr, 3).await, create_stream(&mgr, 3).await);
+        *PREFIX.lock().unwrap() = format!("partitions/{OTHER}");
+        let before = PARKED.load(Ordering::Relaxed);
+        ARMED.store(true, Ordering::Relaxed);
+        let m = mgr.clone();
+        let upsert = compio::runtime::spawn(async move {
+            let req = UpsertPartitionReq {
+                meta: MgrPartitionMeta {
+                    part_id: OTHER,
+                    log_stream: log,
+                    row_stream: row,
+                    meta_stream: meta,
+                    rg: Some(MgrRange { start_key: b"z".to_vec(), end_key: b"zz".to_vec() }),
+                },
+            };
+            let resp = m.call(MSG_UPSERT_PARTITION, rkyv_encode(&req)).await.expect("upsert");
+            rkyv_decode::<UpsertPartitionResp>(&resp).expect("decode")
+        });
+        wait_parked(before, "the upsert").await;
+
+        let split = spawn_split(&mgr, split_req(&c));
+        compio::time::sleep(Duration::from_millis(300)).await;
+        ARMED.store(false, Ordering::Relaxed);
+        let answered = upsert.await.expect("upsert task");
+        assert_eq!(answered.code, CODE_OK, "upsert: {}", answered.message);
+        let r = split.await.expect("split task");
+        assert_eq!(r.code, CODE_OK, "split: {}", r.message);
+        assert_eq!(range_of(&regions(&mgr).await, PART), (b"a".to_vec(), b"m".to_vec()), "the leader's own view");
+
+        let mgr2 = after_failover(&c).await;
+        assert_eq!(range_of(&regions(&mgr2).await, PART), (b"a".to_vec(), b"m".to_vec()), "etcd lost the split");
+    });
+}
+
+#[test]
+fn a_late_rebalance_does_not_undo_a_split() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        // Two partitions on one PS, then a second PS: a rebalance moves the
+        // one with the largest id, PART.
+        let register = |ps_id: u64| {
+            let mgr = mgr.clone();
+            async move {
+                let req = RegisterPsReq { ps_id, address: format!("127.0.0.1:{ps_id}"), slot_cap: 0 };
+                let r: CodeResp = rkyv_decode(&mgr.call(MSG_REGISTER_PS, rkyv_encode(&req)).await.unwrap()).unwrap();
+                assert_eq!(r.code, CODE_OK, "register ps {ps_id}: {}", r.message);
+            }
+        };
+        register(41).await;
+        const OTHER: u64 = 27000;
+        let (log, row, meta) = (create_stream(&mgr, 3).await, create_stream(&mgr, 3).await, create_stream(&mgr, 3).await);
+        upsert_partition(&mgr, OTHER, log, row, meta, b"z", b"zz").await;
+        register(42).await;
+        let on = |regions: &[(u64, MgrRegionInfo)], part: u64| regions.iter().find(|(id, _)| *id == part).map(|(_, r)| r.ps_id);
+        let before = regions(&mgr).await;
+        assert_eq!((on(&before, PART), on(&before, OTHER)), (Some(41), Some(41)), "non-vacuity: both on PS 41");
+
+        let held = PARKED.load(Ordering::Relaxed);
+        *PREFIX.lock().unwrap() = format!("regions/{PART}");
+        ARMED.store(true, Ordering::Relaxed);
+        let m = mgr.clone();
+        let rebalance = compio::runtime::spawn(async move {
+            let resp = m.call(MSG_REBALANCE_REGIONS, rkyv_encode(&RebalanceRegionsReq { max_moves: 0 })).await.expect("rebalance");
+            rkyv_decode::<RebalanceRegionsResp>(&resp).expect("decode")
+        });
+        wait_parked(held, "the rebalance").await;
+
+        // The split waits for the rebalance, then splits the moved partition.
+        let split = spawn_split(&mgr, split_req(&c));
+        compio::time::sleep(Duration::from_millis(300)).await;
+        ARMED.store(false, Ordering::Relaxed);
+        let answered = rebalance.await.expect("rebalance task");
+        assert_eq!((answered.code, answered.moved), (CODE_OK, 1), "rebalance: {}", answered.message);
+        let r = split.await.expect("split task");
+        assert_eq!(r.code, CODE_OK, "split: {}", r.message);
+        let after = regions(&mgr).await;
+        assert_eq!(range_of(&after, PART), (b"a".to_vec(), b"m".to_vec()), "the leader's own view");
+        assert_eq!(on(&after, PART), Some(42), "the split kept the move");
+
+        let mgr2 = after_failover(&c).await;
+        let replayed = regions(&mgr2).await;
+        assert_eq!(range_of(&replayed, PART), (b"a".to_vec(), b"m".to_vec()), "etcd lost the split");
+        assert_eq!(on(&replayed, PART), Some(42), "etcd lost the move");
+    });
+}
+
+#[test]
+fn a_split_slower_than_a_second_does_not_block_the_next() {
+    let _serial = serial();
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let c = cluster().await;
+        let mgr = leader(c.mgr1).await;
+        let before = PARKED.load(Ordering::Relaxed);
+        *PREFIX.lock().unwrap() = format!("partitions/{PART}");
+        ARMED.store(true, Ordering::Relaxed);
+        let (m, req) = (mgr.clone(), split_req(&c));
+        let split = compio::runtime::spawn(async move {
+            let resp = m.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&req)).await.expect("split");
+            rkyv_decode::<CodeResp>(&resp).expect("decode")
+        });
+        wait_parked(before, "the split").await;
+        compio::time::sleep(Duration::from_millis(1200)).await;
+        ARMED.store(false, Ordering::Relaxed);
+        let r = split.await.expect("split task");
+        assert_eq!(r.code, CODE_OK, "split: {}", r.message);
+
+        // The left child keeps the partition id: split it again.
+        let again = MultiModifySplitReq { mid_key: b"f".to_vec(), ..split_req(&c) };
+        let r: CodeResp = rkyv_decode(&mgr.call(MSG_MULTI_MODIFY_SPLIT, rkyv_encode(&again)).await.unwrap()).unwrap();
+        assert_eq!(r.code, CODE_OK, "the next split: {}", r.message);
     });
 }
