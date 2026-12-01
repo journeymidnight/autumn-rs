@@ -3457,6 +3457,22 @@ impl ClusterClient {
         result.map_err(|e| settle_write_error(kind, applied, e))
     }
 
+    /// `call_ps_for_part` whose every attempt waits the full RPC timeout: for
+    /// an operation that legitimately runs for seconds and is not worth a
+    /// fast failover (a split under load).
+    async fn call_ps_for_part_slow(
+        &self,
+        kind: CallKind,
+        part_id: u64,
+        msg_type: u8,
+        payload: Bytes,
+    ) -> std::result::Result<Bytes, AutumnError> {
+        let (result, applied) = self
+            .call_ps_for_part_attempts(kind, part_id, msg_type, payload, |_| self.rpc_timeout.get())
+            .await;
+        result.map_err(|e| settle_write_error(kind, applied, e))
+    }
+
     /// `call_ps_for_part`, also saying whether an earlier attempt may have
     /// been applied (`may_have_applied`) — a batch whose answer says an op was
     /// not applied needs it: an attempt before may have been.
@@ -3467,6 +3483,19 @@ impl ClusterClient {
         msg_type: u8,
         payload: Bytes,
     ) -> (std::result::Result<Bytes, AutumnError>, bool) {
+        self.call_ps_for_part_attempts(kind, part_id, msg_type, payload, |a| self.first_attempt_effective_timeout(a))
+            .await
+    }
+
+    /// The part call's retry loop; `timeout_of(attempt)` bounds each attempt.
+    async fn call_ps_for_part_attempts(
+        &self,
+        kind: CallKind,
+        part_id: u64,
+        msg_type: u8,
+        payload: Bytes,
+        timeout_of: impl Fn(u32) -> Option<Duration>,
+    ) -> (std::result::Result<Bytes, AutumnError>, bool) {
         let mut attempt: u32 = 0;
         let mut last_err: Option<String> = None;
         let mut any_applied = false;
@@ -3475,8 +3504,7 @@ impl ClusterClient {
                 Ok(addr) => addr,
                 Err(e) => return (Err(AutumnError::RoutingError(e.to_string())), any_applied),
             };
-            // Same fast-fail-on-attempt-0 as call_ps_for_key.
-            let t = self.first_attempt_effective_timeout(attempt);
+            let t = timeout_of(attempt);
             match self
                 .ps_call_on(kind.lane(), &ps_addr, msg_type, payload.clone(), t)
                 .await
@@ -5882,8 +5910,11 @@ impl ClusterClient {
         part_id: u64,
         at_key: Option<Vec<u8>>,
     ) -> std::result::Result<(), AutumnError> {
-        self.call_ps_for_part(
-            CallKind::Read,
+        // A split is not idempotent: a second send after the first committed
+        // is refused (or cuts again), so an attempt that may have been applied
+        // ends the call with `OutcomeUnknown`; the caller looks at the layout.
+        self.call_ps_for_part_slow(
+            CallKind::Conditional,
             part_id,
             MSG_SPLIT_PART,
             rkyv_encode(&SplitPartReq { part_id, at_key, op_id: 0 }),

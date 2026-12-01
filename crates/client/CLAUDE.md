@@ -534,10 +534,21 @@ not applied. The retry loops take a `CallKind`:
   attempt's own write and report a conflict (`Ok(false)`) — what
   `write_outcome_settled::the_sdk_stops_a_conditional_write_at_its_first_unknown_outcome`
   shows when the stop is removed.
-- `Read` (reads, admin calls): unchanged.
+  `split_at` is one too: a split is not idempotent, and a second send of one
+  that committed was refused at its own boundary ("at or above partition
+  end") or met it still running ("split already in progress"). A failure
+  that sent nothing (connect, routing, a status the PS returned before the
+  commit) is still retried. It goes on the normal lane, and it also waits
+  the full RPC timeout on every attempt (`call_ps_for_part_slow`), not the
+  first-attempt one: a split under load takes seconds, and the first-attempt
+  timeout is for failing a read over fast. Tests:
+  `crates/manager/tests/split_at_slow.rs` (split held at its commit past the
+  timeouts; both red as a retried `Read`).
+- `Read` (reads, other admin calls): unchanged.
 
 Lanes: `CallKind::lane` sends `Read` (reads and admin calls through
-`call_ps_for_key` / `call_ps_for_part`: HEAD, RANGE, maintenance — and the `direct`
+`call_ps_for_key` / `call_ps_for_part`: HEAD, RANGE, maintenance — not `split_at`,
+a `Conditional` — and the `direct`
 `MSG_GET` / `MSG_BATCH_GET`, through `call_into_pooled_on`) on
 the RPC client's urgent lane, and every PS connection gets
 `set_send_window(ps_send_window)` (3, under the PS's 16 admission slots),

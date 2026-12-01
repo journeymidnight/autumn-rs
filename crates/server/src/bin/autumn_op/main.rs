@@ -2729,6 +2729,19 @@ async fn cmd_split(
     .await
 }
 
+/// Whether `point` starts a partition in the manager's layout now.
+async fn is_partition_start(client: &ClusterClient, point: &[u8]) -> Result<bool> {
+    client
+        .refresh_regions()
+        .await
+        .map_err(|e| anyhow!("namespace-create: refresh regions after a failed cut: {e}"))?;
+    let parts = client
+        .all_partitions_with_range()
+        .await
+        .map_err(|e| anyhow!("namespace-create: list partitions: {e}"))?;
+    Ok(parts.iter().any(|(_, _, start, _)| start.as_slice() == point))
+}
+
 /// Major-compact `part_id` through the op ledger and wait for it to finish.
 async fn compact_and_wait(client: &ClusterClient, part_id: u64) -> Result<()> {
     let resp = client
@@ -2876,16 +2889,32 @@ async fn cut_namespace(
         // policy compacts only partitions it wants to split or merge. Major-
         // compact it here and cut again, as the policy's unblocking compaction
         // does. (The PS answers other refusals with the same code; for them
-        // the second cut fails again and the point is skipped.)
+        // the second cut fails again and the point is skipped.) A split is
+        // not idempotent, and a failed one may still have committed (no
+        // answer; or the PS's own commit retry refused after a lost reply):
+        // the layout says, before it is cut again or given up.
         let cut = match client.split_at(*pid, Some(point.clone())).await {
-            Err(first @ autumn_client::AutumnError::PreconditionFailed(_)) => match compact_and_wait(client, *pid).await {
-                Ok(()) => client.split_at(*pid, Some(point.clone())).await,
-                Err(e) => Err(autumn_client::AutumnError::ServerError(format!("{first}; compacting before a retry failed: {e}"))),
-            },
+            Err(first @ autumn_client::AutumnError::PreconditionFailed(_)) => {
+                if is_partition_start(client, point).await? {
+                    Ok(())
+                } else {
+                    match compact_and_wait(client, *pid).await {
+                        Ok(()) => client.split_at(*pid, Some(point.clone())).await,
+                        Err(e) => Err(autumn_client::AutumnError::ServerError(format!(
+                            "{first}; compacting before a retry failed: {e}"
+                        ))),
+                    }
+                }
+            }
             first => first,
         };
         match cut {
             Ok(_) => applied += 1,
+            Err(_) if is_partition_start(client, point).await? => applied += 1,
+            Err(e @ autumn_client::AutumnError::OutcomeUnknown(_)) => skipped.push(format!(
+                "part {pid} at 0x{}: {e}; not a boundary yet — check `autumn-op info`",
+                hex_encode(point)
+            )),
             Err(e) => skipped.push(format!("part {pid} at 0x{}: {e}", hex_encode(point))),
         }
     }
