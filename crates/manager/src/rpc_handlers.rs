@@ -6404,8 +6404,11 @@ impl AutumnManager {
     ///
     /// Best-effort: failure is logged on the node side but doesn't block
     /// startup. Read-only with respect to manager state.
+    ///
+    /// The node deletes what it is told, so leadership is confirmed in etcd
+    /// first (`confirm_leader`), and nothing below awaits.
     pub(crate) async fn handle_reconcile_extents(&self, payload: Bytes) -> HandlerResult {
-        if let Err(err) = self.ensure_leader() {
+        if let Err(err) = self.confirm_leader().await {
             return Ok(rkyv_encode(&ReconcileExtentsResp {
                 code: Self::err_to_code(&err),
                 message: err.to_string(),

@@ -232,6 +232,27 @@ again (it found its own key and waited for a deletion that never came). `tests/l
 term check in the keepalive loop nor in `step_down_from` — each of those two
 alone is enough there, the loop's also stops renewing a lease nobody uses).
 
+**An answer another process acts on irreversibly waits for etcd to confirm
+the term.** `ensure_leader` reads a local flag, and a process that stalled
+past its lease (SIGSTOP, a VM freeze) wakes with it still set while a standby
+may have taken over and created what this memory has never seen. Writes are
+safe (the fence); a read-only verdict is not: reconcile's garbage list makes
+the node unlink files. `confirm_leader` reads the leader key (linearizable)
+and steps down unless it is still this term's. A successor must take the key
+before it creates anything, and ids are never reused, so an id the asker held
+before sending that this memory does not know after the read is truly gone.
+(The non-member leg and `placements` describe state a successor could change
+after the read; that needs a takeover and a completed rebuild inside the
+node's 10 s call, and is left as is.) `handle_reconcile_extents` calls it,
+with no await between it and the verdict: one etcd read per sweep (each EN
+shard, every 5 min). The keepalive's deadline step-down usually gets there
+first on wake-up (timer-driven, with handlers spawned behind it), but that
+rests on task order, and a renewal reply read on wake sets an
+already-past deadline and sleeps a renew period (TTL/5) before checking it. `tests/reconcile_paused_leader.rs`: A's keepalive held
+(`KEEPALIVE_TEST_HOLD`) and A frozen in-process until B has allocated an
+extent on node 1 and the sweep waits in A's socket; red (the extent
+condemned) with reconcile on `ensure_leader` alone.
+
 The win seeds `EtcdMirror::fence_rev` with the election txn's commit revision —
 the leader key's `mod_revision` — and the lease id. Every fenced txn compares
 that revision, not the key's value (see "Leader fence on every etcd write"):

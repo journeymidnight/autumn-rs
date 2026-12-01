@@ -300,6 +300,12 @@ async fn fenced_txn_test_hold(success: &[autumn_etcd::proto::RequestOp]) {
 #[doc(hidden)]
 pub static DIAGNOSE_FENCE_TEST_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// Test-only failpoint, same protocol: the first leader keepalive tick after
+/// arming parks before its deadline check (a leader whose step-down has not
+/// run yet) until the test stores 0.
+#[doc(hidden)]
+pub static KEEPALIVE_TEST_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
 /// Test-only failpoint, same protocol: the first writer-heartbeat refresh
 /// after arming parks after its in-memory renewal, before reading the etcd
 /// record, until the test stores 0.
@@ -615,6 +621,12 @@ impl EtcdMirror {
         if self.lease_id.get() != term {
             return Err(AppError::NotLeader);
         }
+        self.judge_leader_key(&got, sent_rev)
+    }
+
+    /// The leader key as etcd holds it now: ours at `sent_rev` (`Held`), ours
+    /// at a newer revision (`Moved`), else this process steps down.
+    fn judge_leader_key(&self, got: &autumn_etcd::proto::RangeResponse, sent_rev: i64) -> Result<Fence, AppError> {
         match got.kvs.first() {
             Some(kv) if kv.value.as_slice() == self.instance_id.as_bytes() => {
                 if kv.mod_revision == sent_rev {
@@ -632,6 +644,23 @@ impl EtcdMirror {
                 Err(AppError::NotLeader)
             }
         }
+    }
+
+    /// A linearizable read of the leader key: still this term's, or step down.
+    /// A successor must take the key before it can create anything, so an id
+    /// the asker held before sending that memory does not know after this
+    /// read is truly gone.
+    async fn confirm_leader(&self) -> Result<(), AppError> {
+        let term = self.lease_id.get();
+        let got = self
+            .client
+            .get(LEADER_KEY.as_bytes())
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?;
+        if self.lease_id.get() != term {
+            return Err(AppError::NotLeader);
+        }
+        self.judge_leader_key(&got, self.fence_rev.get()).map(|_| ())
     }
 
     /// Put+delete txn with an optional single-key value-CAS. `cas =
@@ -1553,6 +1582,17 @@ impl AutumnManager {
             Ok(())
         } else {
             Err(AppError::NotLeader)
+        }
+    }
+
+    /// `ensure_leader`, then etcd's word that the term still stands. For an
+    /// answer read from memory that its receiver acts on irreversibly: a
+    /// process that stalled past its lease wakes with `leader` still set.
+    pub(crate) async fn confirm_leader(&self) -> Result<(), AppError> {
+        self.ensure_leader()?;
+        match &self.etcd {
+            Some(etcd) => etcd.confirm_leader().await,
+            None => Ok(()),
         }
     }
 
@@ -3084,6 +3124,14 @@ impl AutumnManager {
         loop {
             if etcd.term() != lease_id {
                 return;
+            }
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                if KEEPALIVE_TEST_HOLD.compare_exchange(1, 2, Relaxed, Relaxed).is_ok() {
+                    while KEEPALIVE_TEST_HOLD.load(Relaxed) == 2 {
+                        compio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
             }
             let left = confirmed_until.saturating_duration_since(Instant::now());
             if left.is_zero() {
