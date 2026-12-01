@@ -1790,8 +1790,8 @@ Verify the bypass actually engaged: with `--direct-read` a large read shows
 `autumn_ps_read_bytes` on the PS staying flat (the value bytes don't traverse
 the PS) while the EN's `MSG_READ` traffic rises; without it the PS
 read-bytes counter tracks the read (`--direct-read false`). The same flag exists
-on every direct-read frontend, all on by default: fuse `--direct-read` (default true),
-python `BatchClient(manager, ..., direct=True)`, `autumn.Fs.connect(...,
+on every direct-read frontend: fuse `--direct-read` (default true),
+python `EventBatchClient(manager, direct=True)` (default false), `autumn.Fs.connect(...,
 direct_read=True)`, kvcache `AutumnKVConnector` (`extra_config.direct_read`),
 the `autumn-s3` gateway (`--direct-read`). Mixed-size batches route per
 item — sub-64 KiB values still go through the PS; on a topology where ENs aren't
@@ -1869,6 +1869,21 @@ bash python/tests/run_fs_e2e.sh
 # M4 — lease fencing + cross-client coherence (two Fs clients):
 bash python/tests/run_fs_lease_e2e.sh
 #   → "PY M4 fencing OK", "PY M4 coherence OK", "===== fs-lease-e2e exit: 0 ====="
+```
+
+`autumn.EventBatchClient` (the KV-cache data path) against a running cluster
+whose `kvc` namespace exists (`cluster.sh` creates it): submit + `wait`, the
+eventfd + `drain_completions` form, eight threads waiting on one client, a
+`wait` racing a drain, and `close()` / freeing the client with batches running
+(the get in flight finishes, the ones queued behind it never start). It deletes
+every key it wrote. On a UCX cluster add `AUTUMN_TRANSPORT=ucx` (with the
+cluster's `UCX_TLS` / `UCX_NET_DEVICES`): pages inside a registered region must
+then move with `staged` and `landed` both 0.
+
+```bash
+rm -rf /tmp/aw && (cd python && maturin build --release --features abi3 -o /tmp/aw) && pip install --force-reinstall --no-deps /tmp/aw/autumn_rs-*.whl
+AUTUMN_MANAGER=127.0.0.1:9001 AUTUMN_SCOPE=kvc python python/tests/event_batch_e2e.py
+#   → "event_batch_e2e: OK"
 ```
 
 M4 write-fencing: `autumn.Fs` clients and a fuse mount both take the same
@@ -3900,7 +3915,7 @@ python3 scripts/mem_tier_hot_set.py --manager 127.0.0.1:9001 --pre 6144
 
 ## KV-cache reads land straight in the caller's pages
 
-`BatchClient.get_into` (the kvcache adapter's read) receives each value of
+`EventBatchClient.submit_batch_get` (the kvcache adapters' read) receives each value of
 64 KiB and up directly into the destination page: no copy out of a pool
 buffer. From PS memory, one worker thread reads about 5.4 GB/s on loopback TCP
 (3.0 before); eight about 27–30 (18). Over UCX against a wire-76 or later cluster the

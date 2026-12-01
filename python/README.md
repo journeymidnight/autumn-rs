@@ -25,8 +25,13 @@ asyncio.run(main())
 ```
 
 - `autumn.Client`: async KV (`put`, `get`, `delete`, `range`, `head`, batches).
-- `autumn.BatchClient`: blocking batched reads and writes straight into your
-  buffers, with the GIL released. This is what the KV-cache adapters use.
+- `autumn.EventBatchClient`: batched reads, writes, existence probes and
+  deletes straight from and into your buffers. `submit_batch_*` returns an id
+  at once; take the result with `wait(id)` (blocks with the GIL released) or
+  from `drain_completions()` once `event_fd()` turns readable. This is what the
+  KV-cache adapters (sglang, vLLM, LMCache) use.
+- `autumn.BatchClient`: the same engine, each call blocking until its batch is
+  done (`get_into`, `put_from`, `exists`).
 - `autumn.Fs`: the same `fs/` tree the FUSE mount and the S3 gateway serve,
   without a mount.
 
