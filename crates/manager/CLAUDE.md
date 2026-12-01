@@ -486,7 +486,24 @@ Atomically splits one partition into left + right:
 3. `duplicate_stream` each of the 3 streams at its sealed length (shares extents).
 4. Left range → `[start, mid)`; right created as `[mid, end)` with new stream ids.
 5. `rebalance_regions` (bumps left's `region_epoch`, seeds right's = 1).
-6. Persist everything in one fenced etcd txn.
+6. Persist everything in one fenced etcd txn. Besides the records it writes,
+   it compares `ownerLocks/<owner_key>` with the epoch Phase 1 checked, like
+   alloc, `seal_tail` and merge.
+
+The whole handler holds `partition_layer_lock`, and so does a
+`MSG_ACQUIRE_OWNER_LOCK` of a `partition/<id>` key (`handle_acquire_owner_lock`;
+merge's takeover acquires through `acquire_owner_epoch` directly, under no
+lock). A partition open acquires, then reads the region table from memory to
+check the region it is about to serve (partition-server CLAUDE.md,
+"Partition Split"); memory takes a split only after its etcd txn returns,
+which for a lost reply is after the settlement (bump the fence, read back).
+Without the lock an open whose PS gave the split up acquired inside that
+window, read the pre-split table and served it: 85 of 85 writes lost in
+`tests/split_late_commit_reopen.rs` (`a_split_settled_while_the_reopen_acquires_loses_nothing`).
+With it the acquire waits for the commit's outcome (the PS's 10 s acquire
+timeout fails that open, which retries), and a split arriving after the
+acquire fails Phase 1's owner check, so the owner-lock compare in step 6 is
+not what any test turns on.
 
 No replay bookkeeping is kept here for split or merge: the PS's freeze drain
 writes a checkpoint at each source's committed log end before the manager seals

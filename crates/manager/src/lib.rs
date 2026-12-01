@@ -293,6 +293,12 @@ async fn fenced_txn_test_hold(success: &[autumn_etcd::proto::RequestOp]) {
     }
 }
 
+/// Partition owner-lock acquires that reached `partition_layer_lock` (they may
+/// wait there for a split or merge commit). Tests read it; production pays one
+/// relaxed add per partition open.
+#[doc(hidden)]
+pub static ACQUIRE_LAYER_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Test-only failpoint: 1 = armed; the first `diagnose_fence` after it takes it
 /// (2) and parks after its read of the leader key, before acting on it (a late
 /// answer), until the test stores 0. Always compiled; one relaxed CAS per

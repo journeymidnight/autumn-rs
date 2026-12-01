@@ -181,6 +181,31 @@ pub(crate) fn note_split_commit_parked() {
     SPLIT_COMMIT_PARKED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Test sync-point: parks `open_partition` of `OPEN_PAUSE_PART` with the region
+/// it was handed, before it acquires the owner epoch (stage 1), or after the
+/// acquire and its region check, before the tails are sealed (stage 2). Only
+/// tests set it.
+static OPEN_PAUSE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static OPEN_PAUSE_PART: AtomicU64 = AtomicU64::new(0);
+static OPEN_PARKED: AtomicU64 = AtomicU64::new(0);
+/// `stage` 0 releases; 1 parks before the owner-epoch acquire, 2 after it and the region check.
+pub fn set_open_pause(part_id: u64, stage: u8) {
+    OPEN_PAUSE_PART.store(part_id, Ordering::Relaxed);
+    OPEN_PAUSE.store(stage, Ordering::Relaxed);
+}
+pub fn open_parked_count() -> u64 {
+    OPEN_PARKED.load(Ordering::Relaxed)
+}
+async fn open_pause_point(part_id: u64, stage: u8) {
+    if OPEN_PAUSE.load(Ordering::Relaxed) != stage || OPEN_PAUSE_PART.load(Ordering::Relaxed) != part_id {
+        return;
+    }
+    OPEN_PARKED.fetch_add(1, Ordering::Relaxed);
+    while OPEN_PAUSE.load(Ordering::Relaxed) == stage {
+        compio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Test sync-point: parks `handle_roll_tails` AFTER its freeze/idempotency
 /// checks, BEFORE the seal+roll — modelling a roll already in flight when a
 /// split's freeze begins. Only tests set it.
@@ -3431,7 +3456,8 @@ impl PartitionServer {
     /// on transport failure or NotLeader; one attempt per address, twice
     /// around, before giving up (the caller's open-backoff retries the
     /// whole open).
-    async fn acquire_partition_owner_epoch(&self, owner_key: &str) -> Result<i64> {
+    /// The fresh epoch and the manager that granted it.
+    async fn acquire_partition_owner_epoch(&self, owner_key: &str) -> Result<(i64, String)> {
         let req = manager_rpc::rkyv_encode(&manager_rpc::AcquireOwnerLockReq {
             owner_key: owner_key.to_string(),
         });
@@ -3452,7 +3478,7 @@ impl PartitionServer {
                     let resp: manager_rpc::AcquireOwnerLockResp =
                         manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
                     if resp.code == manager_rpc::CODE_OK {
-                        return Ok(resp.owner_epoch);
+                        return Ok((resp.owner_epoch, addr));
                     }
                     last_err = Some(anyhow!(
                         "acquire_owner_lock({owner_key}) via {addr}: {}",
@@ -4196,28 +4222,7 @@ impl PartitionServer {
         if self.shutting_down.get() {
             return Ok(());
         }
-        // 10 s — read-only manager call. Bounded so the periodic
-        // 2 s region_sync_loop doesn't pile up on a hung manager.
-        let resp_data = self
-            .pool
-            .call_timeout(
-                self.manager_addr(),
-                manager_rpc::MSG_GET_REGIONS,
-                Bytes::new(),
-                Duration::from_secs(10),
-            )
-            .await
-            .context("get regions")?;
-        let resp: manager_rpc::GetRegionsResp =
-            manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
-        if resp.code != manager_rpc::CODE_OK {
-            // get_regions is leader-gated; rotate off a follower so
-            // the next 2 s tick reaches the leader.
-            if resp.code == manager_rpc::CODE_NOT_LEADER {
-                self.rotate_manager();
-            }
-            return Err(anyhow!("get_regions failed: {}", resp.message));
-        }
+        let resp = self.fetch_regions(&self.manager_addr().to_string()).await?;
 
         // Tuple shape mirrors `PartitionHandle.opened_with`:
         //   (rg, log_stream, row_stream, meta_stream, region_epoch)
@@ -4236,22 +4241,8 @@ impl PartitionServer {
                 region.ps_id,
                 region.region_epoch
             );
-            if region.ps_id == self.ps_id {
-                if let Some(rg) = region.rg {
-                    wanted.insert(
-                        part_id,
-                        (
-                            Range {
-                                start_key: rg.start_key,
-                                end_key: rg.end_key,
-                            },
-                            region.log_stream,
-                            region.row_stream,
-                            region.meta_stream,
-                            region.region_epoch,
-                        ),
-                    );
-                }
+            if let Some(tuple) = self.opened_tuple(region) {
+                wanted.insert(part_id, tuple);
             }
         }
 
@@ -4516,6 +4507,47 @@ impl PartitionServer {
         Ok(())
     }
 
+    /// The region table of the manager at `addr`. 10 s: read-only, bounded so
+    /// the periodic region sync does not pile up on a hung manager.
+    async fn fetch_regions(&self, addr: &str) -> Result<manager_rpc::GetRegionsResp> {
+        let resp_data = self
+            .pool
+            .call_timeout(
+                addr,
+                manager_rpc::MSG_GET_REGIONS,
+                Bytes::new(),
+                Duration::from_secs(10),
+            )
+            .await
+            .context("get regions")?;
+        let resp: manager_rpc::GetRegionsResp =
+            manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
+        if resp.code != manager_rpc::CODE_OK {
+            // get_regions is leader-gated; rotate off a follower so
+            // the next 2 s tick reaches the leader.
+            if resp.code == manager_rpc::CODE_NOT_LEADER {
+                self.rotate_manager();
+            }
+            return Err(anyhow!("get_regions failed: {}", resp.message));
+        }
+        Ok(resp)
+    }
+
+    /// `(rg, log, row, meta, region_epoch)` of a region assigned to this PS.
+    fn opened_tuple(&self, region: manager_rpc::MgrRegionInfo) -> Option<(Range, u64, u64, u64, u64)> {
+        if region.ps_id != self.ps_id {
+            return None;
+        }
+        let rg = region.rg?;
+        Some((
+            Range { start_key: rg.start_key, end_key: rg.end_key },
+            region.log_stream,
+            region.row_stream,
+            region.meta_stream,
+            region.region_epoch,
+        ))
+    }
+
     /// Spawn a dedicated OS thread with its own compio runtime for this partition.
     ///
     /// the partition thread BINDS its own TcpListener on a unique
@@ -4566,10 +4598,30 @@ impl PartitionServer {
         // fenced at the manager equality check too, not just the EN
         // floor.
         let owner_key = format!("partition/{part_id}");
-        let owner_epoch = self
+        open_pause_point(part_id, 1).await;
+        let (owner_epoch, granted_by) = self
             .acquire_partition_owner_epoch(&owner_key)
             .await
             .with_context(|| format!("acquire owner lock {owner_key}"))?;
+        // The region read by region sync may be gone: a split or merge that
+        // committed before this epoch was taken passed its owner check. The
+        // manager answers the acquire only after any such commit in flight has
+        // reached its memory, so its table read now has it; another manager's
+        // (a deposed one still routing) may not.
+        let opening = (rg.clone(), log_stream_id, row_stream_id, meta_stream_id, region_epoch);
+        let current = self
+            .fetch_regions(&granted_by)
+            .await?
+            .regions
+            .into_iter()
+            .find(|(id, _)| *id == part_id)
+            .and_then(|(_, region)| self.opened_tuple(region));
+        if current.as_ref() != Some(&opening) {
+            return Err(anyhow!(
+                "partition {part_id}: its region changed after region sync read it; reopening from the new one"
+            ));
+        }
+        open_pause_point(part_id, 2).await;
         let ps_id = self.ps_id;
         // snapshot the open-time params for sync_regions_once
         // change-detection (post-merge widening, post-split narrowing,

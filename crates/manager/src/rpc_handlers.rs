@@ -1200,6 +1200,16 @@ impl AutumnManager {
     pub(crate) async fn handle_acquire_owner_lock(&self, payload: Bytes) -> HandlerResult {
         let req: AcquireOwnerLockReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
+        // A partition open reads the region table after this acquire. A split
+        // or merge holds the lock until memory has its etcd outcome, settling
+        // a lost reply included; acquiring inside that window let the open read
+        // the replaced table. Merge's own takeover acquires without the handler.
+        let _layer = if req.owner_key.starts_with("partition/") {
+            crate::ACQUIRE_LAYER_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(self.partition_layer_lock.lock().await)
+        } else {
+            None
+        };
         // Between winning the leader key and finishing replay the fence
         // would let this commit, and replay would then overwrite the
         // epoch in memory with the older snapshot it read.
@@ -3852,6 +3862,15 @@ impl AutumnManager {
                                 last_op.get(&id).map(|t| t.to_le_bytes().to_vec()),
                             ));
                         }
+                    }
+                    // The owner checked in Phase 1 still holds the partition: a
+                    // reopen that took a new epoch meanwhile serves the layout it
+                    // read, and this commit would change it under that open.
+                    if !req.owner_key.is_empty() {
+                        cmp.push(autumn_etcd::Cmp::mod_revision(
+                            format!("ownerLocks/{}", req.owner_key),
+                            req.owner_epoch,
+                        ));
                     }
                     etcd.put_delete_txn_compare(kvs, Vec::new(), cmp)
                         .await

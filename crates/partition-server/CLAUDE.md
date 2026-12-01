@@ -2544,6 +2544,32 @@ and an unfrozen partition then served the old range on the sealed tails, every
 write it acked there gone at the next open. The cost is the partition's
 unavailability for the wait and the reopen on a failed split.
 
+**The layout the reopen reads is not final while the commit is in flight.**
+The PS gives a split up when its freeze budget runs out, not when the
+manager's commit has an outcome: the manager may still be inside its etcd
+txn, or settling one whose reply was lost (etcd already split, its memory not
+yet). The reopen then reads the pre-split region and the commit lands, or
+reaches memory, during the open. So the open reads its region again after
+acquiring the owner epoch (`fetch_regions`, one more `MSG_GET_REGIONS` per
+open) and refuses the open when this partition's `(rg, three stream ids,
+region_epoch)` differs from what region sync handed it, or the region left
+this PS; the open backoff applies and the next region sync opens the new
+layout. That re-read is current because the manager answers a
+`partition/<id>` acquire only once any partition-layer commit in flight is in
+its memory (manager CLAUDE.md, "`multi_modify_split`"), and because it asks
+the manager that granted the acquire: another one (a deposed leader still
+routing from its memory) may not have the commit. Without either the reopened partition served the old
+range at the old region epoch until the next region sync, and every
+right-half write it acked was gone
+(`crates/manager/tests/split_late_commit_reopen.rs`: the split's etcd write
+held past the freeze budget, or sent with its reply lost and the settlement
+held; the open parked by the test sync point `set_open_pause` before its
+acquire or while it waits at the manager (`ACQUIRE_LAYER_WAITS`); 84-86 of
+84-86 writes lost on the code before; ablations: no re-read → all three cases
+red, the acquire not waiting → the settled case red with writes lost, and the
+case committing during the acquire red only on its "split committed"
+assertion: the split's owner-lock compare refuses that commit, nothing lost).
+
 The wait is what gets the PS's reason into the op: a partition that exits at
 once takes its reply and outcome along, and the manager, finding the
 partition's owner epoch moved, ends the op with only "partition N was reopened
