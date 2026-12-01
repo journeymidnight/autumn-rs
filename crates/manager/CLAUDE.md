@@ -250,6 +250,21 @@ then answers with no await in between. Callers:
 - `handle_validate_recovery`: the node rebuilds or discards its copy on the
   answer; an attempt a successor cancelled before the read is not vouched for.
   For these two a stall after the read is left as is.
+- `MSG_STREAM_INFO_CONFIRMED` / `MSG_EXTENT_INFO_CONFIRMED`: the plain forms
+  are routing reads behind `ensure_routable`, which a manager cut off from
+  etcd keeps serving from memory for `--routable-stale-ttl-secs` (900 s)
+  while a successor seals and rolls. Every extent-info lookup of an extent
+  node (its commit
+  check truncates, recovery adopts or discards and picks copy sources) and
+  the stream client's tail load (a tail taken for open gets appends acked
+  past the successor's seal) use the confirmed form; reads, GC selection and
+  routing keep the plain one. A partition open needs none: its commit-length
+  probe (`ensure_leader`) and tail seal (a fenced write) move the stream
+  client off a manager that is not the leader before replay reads. Cost: during an etcd outage a fresh stream worker cannot load its
+  tail, and a replica longer than the writer's commit refuses the append.
+  `tests/ex_leader_routable_answers.rs` (A's etcd link cut by a proxy; red
+  each: the node on the plain form, a writer on the plain form, and no
+  answer read as unsealed).
 
 The keepalive's deadline step-down usually gets there first on wake-up
 (timer-driven, with handlers spawned behind it), but that rests on task

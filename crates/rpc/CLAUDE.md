@@ -790,7 +790,7 @@ overflows the frame.
 
 ## Wire version, and the two checks over it
 
-`WIRE_VERSION` (currently **92**: the unreadable-log-record report and its operator drop) is the schema this binary speaks.
+`WIRE_VERSION` (currently **93**: the confirmed stream / extent info reads) is the schema this binary speaks.
 `MIN_CLIENT_WIRE_VERSION` (**87**: that change was made in place, so every client is rebuilt — chosen
 over a second form of each write; `client_surface_freeze.rs` re-recorded those two forms)
 is the oldest CLIENT it serves. Both are maintained
@@ -818,7 +818,7 @@ is routine rather than exotic — a client built from newer sources often runs
 ahead of a cluster nobody has upgraded yet. The refusal says which way round it is,
 because the fix differs (deploy the cluster vs rebuild the client).
 
-**The window is `[87, 92]`.** It was open from 43 to 78, widened by raising
+**The window is `[87, 93]`.** It was open from 43 to 78, widened by raising
 the CEILING; wire 79 replaced the read messages every older client sends
 (`GET_BULK`, `GET_REDIRECT`, `GET_REDIRECT_MANY`, `BATCH_GET_BULK`, the extent
 node's `READ_BYTES_BULK`) with `MSG_GET`, `MSG_BATCH_GET` and `MSG_READ`, and
@@ -1144,6 +1144,16 @@ the bytes of the bulk forms they replace (`client_surface_freeze.rs` records
 `CompareWriteReq` and `BatchPutReq` with the bytes of `CompareWriteBulkReq` and
 `BatchPutBulkReq`), so only names changed on them; the floor rose because a
 wire-80 client sends the deleted forms for small values.
+
+## Confirmed stream / extent info (wire 93)
+
+`MSG_STREAM_INFO_CONFIRMED` (`0x6D`) and `MSG_EXTENT_INFO_CONFIRMED` (`0x6E`,
+peer): `MSG_STREAM_INFO` / `MSG_EXTENT_INFO` with the same request and response
+types, answered only after the manager confirms its term in etcd. The plain
+forms stay routing reads, served by a leaderless manager from memory. Callers
+that act on the answer irreversibly use the confirmed form: every extent node
+lookup, the stream client's tail load (manager CLAUDE.md, "Leader election").
+PS and EN only; the client floor stays 87.
 
 ## Unreadable log records (wire 92)
 

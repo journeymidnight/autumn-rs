@@ -3484,7 +3484,17 @@ async fn append_burst_frames(
         // extent is NOT sealed. A stale writer's low `header.commit` would
         // otherwise silently shrink a sealed extent.
         let extent_id = slots[0].req.extent_id;
-        if let Ok(Some(mgr_info)) = node.extent_info_from_manager(extent_id).await {
+        // A node with no manager configured cannot ask; with one, no answer
+        // is not "unsealed".
+        if node.managers.is_some() {
+            let Ok(Some(mgr_info)) = node.extent_info_from_manager(extent_id).await else {
+                let msg = format!("cannot confirm extent {extent_id} is unsealed with a manager");
+                let out: Vec<Bytes> = slots
+                    .into_iter()
+                    .map(|s| err_bytes(s.req_id, MSG_APPEND, StatusCode::Unavailable, &msg))
+                    .collect();
+                return Box::pin(async move { out });
+            };
             // P0-C: use the explicit `sealed` flag, not `sealed_length > 0`, so a
             // sealed-EMPTY extent (sealed=true, sealed_length=0 — a CoW-shared
             // tail) also refuses the stale writer's truncate+append instead of
@@ -7240,10 +7250,11 @@ impl ExtentNode {
         let req = manager_rpc::rkyv_encode(&manager_rpc::ExtentInfoReq { extent_id });
         // 5 s — read-only manager call. Hot in EC convert
         // (handle_convert_to_ec syncs sealed_length / eversion from
-        // manager) and the recovery verify-after-fetch path.
+        // manager) and the recovery verify-after-fetch path. Confirmed: every
+        // caller truncates, discards or copies on the answer.
         let resp = self
             .manager_call(
-                autumn_rpc::manager_rpc::MSG_EXTENT_INFO,
+                autumn_rpc::manager_rpc::MSG_EXTENT_INFO_CONFIRMED,
                 req,
                 Duration::from_secs(5),
                 |b| {
@@ -7253,8 +7264,13 @@ impl ExtentNode {
             )
             .await
             .map_err(|e| format!("extent_info rpc: {e:#}"))?;
-        if resp.code != manager_rpc::CODE_OK {
+        // Only NOT_FOUND means the extent is gone; an unconfirmed term or no
+        // leader is no answer.
+        if resp.code == manager_rpc::CODE_NOT_FOUND {
             return Ok(None);
+        }
+        if resp.code != manager_rpc::CODE_OK {
+            return Err(format!("extent_info: code {}: {}", resp.code, resp.message));
         }
         let loc = resp.payload_location;
         let corrupt = resp.corrupt_slots;

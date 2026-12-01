@@ -1791,6 +1791,13 @@ pub const MSG_WAL_DROP_RECORD: u8 = 0x6B;
 /// What partitions reported unreadable, and what was confirmed. Request:
 /// `WalDamageListReq`; response: `WalDamageListResp`. Leader-gated; admin only.
 pub const MSG_WAL_DAMAGE_LIST: u8 = 0x6C;
+/// `MSG_STREAM_INFO` / `MSG_EXTENT_INFO` for a caller that acts on the answer
+/// irreversibly (an extent node about to truncate, a writer loading its
+/// tail): served only once the manager has confirmed its term in etcd, never
+/// from a leaderless one's memory. Same request and response types.
+/// Peer calls.
+pub const MSG_STREAM_INFO_CONFIRMED: u8 = 0x6D;
+pub const MSG_EXTENT_INFO_CONFIRMED: u8 = 0x6E;
 
 /// A log record no copy decodes.
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, Default, PartialEq)]

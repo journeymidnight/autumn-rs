@@ -316,8 +316,10 @@ impl AutumnManager {
             MSG_ACQUIRE_OWNER_LOCK => self.handle_acquire_owner_lock(payload).await,
             MSG_REGISTER_NODE => self.handle_register_node(payload).await,
             MSG_CREATE_STREAM => self.handle_create_stream(payload).await,
-            MSG_STREAM_INFO => self.handle_stream_info(payload).await,
-            MSG_EXTENT_INFO => self.handle_extent_info(payload).await,
+            MSG_STREAM_INFO => self.handle_stream_info(payload, false).await,
+            MSG_EXTENT_INFO => self.handle_extent_info(payload, false).await,
+            MSG_STREAM_INFO_CONFIRMED => self.handle_stream_info(payload, true).await,
+            MSG_EXTENT_INFO_CONFIRMED => self.handle_extent_info(payload, true).await,
             MSG_NODES_INFO => self.handle_nodes_info().await,
             MSG_CHECK_COMMIT_LENGTH => self.handle_check_commit_length(payload).await,
             MSG_SEAL_TAIL => self.handle_seal_tail(payload).await,
@@ -1842,10 +1844,13 @@ impl AutumnManager {
     /// on the answer (a stream's tail, an extent's layout, node addresses). A
     /// standby answers NOT_LEADER and the caller moves on; an ex-leader still
     /// answers while etcd is down (`ensure_routable`).
-    async fn handle_stream_info(&self, payload: Bytes) -> HandlerResult {
+    /// `confirmed`: the caller acts on the answer irreversibly, so the term
+    /// is confirmed in etcd first; otherwise a routing read (`ensure_routable`).
+    async fn handle_stream_info(&self, payload: Bytes, confirmed: bool) -> HandlerResult {
         let req: StreamInfoReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
-        if let Err(err) = self.ensure_routable() {
+        let gate = if confirmed { self.confirm_leader().await } else { self.ensure_routable() };
+        if let Err(err) = gate {
             return Ok(rkyv_encode(&StreamInfoResp {
                 code: Self::err_to_code(&err),
                 message: err.to_string(),
@@ -1900,10 +1905,12 @@ impl AutumnManager {
         }))
     }
 
-    async fn handle_extent_info(&self, payload: Bytes) -> HandlerResult {
+    /// `confirmed`: as for `handle_stream_info`.
+    async fn handle_extent_info(&self, payload: Bytes, confirmed: bool) -> HandlerResult {
         let req: ExtentInfoReq =
             rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
-        if let Err(err) = self.ensure_routable() {
+        let gate = if confirmed { self.confirm_leader().await } else { self.ensure_routable() };
+        if let Err(err) = gate {
             return Ok(rkyv_encode(&ExtentInfoResp {
                 code: Self::err_to_code(&err),
                 message: err.to_string(),

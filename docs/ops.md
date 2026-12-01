@@ -3037,7 +3037,7 @@ cargo nextest run -p autumn-stream --lib takeover_probe ec3_fence
 #   commit_length_fences_an_open_extent_not_a_sealed_one                 PASS
 ```
 
-The extent node, the PS and the manager must run the same wire version (92);
+The extent node, the PS and the manager must run the same wire version (93);
 an older extent node is refused at the version handshake.
 
 ## Stale owner-epoch fence self-heal

@@ -569,7 +569,11 @@ Append(AppendReq via autumn-rpc binary frame):
        local len < header.commit → reject (data loss on our side)
        local len > header.commit:
          - first confirm with manager the extent is NOT sealed (if sealed →
-           apply meta + reject CODE_PRECONDITION)
+           apply meta + reject CODE_PRECONDITION). `MSG_EXTENT_INFO_CONFIRMED`,
+           like every extent node lookup: a leaderless manager's memory may
+           not hold a successor's seal. No answer refuses the append
+           (Unavailable); only a node with no manager configured truncates
+           without asking (it cannot ask).
          - TRUNCATE to header.commit via truncate_to_commit: set_len then
            sync_data BEFORE updating extent.len. The fsync is load-bearing:
            without it, post-crash the file size can be observed at the

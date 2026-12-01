@@ -3184,13 +3184,21 @@ impl StreamClient {
         let req = manager_rpc::rkyv_encode(&StreamInfoReq {
             stream_ids: vec![stream_id],
         });
-        // 5 s — read-only manager call, in-memory state.
-        let resp_data = self
-            .manager_call(MSG_STREAM_INFO, req, Duration::from_secs(5))
+        // 5 s — read-only manager call, in-memory state. Confirmed: a tail
+        // the next term sealed, taken for open, gets appends acked past the
+        // seal. A manager that is not the leader moves the call on.
+        let resp = self
+            .retry_manager_call("stream_info", 20, || async {
+                let resp_data = self
+                    .pool
+                    .call_timeout(self.manager_addr(), MSG_STREAM_INFO_CONFIRMED, req.clone(), Duration::from_secs(5))
+                    .await?;
+                let resp: StreamInfoResp =
+                    manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
+                self.check_manager_resp(resp.code, &resp.message, "stream_info")?;
+                Ok(resp)
+            })
             .await?;
-        let resp: StreamInfoResp =
-            manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
-        self.check_manager_resp(resp.code, &resp.message, "stream_info")?;
         let (_, mgr_stream) = resp
             .streams
             .into_iter()

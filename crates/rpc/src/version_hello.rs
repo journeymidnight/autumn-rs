@@ -430,6 +430,8 @@ fn known_manager_opcode(opcode: u8) -> bool {
             | MSG_CREATE_STREAM
             | MSG_STREAM_INFO
             | MSG_EXTENT_INFO
+            | MSG_STREAM_INFO_CONFIRMED
+            | MSG_EXTENT_INFO_CONFIRMED
             | MSG_NODES_INFO
             | MSG_CHECK_COMMIT_LENGTH
             | MSG_SEAL_TAIL
