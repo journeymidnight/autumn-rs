@@ -235,23 +235,30 @@ alone is enough there, the loop's also stops renewing a lease nobody uses).
 **An answer another process acts on irreversibly waits for etcd to confirm
 the term.** `ensure_leader` reads a local flag, and a process that stalled
 past its lease (SIGSTOP, a VM freeze) wakes with it still set while a standby
-may have taken over and created what this memory has never seen. Writes are
-safe (the fence); a read-only verdict is not: reconcile's garbage list makes
-the node unlink files. `confirm_leader` reads the leader key (linearizable)
-and steps down unless it is still this term's. A successor must take the key
-before it creates anything, and ids are never reused, so an id the asker held
-before sending that this memory does not know after the read is truly gone.
-(The non-member leg and `placements` describe state a successor could change
-after the read; that needs a takeover and a completed rebuild inside the
-node's 10 s call, and is left as is.) `handle_reconcile_extents` calls it,
-with no await between it and the verdict: one etcd read per sweep (each EN
-shard, every 5 min). The keepalive's deadline step-down usually gets there
-first on wake-up (timer-driven, with handlers spawned behind it), but that
-rests on task order, and a renewal reply read on wake sets an
-already-past deadline and sleeps a renew period (TTL/5) before checking it. `tests/reconcile_paused_leader.rs`: A's keepalive held
-(`KEEPALIVE_TEST_HOLD`) and A frozen in-process until B has allocated an
-extent on node 1 and the sweep waits in A's socket; red (the extent
-condemned) with reconcile on `ensure_leader` alone.
+may have taken over and changed what this memory holds. Writes are safe (the
+fence); a read-only answer is not. `confirm_leader` reads the leader key
+(linearizable) and steps down unless it is still this term's; the handler
+then answers with no await in between. Callers:
+- `handle_reconcile_extents`: the node unlinks the garbage it is told. A
+  successor must take the key before it creates anything, and ids are never
+  reused, so an id unknown after the read is truly gone. (The non-member leg
+  and `placements` describe state a successor could change after the read;
+  that needs a takeover and a completed rebuild inside the node's 10 s call,
+  and is left as is.) One etcd read per sweep (each EN shard, every 5 min).
+- `handle_report_wal_damage`: the partition skips the drops it is answered
+  with; a drop withdrawn under a successor before the read does not come back.
+- `handle_validate_recovery`: the node rebuilds or discards its copy on the
+  answer; an attempt a successor cancelled before the read is not vouched for.
+  For these two a stall after the read is left as is.
+
+The keepalive's deadline step-down usually gets there first on wake-up
+(timer-driven, with handlers spawned behind it), but that rests on task
+order, and a renewal reply read on wake sets an already-past deadline and
+sleeps a renew period (TTL/5) before checking it.
+`tests/stalled_leader_answers.rs`: A's keepalive held (`KEEPALIVE_TEST_HOLD`)
+and A frozen in-process while B takes over and allocates an extent / withdraws
+a drop / fences a recovery target, the request waiting in A's socket; each
+red with its handler on `ensure_leader` alone.
 
 The win seeds `EtcdMirror::fence_rev` with the election txn's commit revision —
 the leader key's `mod_revision` — and the lease id. Every fenced txn compares

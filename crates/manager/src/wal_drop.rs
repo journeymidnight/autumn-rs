@@ -61,11 +61,13 @@ impl AutumnManager {
     }
 
     /// `MSG_REPORT_WAL_DAMAGE`. Leader-gated: the reports live on the leader.
-    pub(crate) fn handle_report_wal_damage(&self, payload: Bytes) -> HandlerResult {
+    /// The partition skips the drops it is answered with, so leadership is
+    /// confirmed in etcd first, and nothing below awaits.
+    pub(crate) async fn handle_report_wal_damage(&self, payload: Bytes) -> HandlerResult {
         let resp = |code: u8, message: String, drops: Vec<WalDrop>| {
             Ok(rkyv_encode(&ReportWalDamageResp { code, message, drops }))
         };
-        if let Err(err) = self.ensure_leader() {
+        if let Err(err) = self.confirm_leader().await {
             return resp(Self::err_to_code(&err), err.to_string(), Vec::new());
         }
         let req: ReportWalDamageReq =
@@ -332,7 +334,8 @@ mod tests {
 
     fn report(m: &AutumnManager, extent_id: u64, offset: u64, len: u64) -> ReportWalDamageResp {
         let damage = WalDamage { part_id: 5, extent_id, offset, len, records_after: 3, detail: "CRC mismatch".into(), reported_at: 0 };
-        rkyv_decode(&m.handle_report_wal_damage(rkyv_encode(&ReportWalDamageReq { damage })).unwrap()).unwrap()
+        let resp = run(m.handle_report_wal_damage(rkyv_encode(&ReportWalDamageReq { damage })));
+        rkyv_decode(&resp.unwrap()).unwrap()
     }
 
     fn drop_op(m: &AutumnManager, extent_id: u64, offset: u64, op: u8, by: &str) -> WalDropRecordResp {
@@ -458,8 +461,8 @@ mod tests {
         let m = manager();
         assert_eq!(report(&m, 9, 0, 10).code, CODE_PRECONDITION);
         let damage = WalDamage { part_id: 6, extent_id: 7, offset: 0, len: 10, ..Default::default() };
-        let r: ReportWalDamageResp =
-            rkyv_decode(&m.handle_report_wal_damage(rkyv_encode(&ReportWalDamageReq { damage })).unwrap()).unwrap();
+        let resp = run(m.handle_report_wal_damage(rkyv_encode(&ReportWalDamageReq { damage })));
+        let r: ReportWalDamageResp = rkyv_decode(&resp.unwrap()).unwrap();
         assert_eq!(r.code, CODE_PRECONDITION);
         assert!(list(&m).reported.is_empty());
     }

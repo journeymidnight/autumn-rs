@@ -177,9 +177,11 @@ impl AutumnManager {
     ) -> Result<bytes::Bytes, (autumn_rpc::StatusCode, String)> {
         let req: RequireRecoveryReq =
             rkyv_decode(&payload).map_err(|e| (autumn_rpc::StatusCode::InvalidArgument, e))?;
-        let result = self
-            .ensure_leader()
-            .and_then(|_| self.validate_recovery_attempt(&req.task, &req.attempt, None));
+        // The node rebuilds or discards its copy on this answer.
+        let result = match self.confirm_leader().await {
+            Ok(()) => self.validate_recovery_attempt(&req.task, &req.attempt, None),
+            Err(e) => Err(e),
+        };
         let (code, message) = match result {
             Ok(()) => (autumn_rpc::manager_rpc::CODE_OK, String::new()),
             Err(e) => (Self::err_to_code(&e), e.to_string()),

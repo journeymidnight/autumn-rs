@@ -388,7 +388,7 @@ impl AutumnManager {
             MSG_OP_HISTORY => self.handle_op_history(payload).await,
             MSG_GET_RUNTIME_CONFIG => self.handle_get_runtime_config(),
             MSG_SET_RUNTIME_CONFIG => self.handle_set_runtime_config(payload).await,
-            MSG_REPORT_WAL_DAMAGE => self.handle_report_wal_damage(payload),
+            MSG_REPORT_WAL_DAMAGE => self.handle_report_wal_damage(payload).await,
             MSG_WAL_DROP_RECORD => self.handle_wal_drop_record(payload).await,
             MSG_WAL_DAMAGE_LIST => self.handle_wal_damage_list(payload),
             _ => Err((
