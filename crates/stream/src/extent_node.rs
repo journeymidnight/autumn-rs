@@ -1166,23 +1166,16 @@ impl ExtentNodeConfig {
 
 // ─── ExtentEntry ─────────────────────────────────────────────────────────────
 
-/// Per-extent durability watermarks (formerly the fsync coalescer's state; the
-/// coalescer task + waiter machinery were removed once the per-extent owner task
-/// serialised appends and does the fsync inline). `pending_fsync` = high-water of
-/// pwritten bytes; `last_synced` = high-water of durable (fsynced) bytes — read
-/// by committed_length and gated by `fd_evictable`
-/// (`sealed && pending_fsync <= last_synced && strong_count == 1`).
+/// Per-extent durability watermark (formerly the fsync coalescer's state):
+/// `last_synced` = high-water of durable (fsynced) bytes, read by
+/// committed_length.
 pub(crate) struct Coalescer {
     pub(crate) last_synced: AtomicU64,
-    pub(crate) pending_fsync: AtomicU64,
 }
 
 impl Coalescer {
     fn new(initial_len: u64) -> Self {
-        Self {
-            last_synced: AtomicU64::new(initial_len),
-            pending_fsync: AtomicU64::new(initial_len),
-        }
+        Self { last_synced: AtomicU64::new(initial_len) }
     }
 }
 
@@ -1296,8 +1289,7 @@ pub(crate) struct ExtentEntry {
     /// now `Option<Rc<CompioFile>>`. `None` = the fd has been
     /// EVICTED by the sealed-extent fd cache (`FdLru`) to bound open fds on a
     /// node with many extents. **Only SEALED, idle, UNREFERENCED extents are
-    /// ever evicted** (`fd_evictable`: `sealed && pending_fsync<=last_synced &&
-    /// strong_count==1`). The real invariant is NOT "the write path never sees
+    /// ever evicted** (`fd_evictable`: `sealed && strong_count==1`). The real invariant is NOT "the write path never sees
     /// `None`" (an OPEN extent CAN be sealed concurrently, then evicted) — it is:
     /// every path resolves the fd via `resident_file()` (sync, write/durability
     /// path) or `ExtentNode::extent_file` (async, read/sealed-op path), holds the
@@ -1491,9 +1483,6 @@ impl ExtentEntry {
     pub(crate) fn note_durable_install(&self, len: u64) {
         self.len.store(len, Ordering::SeqCst);
         self.coalescer.last_synced.fetch_max(len, Ordering::SeqCst);
-        self.coalescer
-            .pending_fsync
-            .fetch_max(len, Ordering::SeqCst);
         // The content underneath just changed: a scrub that read or hashed
         // the old bytes must not report or record what it found.
         self.content_gen.fetch_add(1, Ordering::SeqCst);
@@ -1525,26 +1514,17 @@ impl ExtentEntry {
         *self.file.borrow_mut() = None;
     }
 
-    /// is this extent's fd safe to evict RIGHT NOW? Three
-    /// conditions, all load-bearing:
+    /// is this extent's fd safe to evict RIGHT NOW? Two
+    /// conditions, both load-bearing:
     /// - `sealed` — only sealed extents are ever cached/evicted (open/active
-    ///   extents are pinned; the write/coalescer path assumes them resident);
-    /// - `pending_fsync <= last_synced` — no un-fsynced bytes the coalescer
-    ///   still owes (it would need the fd);
+    ///   extents are pinned; the write path assumes them resident);
     /// - `Rc::strong_count == 1` — the cache is the SOLE holder, i.e. NO
     ///   in-flight I/O holds a clone. This closes the seal-transition panic
     ///   window: an append/truncate that resolved its fd (holding a clone)
-    ///   before a concurrent seal cannot have its fd yanked mid-op, and the
-    ///   coalescer (whose waiter's writer held a clone through registration,
-    ///   after which `pending > synced` takes over) is likewise never evicted
-    ///   out from under a pending fsync.
+    ///   before a concurrent seal cannot have its fd yanked mid-op, its fsync
+    ///   included.
     pub(crate) fn fd_evictable(&self) -> bool {
         if !self.sealed.load(Ordering::Relaxed) {
-            return false;
-        }
-        if self.coalescer.pending_fsync.load(Ordering::Relaxed)
-            > self.coalescer.last_synced.load(Ordering::Relaxed)
-        {
             return false;
         }
         // strong_count of the CACHED Rc without cloning (a clone would inflate
@@ -2908,19 +2888,15 @@ fn read_head(req_id: u32, msg_type: u8, code: u8, end: u64, message: &str, value
 // One owner task per RESIDENT extent owns the fd + ALL mutations. Every mutation
 // is an `ExtentMsg`, processed ONE AT A TIME, so mutations are STRUCTURALLY
 // serialized. This lets a later step delete: the op-lock (get_or_create_extent_op_lock),
-// the meta_write_lock, the synchronous offset reservation, the fsync coalescer,
-// and the per-await seal/fence/fd-evict re-checks (their whole job is catching
+// the meta_write_lock, the fsync coalescer, and the per-await seal/fence/fd-evict re-checks (their whole job is catching
 // concurrent mutators, which structural serialization makes impossible).
 //
 // SHAPE (as built): the owner drains its mailbox in bursts, splits each drain
 // into homogeneous runs (one owner_epoch + contiguous commits — see
-// `owner_loop`), and runs each through `append_burst_frames` (the renamed
-// `append_burst_frames`). That body kept its two-phase form (synchronous prologue
-// reserves `extent.len`, the returned future does pwrite + inline `sync_data`);
-// under the sole owner the reservation is a harmless vestige (one writer never
-// races itself), left to flatten in a later cleanup. Durability is one
-// `sync_data` per burst (`pending_fsync` before, `last_synced` after) — the fsync
-// coalescer + its loop are DELETED. Reads stay lock-free (clone
+// `owner_loop`), and runs each through `append_burst_frames`. That body kept its two-phase form (synchronous prologue,
+// then the returned future does pwrite + inline `sync_data`); the owner awaits
+// each burst before the next prologue, so `extent.len` and `last_synced` move
+// together after the fsync. The fsync coalescer + its loop are DELETED. Reads stay lock-free (clone
 // `ExtentEntry.file`); the owner clones the fd per burst and drops it on
 // exit → still gates `fd_evictable`.
 // ==================================================================
@@ -3261,8 +3237,7 @@ fn send_to_owner(node: &ExtentNode, extent: &std::rc::Rc<ExtentEntry>, msg: Exte
 }
 
 /// Per-extent owner task. Drains the mailbox in bursts and processes each burst
-/// as ONE group commit via `append_burst_frames` (the relocated
-/// `append_burst_frames` body). Exits when the queue drains — dropping its
+/// as ONE group commit via `append_burst_frames`. Exits when the queue drains — dropping its
 /// `Rc<ExtentEntry>` so a sealed/idle extent is never pinned past eviction;
 /// `send_to_owner` respawns on the next message. Lost-wake-free exit: see
 /// `OwnerMailbox`.
@@ -3337,8 +3312,8 @@ async fn owner_loop(node: ExtentNode, extent: std::rc::Rc<ExtentEntry>) {
             }
         }
         EXTENT_APPEND_METRICS.with(|m| m.borrow_mut().record_queue_wait(queued, queue_ns));
-        // Each run is ONE group commit (prologue reserves extent.len
-        // synchronously, then the returned future does pwrite+fsync). Runs run
+        // Each run is ONE group commit (prologue checks, then the returned
+        // future does pwrite+fsync and only then advances extent.len). Runs run
         // SEQUENTIALLY so a later run's fence/commit prologue observes the prior
         // run's durable extent.len / owner_epoch.
         for step in runs {
@@ -3596,7 +3571,7 @@ async fn append_burst_frames(
     // and the old poll-time access would PANIC. Resolving now and MOVING the `Rc`
     // into the future pins the fd for the whole write, and holding the
     // clone makes the extent non-evictable (`fd_evictable` checks
-    // `strong_count == 1`) through the pending_fsync store + waiter register. A
+    // `strong_count == 1`) through the write and its fsync. A
     // `None` here means the extent was concurrently sealed → reject the batch
     // with `CODE_PRECONDITION` (the seal re-checks give the same
     // answer), never a panic.
@@ -3615,9 +3590,10 @@ async fn append_burst_frames(
         }
     };
 
-    // 7. Reserve `extent.len` BEFORE returning the I/O future so overlapping
-    //    same-extent futures compute non-overlapping file_starts.
-    extent.len.store(total_end, Ordering::SeqCst);
+    // 7. `extent.len` moves only once the burst is durable (below): the owner
+    //    awaits each burst before the next prologue, so nothing needs the
+    //    range reserved, and a failed burst leaves no length past its start
+    //    for the next append's commit to match.
     drop(slots); // release original AppendReq payload handles (already cloned into bufs)
 
     // 8. Return the I/O future. Must be 'static and own everything.
@@ -3653,20 +3629,13 @@ async fn append_burst_frames(
         // serialises appends, so this ONE `sync_data` covers exactly this
         // burst's bytes — the old cross-burst coalescer (register_sync_waiter +
         // coalescer_loop) is unnecessary under the owner and has been removed.
-        // pending_fsync advances BEFORE the fsync and last_synced (the
-        // durability high-water read by committed_length and
-        // gated by fd_evictable) AFTER, so an evict-check during the fsync window
-        // sees pending > last_synced and won't evict. On error: mark the disk +
-        // reject the whole burst, never advance last_synced.
+        // `len` and `last_synced` advance only after the fsync. On error: mark
+        // the disk + reject the whole burst, advancing neither.
         #[cfg(test)]
         if let Some((parked, release)) = APPEND_SYNC_HOLD.with(|h| h.borrow_mut().take()) {
             parked.set(true);
             let _ = release.await;
         }
-        extent_for_io
-            .coalescer
-            .pending_fsync
-            .store(total_end, Ordering::SeqCst);
         if let Err(e) = f.sync_data().await {
             let msg = e.to_string();
             node.mark_disk_error_for_extent(extent_id, &msg).await;
@@ -3675,6 +3644,7 @@ async fn append_burst_frames(
                 .map(|id| err_bytes(id, MSG_APPEND, StatusCode::Internal, &msg))
                 .collect();
         }
+        extent_for_io.len.store(total_end, Ordering::SeqCst);
         extent_for_io
             .coalescer
             .last_synced
@@ -3700,7 +3670,7 @@ async fn append_burst_frames(
         // P0-B: the owner_epoch fence is now persisted durably in the
         // prologue (under the per-extent op lock) BEFORE this write future runs,
         // so there is no post-write save_meta here. The data write above is
-        // durable via the coalescer; the fence was durable before we got here.
+        // durable via its fsync; the fence was durable before we got here.
 
         use bytes::BufMut;
         req_ids
@@ -6678,14 +6648,8 @@ impl ExtentNode {
         // length post-truncate. `last_synced` is what `MSG_COMMIT_LENGTH`
         // and `MSG_PROBE_EXTENT` return; if we leave it at the
         // pre-truncate value, commit_length reports a length that no
-        // longer exists on disk. `pending_fsync` follows the same
-        // shrink — the subsequent pwrite (if any) will store its own
-        // larger end value via the regular coalescer path.
+        // longer exists on disk.
         extent.coalescer.last_synced.store(commit, Ordering::SeqCst);
-        extent
-            .coalescer
-            .pending_fsync
-            .store(commit, Ordering::SeqCst);
         Ok(())
     }
 
@@ -8736,8 +8700,7 @@ impl ExtentNode {
             }
         }
         // Sealed: the logical sealed length. Open: the fsynced high-water
-        // (`last_synced`), never the reservation `len`, which runs ahead of
-        // the fsync.
+        // (`last_synced`).
         let length = committed_length_value(&entry);
         Ok(CommitLengthResp {
             code: CODE_OK,
@@ -12911,28 +12874,6 @@ mod fd_lru_tests {
         assert!(
             node.extents.get(&7501).unwrap().resident_file().is_some(),
             "re-touched 7501 survives"
-        );
-    }
-
-    #[compio::test]
-    async fn never_evicts_extent_with_pending_fsync() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let node = ExtentNode::new(ExtentNodeConfig::new(dir.path().to_path_buf(), 1))
-            .await
-            .expect("node");
-        let e1 = alloc_sealed(&node, 7601).await;
-        alloc_sealed(&node, 7602).await;
-        // 7601 has un-synced pending bytes (durability-critical — the coalescer
-        // still needs its resident fd — must NOT be fd-evicted).
-        e1.coalescer
-            .pending_fsync
-            .store(4096, std::sync::atomic::Ordering::SeqCst);
-        let lru = FdLru::new(1, node.extents.clone());
-        lru.touch(7601);
-        lru.touch(7602); // over cap → tries to evict 7601 but it has pending fsync
-        assert!(
-            node.extents.get(&7601).unwrap().resident_file().is_some(),
-            "pending-fsync extent must NOT be fd-evicted"
         );
     }
 

@@ -114,7 +114,7 @@ struct ExtentEntry {
     owner_epoch: AtomicI64,        // per-extent write fence, most recent owner revision seen
     disk_id: u64,                  // immutable after creation
     // + durable_owner_revision, corrupt_meta (AtomicBool), durability
-    //   watermarks (last_synced / pending_fsync), owner mailbox (per-extent
+    //   watermark (last_synced), owner mailbox (per-extent
     //   single-writer append task)
 }
 ```
@@ -337,8 +337,7 @@ Two accessors:
   — resident fast-path (LRU-touch if sealed) or **re-open on miss**. The
   returned `Rc` pins the fd across `.await`.
 
-**Eviction — `fd_evictable() = sealed && pending_fsync<=last_synced &&
-Rc::strong_count(fd)==1`.** The `strong_count==1` guard is load-bearing: the
+**Eviction — `fd_evictable() = sealed && Rc::strong_count(fd)==1`.** The `strong_count==1` guard is load-bearing: the
 cache being the SOLE holder means an in-flight write/read/fsync that
 resolved-and-holds its `Rc` can never have its fd yanked mid-op. `FdLru` is
 `BTreeMap<seq,id>` + `HashMap<id,seq>` (O(log n)); `evict_over_cap` scans
@@ -459,9 +458,19 @@ Test: `tests/prepared_append.rs` over UCX (`AUTUMN_TEST_UCX_BIND`): appends and
 the read reply counted as rendezvous receives, the 65 read replies counted as
 sent with a memh, a payload that misses its crc refused.
 
-**Extent-len reservation**: `append_burst_frames` stores `extent.len =
-total_end` BEFORE returning the I/O future into FU, so overlapping same-extent
-submits compute non-overlapping `file_start` values.
+**`extent.len` moves only after the burst's fsync**, together with
+`last_synced`: the owner awaits each burst before the next one's prologue, so
+nothing needs the range reserved. It used to be reserved before the pwrite (a
+vestige of concurrent same-extent writes), and a burst whose write or fsync
+failed left it there: the next pipelined append, whose `commit` is where the
+failed one ends, matched it, was written past the hole and acknowledged, and
+the replica's committed length covered bytes it never wrote — a probe seal
+after a writer crash would light it. Test: `tests/append_failed_burst_len.rs`
+(a real EFBIG from `RLIMIT_FSIZE`; red with the reservation back). Residual, not
+reproduced: the post-fsync store does not check that the copy was replaced
+meanwhile (a peer-copy install while this burst's fsync hung, then succeeded)
+— that needs a stalled fsync to outlive a seal and a whole peer copy on the
+same disk.
 
 **Keep receiving below the cap:** a pending append may be waiting for fsync while
 the peer sends more. The connection must accept those requests into the extent
@@ -526,9 +535,9 @@ the message + a `resp` oneshot, sends it to the owner, and batches the returned
 encoded frame into its existing vectored write.
 
 `owner_loop` drains its mailbox in bursts and runs each burst through
-`append_burst_frames` (the renamed `append_burst_frames`; still two-phase — a
-synchronous prologue reserves `extent.len`, the returned future does pwrite + one
-inline `sync_data`, a harmless vestige under the sole writer).
+`append_burst_frames` (still two-phase — a synchronous prologue checks, the
+returned future does pwrite + one inline `sync_data` and then advances
+`extent.len`).
 
 INVARIANT (burst-splitter — load-bearing for the owner_epoch fence): the mailbox
 is a CROSS-CONNECTION aggregation point (a per-connection append batch never
@@ -577,10 +586,9 @@ Append(AppendReq via autumn-rpc binary frame):
      per extent, so the write is single-writer by construction:
        - write_append_burst(start, payload)     (see note 25a: MUST be *_all;
          buffered pwritev, or O_DIRECT for bursts >= 1 MiB — next section)
-       - ONE sync_data per drained burst: pending_fsync.store(end) BEFORE the
-         fsync, last_synced.store(end) AFTER — the two watermarks are all that
-         remains of the old Coalescer struct. Every burst fsyncs
-         unconditionally; there is no flag that can skip it.
+       - ONE sync_data per drained burst, then `len` and `last_synced` move to
+         its end. Every burst fsyncs unconditionally; there is no flag that
+         can skip it.
        - fsync error → fail the WHOLE burst (no len advance) + mark_disk_error.
   7. Advance extent.len (AFTER the burst's fsync).
   8. Return (offset=start, end=start+payload_len) per slot.
@@ -1599,9 +1607,8 @@ on replica[0] created a hotspot). Appends stay replica[0]-first
   to-end via `sealed_length` (sealed) or `commit_length_for_extent` (open)
   before chunking, and the request carries the resolved length at every size
   (nothing is sent when it is 0). A node serves a to-end request up to its own
-  `len`, which is reserved before the pwrite and, on a replica that has not
-  learned the seal, runs past it: such a read can fail `pread failed` against
-  an append in flight, and can return bytes past the seal. Tests:
+  `len` (its fsynced length), which on a replica that has not learned the seal
+  can run past it: such a read can return bytes past the seal. Tests:
   `to_end_read_tests` (red with the 0 passed through).
 
 **`read_committed_bytes_from_extent`**: `length` is CLAMPED to the COMMITTED end
@@ -1627,7 +1634,7 @@ and from other crates' CLAUDE.md); do not renumber.
 
 3. **Parallel 3-replica fanout** — `launch_append` fires the 3 per-replica `pool.send_prepared` futures concurrently via `join_all`; one slow replica doesn't serialise the others. Per-replica TCP byte order is preserved because each `RpcClient` runs a single-writer `writer_task`; fanout order across replicas is irrelevant. `apply_completion` enforces that all replicas agree on the file-level `offset/end`.
 
-4. **Durability is not a knob** — the per-extent owner does ONE `sync_data` per drained burst (`pending_fsync` before, `last_synced` after), so every append is durable before it ACKs. `sync_data` is whole-file, so one burst's fsync covers every append in that burst. Every append follows the same durability path.
+4. **Durability is not a knob** — the per-extent owner does ONE `sync_data` per drained burst (`len` and `last_synced` advance after it), so every append is durable before it ACKs. `sync_data` is whole-file, so one burst's fsync covers every append in that burst. Every append follows the same durability path.
 
 5. **StreamClient is always `Rc<StreamClient>`** — constructors return `Rc<Self>` (via `Rc::new_cyclic`) so per-stream workers hold `Weak<StreamClient>` for the removal guard. Public API takes `&self`.
 
@@ -1747,7 +1754,7 @@ and from other crates' CLAUDE.md); do not renumber.
 
     `.meta` durability: ALL `.meta` writers go through `meta_write_lock` (per-extent, DISTINCT from the EC op-lock to avoid self-deadlock). `write_meta_locked` reads the LIVE atomics under that lock (so a stale-snapshot fence persist can't clobber a concurrent seal's `.meta`) and writes ATOMICALLY: `.meta.tmp` → fsync → rename → **fsync parent dir** (else the ACKed fence can regress on a host crash). **Invariants: (1) never ACK an append whose fence isn't durable; (2) raise the in-memory bar synchronously, persist before publishing `durable`; (3) every `.meta` write holds `meta_write_lock` and reads live atomics.**
 
-24. **RESOLVED by the per-extent owner model — the old fsync-coalescer out-of-order-completion durability race is gone.** The deleted coalescer credited durability via a plain `pending_fsync.store` after the pwrite await; under out-of-order same-extent CQE completion a late low-offset write could `store` a SMALLER `pending_fsync` and be satisfied by a `pending <= synced` no-fsync branch, crediting durability to bytes the fsync did not cover. The owner rewrite deleted the coalescer + its loop entirely: appends to one extent are now serialized through ONE owner task (see "Per-extent owner") that drains a burst, issues ONE `write_vectored_all_at`, and does ONE `sync_data` covering exactly that burst's bytes (`pending_fsync` before, `last_synced` after), with bursts run SEQUENTIALLY. There is no concurrent same-extent completion to reorder, so `last_synced` can never advance past an unwritten prefix. The pre-owner analysis had judged the race near-unreachable under io_uring inline-FIFO + `i_rwsem` + single-writer SQE submission; the owner makes that single-writer property STRUCTURAL rather than incidental. **Any change that reintroduces concurrent same-extent writes (e.g. resurrecting a per-request FU on the SQ side) MUST re-validate this** — the load-bearing premise is now "one owner task, one fsync per sequential burst", not the incidental kernel ordering. Cross-ref: note 4, the Commit protocol section.
+24. **RESOLVED by the per-extent owner model — the old fsync-coalescer out-of-order-completion durability race is gone.** The deleted coalescer credited durability via a plain `pending_fsync.store` after the pwrite await; under out-of-order same-extent CQE completion a late low-offset write could `store` a SMALLER `pending_fsync` and be satisfied by a `pending <= synced` no-fsync branch, crediting durability to bytes the fsync did not cover. The owner rewrite deleted the coalescer + its loop entirely: appends to one extent are now serialized through ONE owner task (see "Per-extent owner") that drains a burst, issues ONE `write_vectored_all_at`, and does ONE `sync_data` covering exactly that burst's bytes (`last_synced` after), with bursts run SEQUENTIALLY. There is no concurrent same-extent completion to reorder, so `last_synced` can never advance past an unwritten prefix. The pre-owner analysis had judged the race near-unreachable under io_uring inline-FIFO + `i_rwsem` + single-writer SQE submission; the owner makes that single-writer property STRUCTURAL rather than incidental. **Any change that reintroduces concurrent same-extent writes (e.g. resurrecting a per-request FU on the SQ side) MUST re-validate this** — the load-bearing premise is now "one owner task, one fsync per sequential burst", not the incidental kernel ordering. Cross-ref: note 4, the Commit protocol section.
 
 25a. **ENOSPC: disk health is a 3-state machine (`DiskHealth`: Online / Full / Faulted), the batched-append pwritev MUST be the `_all` form, and caller-ack ⊆ contiguous commit.**
     - **Every local file write MUST be a `*_all` form (or verify the count).** `append_burst_frames`'s batch path uses `write_vectored_all_at` (loops until done or a real error). POSIX pwritev on a nearly-full disk writes what fits and returns a SHORT count — `Ok(n)` from a raw positional write is NOT success; a partial append fsynced+ACKED reads its unwritten reserved tail back as zeros.
