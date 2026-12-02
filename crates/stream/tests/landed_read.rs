@@ -54,7 +54,7 @@ async fn a_landed_read_arrives_in_the_registered_memory() {
     let dir = tempfile::tempdir().unwrap();
     let (addr, stop_node, node_sent) = node_on_its_own_thread(bind.parse().unwrap(), kind, dir.path().to_path_buf());
     let client = RpcClient::connect(addr).await.unwrap();
-    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 801 })).await.unwrap();
+    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 801, owner_epoch: 0 })).await.unwrap();
     assert_eq!(rkyv_decode::<AllocExtentResp>(&allocated).unwrap().code, CODE_OK);
     let size = 4 << 20;
     let content: Vec<u8> = (0..2 * size).map(|i| (i * 31 % 251) as u8).collect();

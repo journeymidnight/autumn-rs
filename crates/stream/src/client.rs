@@ -1919,8 +1919,34 @@ async fn handle_append(
         return;
     }
     let tail = state.tail.clone().expect("prepare_tail leaves a tail");
+    if state.lease_cursor == 0 {
+        first_append_pause_point(ctx.stream_id).await;
+    }
     launch_append(state, &ctx.pool, inflight, &tail, payload_parts, payload_crc, owner_epoch, ack_tx, ctx.append_deadline)
         .await;
+}
+
+/// Test sync-point: the worker of stream `FIRST_APPEND_PAUSE_STREAM` parks
+/// before it sends the first append of an extent, until released. Only tests
+/// set it; production pays one relaxed load per first append of an extent.
+static FIRST_APPEND_PAUSE_STREAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FIRST_APPEND_PARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Park the worker of `stream_id` (0 releases).
+pub fn set_first_append_pause(stream_id: u64) {
+    FIRST_APPEND_PAUSE_STREAM.store(stream_id, std::sync::atomic::Ordering::Relaxed);
+}
+pub fn first_append_parked_count() -> u64 {
+    FIRST_APPEND_PARKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+async fn first_append_pause_point(stream_id: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if FIRST_APPEND_PAUSE_STREAM.load(Relaxed) != stream_id {
+        return;
+    }
+    FIRST_APPEND_PARKED.fetch_add(1, Relaxed);
+    while FIRST_APPEND_PAUSE_STREAM.load(Relaxed) == stream_id {
+        compio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 /// Apply one `StreamSubmitMsg` inside `stream_worker_loop`. Returns
@@ -6698,7 +6724,7 @@ mod merge_ec_replay_tests {
                 .call(
                     &addr,
                     MSG_ALLOC_EXTENT,
-                    crate::extent_rpc::rkyv_encode(&AllocExtentReq { extent_id }),
+                    crate::extent_rpc::rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 }),
                 )
                 .await
                 .expect("alloc_extent RPC");
@@ -6817,7 +6843,7 @@ mod to_end_read_tests {
         let pool = Rc::new(ConnPool::new());
         let target = addr.to_string();
         let alloc = pool
-            .call(&target, MSG_ALLOC_EXTENT, crate::extent_rpc::rkyv_encode(&AllocExtentReq { extent_id }))
+            .call(&target, MSG_ALLOC_EXTENT, crate::extent_rpc::rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 }))
             .await
             .expect("alloc_extent RPC");
         assert_eq!(rkyv_decode::<AllocExtentResp>(&alloc).expect("decode").code, CODE_OK);

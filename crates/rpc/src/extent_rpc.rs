@@ -851,6 +851,9 @@ pub struct StreamInfo {
 #[derive(Archive, Serialize, Deserialize, Clone, Debug)]
 pub struct AllocExtentReq {
     pub extent_id: u64,
+    /// The extent's first owner-epoch floor: the allocating owner's epoch, 0
+    /// when it has none. An older owner can never write the new extent.
+    pub owner_epoch: i64,
 }
 
 /// AllocExtent response.

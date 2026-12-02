@@ -4839,11 +4839,13 @@ impl AutumnManager {
         }
     }
 
-    async fn alloc_extent_on_node(&self, addr: &str, extent_id: u64) -> Result<u64, AppError> {
+    /// `owner_epoch` is the new extent's first fence floor: the epoch of the
+    /// stream owner it is allocated for, 0 when it has none.
+    async fn alloc_extent_on_node(&self, addr: &str, extent_id: u64, owner_epoch: i64) -> Result<u64, AppError> {
         let base = Self::normalize_endpoint(addr);
         let shard_ports = self.shard_ports_for_addr(&base);
         let routed = Self::shard_addr_for_extent(&base, &shard_ports, extent_id);
-        let payload = rkyv_encode(&AllocExtentReq { extent_id });
+        let payload = rkyv_encode(&AllocExtentReq { extent_id, owner_epoch });
         // 10 s — alloc_extent is a fast op (create empty file pair +
         // sidecar fsync). A paged-out EN that doesn't respond inside
         // 10 s is treated as a failed candidate; the caller's

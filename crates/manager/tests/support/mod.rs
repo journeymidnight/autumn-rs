@@ -1635,6 +1635,14 @@ pub struct ChildFailpoints {
     pub minor_paused: bool,
     /// A 64 MiB memory tier over `kvc/`.
     pub mem_tier: bool,
+    /// Region sync waits while `region_sync_hold_path(ps_addr)` exists.
+    pub region_sync_hold: bool,
+}
+
+/// The file whose existence holds the region sync of the child PS at `ps_addr`
+/// (`ChildFailpoints::region_sync_hold`).
+pub fn region_sync_hold_path(ps_addr: SocketAddr) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("autumn-test-region-sync-hold-{}", ps_addr.port()))
 }
 
 /// Environment of a re-executed child PS:
@@ -1662,13 +1670,14 @@ impl ChildPs {
             .env(
                 CHILD_PS_ENV,
                 format!(
-                    "{ps_id} {mgr_addr} {ps_addr} {} {} {} {} {} {}",
+                    "{ps_id} {mgr_addr} {ps_addr} {} {} {} {} {} {} {}",
                     fp.flush_checkpoint_nth,
                     u8::from(fp.compaction_checkpoint),
                     u8::from(fp.merged_checkpoint),
                     u8::from(fp.compaction_hold),
                     u8::from(fp.minor_paused),
-                    u8::from(fp.mem_tier)
+                    u8::from(fp.mem_tier),
+                    u8::from(fp.region_sync_hold)
                 ),
             )
             .stdout(std::process::Stdio::null())
@@ -1691,6 +1700,13 @@ impl ChildPs {
     pub fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+
+    /// Send `sig` (`-STOP`, `-CONT`) to the child.
+    pub fn signal(&self, sig: &str) {
+        let pid = self.0.id();
+        let ok = std::process::Command::new("kill").arg(sig).arg(pid.to_string()).status().expect("kill").success();
+        assert!(ok, "kill {sig} {pid} failed");
     }
 }
 
@@ -1732,6 +1748,9 @@ pub fn child_ps_main() {
     if f[8] == "1" {
         autumn_partition_server::params().mem_tier_bytes.set(64 << 20);
         autumn_partition_server::params().mem_tier_prefix.set(vec!["kvc/".to_string()]);
+    }
+    if f[9] == "1" {
+        autumn_partition_server::set_region_sync_hold_file(region_sync_hold_path(ps_addr));
     }
     compio::runtime::Runtime::new().unwrap().block_on(async move {
         let ps = PartitionServer::connect_with_advertise_and_port(

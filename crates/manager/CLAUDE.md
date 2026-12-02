@@ -429,7 +429,11 @@ first `K+M` nodes, `alloc_extent` on each (empty files), create `StreamInfo` +
 **Seal + alloc new tail** (`stream_alloc_extent`): validate owner epoch → seal the
 current tail → `alloc_ids(1)` → `alloc_extent` on preferred nodes with a per-RPC
 fallback walk over other registered nodes if one is dead → append to the stream →
-mirror. Sealing semantics: see the lenient-seal note.
+mirror. Sealing semantics: see the lenient-seal note. The allocation carries the
+caller's owner epoch (`AllocExtentReq.owner_epoch`), the new extent's first fence
+floor on every node, so an owner it replaced cannot write the new tail before
+this owner does (stream CLAUDE.md note 31). A merge's new tail carries the epoch
+the merge took the survivor over with; a new stream's extents and EC shards 0.
 
 **GC**: `stream_punch_holes` removes named extent ids from a stream and decrements
 extent `refs`; `truncate` removes all extents before a given id. Both are refused
@@ -1649,7 +1653,8 @@ txn value-CASes — since the apply writes that whole snapshot back; and
 after the awaits always matches: two allocations on a sealed tail both
 append (`[.., T, N1, N2]`, an open extent inside the stream), an
 `update_stream_ec` in the window is reverted, and an owner deposed during the
-awaits gets a fresh tail no EN fence protects. `tests/alloc_extent_races.rs`
+awaits gets a fresh tail born at its own epoch, which the new owner's takeover
+fence never covered. `tests/alloc_extent_races.rs`
 covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
 (the etcd-backed allocation refused).
 

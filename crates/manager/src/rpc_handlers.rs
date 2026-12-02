@@ -92,6 +92,12 @@ impl MergeSources {
         (key.clone(), *epoch, self.tails[i].1)
     }
 
+    /// The epoch the merge acquired `owner_key` with; 0 when it took no
+    /// sources (the txn-only test entry point).
+    fn epoch_of(&self, owner_key: &str) -> i64 {
+        self.owners.iter().find(|(key, _)| key == owner_key).map_or(0, |(_, epoch)| *epoch)
+    }
+
     /// Both checks against the manager's current state.
     fn verify(&self, s: &crate::store::MetadataState) -> Result<(), AppError> {
         for (key, epoch) in &self.owners {
@@ -1704,7 +1710,8 @@ impl AutumnManager {
         // end of this handler — by which point it has committed or failed.
         let _allocating = self.mark_allocating(extent_id);
         let Some((node_ids, disk_ids)) = self
-            .place_extents_with_fallback(&selected, &mut fallback_iter, extent_id)
+            // A new stream has no owner yet.
+            .place_extents_with_fallback(&selected, &mut fallback_iter, extent_id, 0)
             .await
         else {
             let err = AppError::Precondition(format!(
@@ -2535,6 +2542,7 @@ impl AutumnManager {
         selected: &[NodeRecord],
         fallback_iter: &mut std::vec::IntoIter<NodeRecord>,
         extent_id: u64,
+        owner_epoch: i64,
     ) -> Option<(Vec<u64>, Vec<u64>)> {
         let mut node_ids = Vec::with_capacity(selected.len());
         let mut disk_ids = Vec::with_capacity(selected.len());
@@ -2542,7 +2550,7 @@ impl AutumnManager {
             let mut candidate = n.clone();
             let (node_id, disk) = loop {
                 match self
-                    .alloc_extent_on_node(&candidate.address, extent_id)
+                    .alloc_extent_on_node(&candidate.address, extent_id, owner_epoch)
                     .await
                 {
                     Ok(disk) => break (candidate.node_id, disk),
@@ -2921,7 +2929,9 @@ impl AutumnManager {
         // end of this handler — by which point it has committed or failed.
         let _allocating = self.mark_allocating(extent_id);
         let Some((node_ids, disk_ids)) = self
-            .place_extents_with_fallback(&selected, &mut fallback_iter, extent_id)
+            // Born fenced at the caller's epoch: an owner it replaced cannot
+            // write the new tail before this owner's first append does.
+            .place_extents_with_fallback(&selected, &mut fallback_iter, extent_id, req.owner_epoch)
             .await
         else {
             let err = AppError::Precondition(format!(
@@ -4233,7 +4243,14 @@ impl AutumnManager {
         // after, so the new tail must not look like an orphan in between.
         let _allocating = self.mark_allocating(p1.new_tail_id);
         let Some((final_node_ids, final_disk_ids)) = self
-            .place_extents_with_fallback(&p1.selected_nodes, &mut fallback_iter, p1.new_tail_id)
+            // Born fenced at the epoch the merge took the survivor over with:
+            // its previous owner cannot write the new tail.
+            .place_extents_with_fallback(
+                &p1.selected_nodes,
+                &mut fallback_iter,
+                p1.new_tail_id,
+                sources.epoch_of(&format!("partition/{}", p1.survivor_meta.part_id)),
+            )
             .await
         else {
             return Ok(rkyv_encode(&MultiModifyMergeResp {
@@ -5579,7 +5596,8 @@ impl AutumnManager {
                 );
             }
             for node in &candidates {
-                match self.alloc_extent_on_node(&node.address, extent_id).await {
+                // A shard of a sealed extent: appends are refused by the seal.
+                match self.alloc_extent_on_node(&node.address, extent_id, 0).await {
                     Ok(disk_id) => {
                         target_nodes.push(node.node_id);
                         extra_disk_ids.push(disk_id);

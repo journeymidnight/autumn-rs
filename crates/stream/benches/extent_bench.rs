@@ -137,7 +137,7 @@ async fn run_bench() {
     let extent_id = 1u64;
     {
         let mut conn = BenchConn::connect(listen_addr).await;
-        let alloc_req = rkyv_encode(&AllocExtentReq { extent_id });
+        let alloc_req = rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 });
         let resp = conn.call(MSG_ALLOC_EXTENT, alloc_req).await;
         let r: AllocExtentResp = rkyv_decode(&resp).unwrap();
         assert_eq!(r.code, CODE_OK, "alloc failed: {}", r.message);
@@ -161,6 +161,7 @@ async fn run_bench() {
         let mut conn = BenchConn::connect(listen_addr).await;
         let alloc_req = rkyv_encode(&AllocExtentReq {
             extent_id: read_extent_id,
+            owner_epoch: 0,
         });
         let resp = conn.call(MSG_ALLOC_EXTENT, alloc_req).await;
         let r: AllocExtentResp = rkyv_decode(&resp).unwrap();
@@ -203,6 +204,7 @@ async fn run_bench() {
         let mut conn = BenchConn::connect(listen_addr).await;
         let alloc_req = rkyv_encode(&AllocExtentReq {
             extent_id: mixed_extent_id,
+            owner_epoch: 0,
         });
         let resp = conn.call(MSG_ALLOC_EXTENT, alloc_req).await;
         let r: AllocExtentResp = rkyv_decode(&resp).unwrap();

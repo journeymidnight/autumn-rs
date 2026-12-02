@@ -72,7 +72,7 @@ impl TestConn {
     }
 
     pub async fn alloc_extent(&self, extent_id: u64) -> AllocExtentResp {
-        let payload = rkyv_encode(&AllocExtentReq { extent_id });
+        let payload = rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 });
         let resp = self
             .pool
             .call(&self.addr, MSG_ALLOC_EXTENT, payload)

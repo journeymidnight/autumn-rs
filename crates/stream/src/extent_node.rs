@@ -8952,8 +8952,11 @@ impl ExtentNode {
                 // P0-C: a freshly-created/allocated extent is open.
                 sealed: AtomicBool::new(false),
                 avali: AtomicU32::new(0),
-                owner_epoch: AtomicI64::new(0),
-                durable_owner_epoch: AtomicI64::new(0),
+                // Born fenced at its allocator's epoch: the floor is in the
+                // first `.meta` below, persisted before the reply, so nothing
+                // older ever writes it.
+                owner_epoch: AtomicI64::new(req.owner_epoch),
+                durable_owner_epoch: AtomicI64::new(req.owner_epoch),
                 disk_id,
                 coalescer: Coalescer::new(len),
                 owner: RefCell::new(OwnerMailbox::default()),
@@ -11326,7 +11329,7 @@ mod enospc_disk_health_tests {
         std::fs::rename(&path, path.with_extension("offline")).unwrap();
         std::fs::write(&path, b"broken directory").unwrap();
         assert!(node
-            .handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 6200 }))
+            .handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 6200, owner_epoch: 0 }))
             .await
             .is_err());
         assert_eq!(disk.health(), DiskHealth::Faulted);
@@ -11410,7 +11413,7 @@ mod sealed_append_guard_tests {
         std::fs::write(dir.path().join("disk_id"), b"1").unwrap();
         let config = ExtentNodeConfig::new(dir.path().to_path_buf(), 1).with_direct_io(true);
         let node = ExtentNode::new(config).await.expect("ExtentNode::new");
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 77 }))
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 77, owner_epoch: 0 }))
             .await
             .expect("alloc");
         let payload = |seed: u8, n: usize| {
@@ -11540,7 +11543,7 @@ mod sealed_append_guard_tests {
         let node = ExtentNode::new(config).await.expect("ExtentNode::new");
 
         // Allocate extent 9001 via the handler.
-        let alloc_payload = rkyv_encode(&AllocExtentReq { extent_id: 9001 });
+        let alloc_payload = rkyv_encode(&AllocExtentReq { extent_id: 9001, owner_epoch: 0 });
         let alloc_result = node.handle_alloc_extent(alloc_payload).await;
         assert!(alloc_result.is_ok(), "alloc_extent should succeed");
 
@@ -11614,7 +11617,7 @@ mod sealed_append_guard_tests {
         {
             let config = ExtentNodeConfig::new(path.clone(), 1);
             let node = ExtentNode::new(config).await.expect("node1");
-            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7001 }))
+            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7001, owner_epoch: 0 }))
                 .await
                 .expect("alloc");
 
@@ -11854,7 +11857,7 @@ mod sealed_append_guard_tests {
         {
             let config = ExtentNodeConfig::new(path.clone(), 1);
             let node = ExtentNode::new(config).await.expect("node1");
-            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7300 }))
+            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7300, owner_epoch: 0 }))
                 .await
                 .expect("alloc");
 
@@ -11971,7 +11974,7 @@ mod sealed_append_guard_tests {
                 let node = ExtentNode::new(ExtentNodeConfig::new(path.clone(), 1))
                     .await
                     .expect("node1");
-                node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+                node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
                     .await
                     .expect("alloc");
                 let ok = AppendResp::decode(
@@ -12047,7 +12050,7 @@ mod sealed_append_guard_tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = ExtentNodeConfig::new(dir.path().to_path_buf(), 1);
         let node = ExtentNode::new(config).await.expect("node");
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7100 }))
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: 7100, owner_epoch: 0 }))
             .await
             .expect("alloc");
 
@@ -12132,7 +12135,7 @@ mod recovery_eversion_guard_tests {
         let node = ExtentNode::new(config).await.expect("ExtentNode::new");
 
         // Allocate extent 7001 so it lives in self.extents with a known state.
-        let alloc_payload = rkyv_encode(&AllocExtentReq { extent_id: 7001 });
+        let alloc_payload = rkyv_encode(&AllocExtentReq { extent_id: 7001, owner_epoch: 0 });
         let alloc_result = node.handle_alloc_extent(alloc_payload).await;
         assert!(alloc_result.is_ok(), "alloc_extent should succeed");
 
@@ -12762,7 +12765,7 @@ mod takeover_probe_tests {
             .await
             .unwrap();
         let eid = 7101u64;
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
             .await
             .expect("alloc");
 
@@ -12827,7 +12830,7 @@ mod fd_lru_tests {
     use super::*;
 
     async fn alloc_sealed(node: &ExtentNode, eid: u64) -> Rc<ExtentEntry> {
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
             .await
             .expect("alloc");
         let e = node.extents.get(&eid).expect("entry").clone();
@@ -12981,7 +12984,7 @@ mod fd_lru_chaos_tests {
                 .expect("node1");
             for i in 0..N {
                 let eid = BASE + i as u64;
-                node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+                node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
                     .await
                     .expect("alloc");
                 let ar = AppendResp::decode(
@@ -13145,7 +13148,7 @@ mod owner_burst_splitter_tests {
         let config = ExtentNodeConfig::new(dir.path().to_path_buf(), 1);
         let node = ExtentNode::new(config).await.expect("node");
         let eid = 4242u64;
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
             .await
             .expect("alloc");
         let extent = node.extents.get(&eid).expect("entry").clone();
@@ -13230,7 +13233,7 @@ mod recovery_idempotence_tests {
             let node = ExtentNode::new(ExtentNodeConfig::new(path.to_path_buf(), 1))
                 .await
                 .expect("node1");
-            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid }))
+            node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }))
                 .await
                 .expect("alloc");
             // Some bytes, but nothing that makes this a COMPLETE copy of the
@@ -15045,7 +15048,7 @@ mod served_block_crc_tests {
         let dir = tempfile::tempdir().unwrap();
         let node = ExtentNode::new(ExtentNodeConfig::new(dir.path().to_path_buf(), 1)).await.unwrap();
         let eid = 7300;
-        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid })).await.expect("alloc");
+        node.handle_alloc_extent(rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 })).await.expect("alloc");
         let b = extent_cksum::CK_BLOCK_BYTES;
         let len = 2 * b + 1000;
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();

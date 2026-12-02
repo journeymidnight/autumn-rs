@@ -86,7 +86,7 @@ async fn prepared_large_appends_preserve_content_and_offsets() {
     let allocated = client
         .call(
             MSG_ALLOC_EXTENT,
-            rkyv_encode(&AllocExtentReq { extent_id: 701 }),
+            rkyv_encode(&AllocExtentReq { extent_id: 701, owner_epoch: 0 }),
         )
         .await
         .unwrap();
@@ -205,7 +205,7 @@ async fn prepared_wal_sized_appends_are_durable() {
     let allocated = client
         .call(
             MSG_ALLOC_EXTENT,
-            rkyv_encode(&AllocExtentReq { extent_id: 702 }),
+            rkyv_encode(&AllocExtentReq { extent_id: 702, owner_epoch: 0 }),
         )
         .await
         .unwrap();
@@ -269,7 +269,7 @@ async fn a_frame_value_append_whose_payload_misses_its_crc_is_refused() {
         }
     });
     let client = RpcClient::connect(addr).await.unwrap();
-    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 703 })).await.unwrap();
+    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 703, owner_epoch: 0 })).await.unwrap();
     assert_eq!(rkyv_decode::<AllocExtentResp>(&allocated).unwrap().code, CODE_OK);
 
     let conn = transport.connect(addr).await.unwrap();
@@ -325,7 +325,7 @@ async fn an_append_from_a_pool_buffer_carries_its_memh() {
         ExtentNode::handle_connection(conn, node).await
     });
     let client = RpcClient::connect(addr).await.unwrap();
-    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 704 })).await.unwrap();
+    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 704, owner_epoch: 0 })).await.unwrap();
     assert_eq!(rkyv_decode::<AllocExtentResp>(&allocated).unwrap().code, CODE_OK);
 
     let len = 1 << 20;
@@ -413,7 +413,7 @@ async fn an_append_larger_than_a_pool_buffer_arrives_in_parts() {
         ExtentNode::handle_connection(conn, node).await
     });
     let client = RpcClient::connect(addr).await.unwrap();
-    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 706 })).await.unwrap();
+    let allocated = client.call(MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 706, owner_epoch: 0 })).await.unwrap();
     assert_eq!(rkyv_decode::<AllocExtentResp>(&allocated).unwrap().code, CODE_OK);
 
     let len = autumn_transport::POOL_MAX_BUFFER_BYTES + (40 << 20);

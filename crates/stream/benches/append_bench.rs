@@ -54,7 +54,7 @@ fn main() {
         use autumn_stream::extent_rpc::*;
         let extent_id = 1u64;
         {
-            let payload = rkyv_encode(&AllocExtentReq { extent_id });
+            let payload = rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 });
             client.call(MSG_ALLOC_EXTENT, payload).await.unwrap();
         }
 
@@ -108,7 +108,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
         for depth in [1usize, 4, 8, 16, 32, 64] {
             let eid = 100u64 + depth as u64;
             {
-                let payload = rkyv_encode(&AllocExtentReq { extent_id: eid });
+                let payload = rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 });
                 client.call(MSG_ALLOC_EXTENT, payload).await.unwrap();
             }
             let mut errs = 0u64;

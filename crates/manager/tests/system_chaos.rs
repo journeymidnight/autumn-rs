@@ -5046,7 +5046,7 @@ async fn physical_reclaim_rejects_failed_delete_without_extent_metadata() {
     compio::time::sleep(Duration::from_millis(100)).await;
     let client = RpcClient::connect_as(address, autumn_rpc::version_hello::Role::Admin, None).await.unwrap();
     let allocated: extent::AllocExtentResp = extent::rkyv_decode(&client.call(
-        extent::MSG_ALLOC_EXTENT, extent::rkyv_encode(&extent::AllocExtentReq { extent_id: 42 }),
+        extent::MSG_ALLOC_EXTENT, extent::rkyv_encode(&extent::AllocExtentReq { extent_id: 42, owner_epoch: 0 }),
     ).await.unwrap()).unwrap();
     assert_eq!(allocated.code, extent::CODE_OK);
     inflight.insert(42, extent::RecoveryTask {

@@ -67,7 +67,7 @@ async fn a_background_read_is_received_with_the_reply_budget_full() {
     let (addr, stop) = node_on_its_own_thread(bind.parse().unwrap(), kind, dir.path().to_path_buf());
     let addr = addr.to_string();
     let pool = ConnPool::new();
-    let r = pool.call(&addr, MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 801 })).await.unwrap();
+    let r = pool.call(&addr, MSG_ALLOC_EXTENT, rkyv_encode(&AllocExtentReq { extent_id: 801, owner_epoch: 0 })).await.unwrap();
     assert_eq!(rkyv_decode::<AllocExtentResp>(&r).unwrap().code, CODE_OK);
     let value: Vec<u8> = (0..4 * MIB).map(|i| (i as u8).wrapping_mul(13)).collect();
     let header = AppendHeader { extent_id: 801, eversion: 1, commit: 0, owner_epoch: 1, payload_crc: 0 };

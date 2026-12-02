@@ -206,6 +206,14 @@ async fn open_pause_point(part_id: u64, stage: u8) {
     }
 }
 
+/// Test sync-point: while this file exists, `sync_regions_once` waits before it
+/// reads the region table. Set once per process by a test's child PS, so a
+/// test outside that process holds the region sync of a thawed PS.
+static REGION_SYNC_HOLD_FILE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+pub fn set_region_sync_hold_file(path: std::path::PathBuf) {
+    REGION_SYNC_HOLD_FILE.set(path).expect("the region sync hold file is set once");
+}
+
 /// Test sync-point: parks `handle_roll_tails` AFTER its freeze/idempotency
 /// checks, BEFORE the seal+roll — modelling a roll already in flight when a
 /// split's freeze begins. Only tests set it.
@@ -4221,6 +4229,11 @@ impl PartitionServer {
         let _pass = self.sync_pass.lock().await;
         if self.shutting_down.get() {
             return Ok(());
+        }
+        if let Some(hold) = REGION_SYNC_HOLD_FILE.get() {
+            while hold.exists() {
+                compio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let resp = self.fetch_regions(&self.manager_addr().to_string()).await?;
 

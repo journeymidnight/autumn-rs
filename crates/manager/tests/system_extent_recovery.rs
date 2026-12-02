@@ -332,7 +332,7 @@ fn incomplete_local_copy_is_discarded_and_rebuilt_not_refused_forever() {
         let resp = en3
             .call(
                 ext::MSG_ALLOC_EXTENT,
-                ext::rkyv_encode(&ext::AllocExtentReq { extent_id }),
+                ext::rkyv_encode(&ext::AllocExtentReq { extent_id, owner_epoch: 0 }),
             )
             .await
             .expect("plant residue");

@@ -78,7 +78,7 @@ fn spawn_sharded_node(data_dir: &std::path::Path, disk_id: u64, shards: u32) -> 
 
 async fn alloc_on(addr: SocketAddr, extent_id: u64) -> AllocExtentResp {
     let pool = ConnPool::new();
-    let payload = rkyv_encode(&AllocExtentReq { extent_id });
+    let payload = rkyv_encode(&AllocExtentReq { extent_id, owner_epoch: 0 });
     let resp = pool
         .call(&addr.to_string(), MSG_ALLOC_EXTENT, payload)
         .await
@@ -358,7 +358,7 @@ fn client_routes_by_extent_hash() {
                     .call(
                         &routed,
                         MSG_ALLOC_EXTENT,
-                        rkyv_encode(&AllocExtentReq { extent_id: id }),
+                        rkyv_encode(&AllocExtentReq { extent_id: id, owner_epoch: 0 }),
                     )
                     .await
                     .expect("alloc");
@@ -420,7 +420,7 @@ fn recovery_per_shard() {
                 .call(
                     &addr,
                     MSG_ALLOC_EXTENT,
-                    rkyv_encode(&AllocExtentReq { extent_id: eid }),
+                    rkyv_encode(&AllocExtentReq { extent_id: eid, owner_epoch: 0 }),
                 )
                 .await
                 .expect("alloc");
@@ -544,7 +544,7 @@ fn a_read_addressed_to_the_wrong_shard_is_refused() {
                 .call(
                     &routed,
                     MSG_ALLOC_EXTENT,
-                    rkyv_encode(&AllocExtentReq { extent_id: id }),
+                    rkyv_encode(&AllocExtentReq { extent_id: id, owner_epoch: 0 }),
                 )
                 .await
                 .expect("alloc on the owning shard");
