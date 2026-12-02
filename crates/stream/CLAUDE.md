@@ -725,15 +725,6 @@ the commit path.**
   strict seal). Do NOT revert to strict. See `crates/manager/CLAUDE.md` note 28.
 - **Truncation of beyond-commit bytes stays correct** — those are un-acked and
   must be removed; do not add a floor that keeps them.
-- **Nothing in the tree shortens a replica of an open extent below the acked
-  length.** The append-path truncate takes a commit from the current owner
-  (a lease offset, or a new owner's min over all replicas, each of which holds
-  every acked byte); an older owner is fenced before it; a late frame is for
-  a lease never acked, and the extent is sealed below it first. Recovery and
-  peer copy act on sealed extents and only replace with a full copy. A disk
-  that loses fsynced bytes (or a hand-cut file) is outside this guarantee: the
-  seal and a new owner's commit would follow that replica down. Not defended
-  against (it would mean persisting more per append).
 
 **A length probe fences the replica it measures** (`handle_commit_length`).
 On an open extent `MSG_COMMIT_LENGTH` raises the floor to the caller's epoch
