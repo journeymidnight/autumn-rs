@@ -1326,11 +1326,14 @@ Not done:
 - A replica whose copy was damaged or short is logged at ERROR, not reported
   for isolation (the manager takes corrupt reports for log and row extents
   only), so it stays in service until a scrub finds it.
-- A replica that lost acked bytes of an extent still OPEN (its node restarted
-  on a truncated file) answers the next open's seal probe with its short
-  length, and the seal — a min over the replicas that answer — cuts the acked
-  records off for every reader. That is the seal's premise, not this read's;
-  the WAL has the same exposure. Not reproduced.
+- A replica of an OPEN extent that lost acked bytes answers the next seal
+  probe with its short length, and the seal (a min over the replicas that
+  answer) cuts those records off for every reader; a new owner's first-use
+  commit (a min over all replicas) then truncates the good replicas too. No
+  path in the tree shortens a replica below the acked length (stream
+  CLAUDE.md, "Commit protocol"); it takes a disk that loses fsynced bytes or a
+  file cut by hand. Detecting it would mean persisting more per append, so it
+  is left out (user, 2026-12-02).
 
 Tests: `autumn_rpc::checkpoint_record::tests` (every cut of a torn append;
 every bit of both lengths and of the magic; every other byte of the last
