@@ -3625,6 +3625,18 @@ Three fixes bound the restart replay window (worst case per partition =
     simultaneously — a self-inflicted, unrecoverable data-plane outage. While the manager
     is down NO reassignment can happen, so serving through its outage is safe.
 
+    **Reads are not linearizable across an owner change** (user, 2026-12-02, as in
+    HBase). A PS keeps answering reads of a partition it lost until its own region sync
+    drops it, so a read sent to it can return a value older than one the new owner has
+    acknowledged: a PS frozen past its eviction and thawed answers the reads queued on
+    its sockets before its region sync runs (reproduced with no hook); one cut off from
+    the manager serves until the 90 s exit (900 s when it reaches only non-leaders); a
+    rebalance races the two PSes' region syncs. Writes are fenced at the extent nodes
+    (owner epoch) and acknowledged data is never lost. The fix that was weighed and not
+    taken: a heartbeat read lease shorter than `ps_dead_timeout`, checked on every read,
+    plus a manager gate that grants the new owner's lock only once the old PS reports
+    the partition closed — it would stop every read after ~8 s without a leader.
+
 19. **Owner locks are PER-PARTITION, acquired fresh at every `open_partition`.**
     `owner_key = "partition/<part_id>"` — ONE stable logical key per partition, NO ps_id
     in the key (a per-PS key shape would leave the old owner's key valid at the manager
@@ -3654,9 +3666,8 @@ Three fixes bound the restart replay window (worst case per partition =
     a transient fence failure is logged and the open PROCEEDS (never wedge). This makes the
     append-path fence EAGER, not first-append-lazy; it does not replace it. Regression
     guard: `crates/manager/tests/system_sigstop_zombie_writer.rs` (asserts the old owner
-    can no longer cleanly ACK a stale-epoch write). The read-side `handle_get` write fence
-    (a residual STALE READ before the old owner closes the reassigned partition) is a
-    documented SEPARATE follow-up.
+    can no longer cleanly ACK a stale-epoch write). A read the old owner answers before it
+    closes the reassigned partition can be stale; that is accepted (note 18).
 
 20. **Manager-list rotation invariants (keep all four or HA failover silently dies).**
     (a) `PartitionServer.current_mgr` is `Rc<Cell<usize>>` (the struct is cloned once per

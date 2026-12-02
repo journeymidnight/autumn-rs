@@ -3055,6 +3055,24 @@ cargo nextest run -p autumn-stream --lib takeover_probe ec3_fence
 The extent node, the PS and the manager must run the same wire version (93);
 an older extent node is refused at the version handshake.
 
+## Reads around an owner change
+
+Reads are not linearizable across a partition's change of owner. Until the old
+partition server's region sync drops the partition (every 2 s while it reaches
+the manager), a client still connected to it can read a value older than one
+the new owner has acknowledged. The window is longest when the old PS cannot
+reach the manager: up to `--heartbeat-failure-exit-secs` (90 s), or
+`--heartbeat-not-leader-exit-secs` (900 s) when it reaches only non-leaders. A
+PS frozen past its eviction (SIGSTOP, a paused VM) answers the reads queued on
+its sockets when it resumes. Writes are not affected: the old owner's appends
+are refused by the extent nodes, and acknowledged data is never lost.
+
+To see it: write `k = v1`, SIGSTOP the PS serving the partition for more than
+`--ps-dead-timeout-secs` (10 s), wait for `autumn-op info` to show the
+partition on another PS, write `k = v2` there, connect to the stopped PS's
+partition port, SIGCONT it: the GET answers `v1`, and once its region sync
+runs, the port is closed and the SDK reads `v2` from the new owner.
+
 ## Stale owner-epoch fence self-heal
 
 A PS partition whose stream client holds a stale per-partition `owner_epoch`
