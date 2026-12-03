@@ -1479,16 +1479,18 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_lease_restart
 ```
 
 **Small files and concurrency.** Each file costs the mount a chain of serial
-round trips (`cp -a` of one file: about 6 PS writes, 7 PS reads and 2 etcd
-writes — create, the write lease, two SETATTRs, the close's flush, the lease
-release), so one process writes small files at the speed of that chain. Many
+round trips (`cp -a` of one file: 4 PS writes and 1 read — inode, name, data,
+inode again, after the lookup — plus the write lease's etcd write at create and
+at release), so one process writes small files at the speed of that chain. Many
 processes on one mount run in parallel: requests run on `--meta-shards` shards
 (default 16), each inode on one, so a request waits only behind its own
-shard. A mount reports its request count per second nowhere; to check that one
-mount is not the limit, write with 16 processes through one mount and through
-four mounts of the same cluster — the files/s should match (they did locally,
-~720 files/s at the backend's limit, where one mount used to give a third of
-four):
+shard. Give the `fs` namespace several partitions (`namespace-create --name fs
+--parts 6`): every file's metadata and data go through its partitions' logs,
+and a `cluster.sh` dev cluster creates it with one. To see whether one mount is
+the limit, write with many processes through one mount and through four mounts
+of the same cluster and compare. Locally, with `fs` in 13 partitions and 64
+writers: one mount ~1300 files/s (~1500-1750 with `--meta-shards 64`), four
+mounts ~2250 — one mount still has a limit of its own, not yet explained:
 
 ```bash
 SRC=$(mktemp -d); head -c 266240 /dev/urandom > $SRC/f; for i in $(seq 100); do cp $SRC/f $SRC/f$i; done
@@ -1511,9 +1513,10 @@ shard writes closed files out in batches within `--write-behind-delay-ms` (2),
 and fsync still waits. A closed file not yet written out is lost if the daemon
 or its host dies, a write error shows at the file's next fsync or close, and another mount
 opening the file in between may read the old content or get EBUSY for a write.
-Off by default; for bulk loads that sync at the end. Locally it made one `cp -a`
-of 600 small files about 15% faster and eight writers likewise, and nothing at
-32 writers, where one mount meets its ~1050 files/s limit either way.
+Off by default; for bulk loads that sync at the end. Locally, with `fs` in 13
+partitions, one `cp -a` of 600 x 260 KB files went from ~470 to ~650 files/s
+(with `fs` in one partition only ~15% faster: the next file's writes then queue
+behind the previous file's at the same partition).
 
 ```bash
 cargo test -p autumn-manager --features fuse-tests --test fuse_write_behind
