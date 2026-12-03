@@ -28,7 +28,6 @@ use anyhow::{anyhow, Result};
 use autumn_client::{ClusterClient, GetManyItem};
 
 use crate::extent;
-use crate::key;
 use crate::meta::get_inode;
 use crate::state::FsState;
 use crate::write;
@@ -288,10 +287,7 @@ async fn prepare_inner(
             // `fs/` — same as the write side (kv_put_fenced /
             // flush_appends). The bare `key::*` builder is relative.
             // striped inode → lane key `[0x03][lane][ino][off]`.
-            key: match &meta.stripe {
-                Some(s) => key::extent_key_striped(ino, start, s.lanes, s.unit_bytes),
-                None => key::extent_key(ino, start),
-            },
+            key: extent::extent_key(ino, start, meta.stripe.as_ref()),
             offset: (ov_start - start) as u32,
             length: (ov_end - ov_start) as u32,
             dest_offset: (ov_start - offset) as usize,

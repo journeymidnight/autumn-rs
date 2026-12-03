@@ -112,6 +112,7 @@ pub async fn ensure_root(state: &mut FsState) -> Result<bool> {
     // SD-3: verify/stamp the volume's layout version BEFORE any
     // root read/write, so an incompatible layout refuses to mount up front.
     ensure_schema_version(state).await?;
+    crate::geom::declared(state).await?;
     let root_key = key::inode_key(ROOT_INO);
     if state.kv_get_opt(&root_key).await?.is_some() {
         return Ok(false);
@@ -152,10 +153,12 @@ pub async fn ensure_schema_version(state: &mut FsState) -> Result<()> {
                 })?;
             if found == schema::SCHEMA_VERSION {
                 Ok(())
+            } else if found == crate::convert_v6::CONVERTING {
+                Err(anyhow!("a schema 5 -> 6 conversion has not finished — refusing to mount (run `autumn-convert fs-v6` again)"))
             } else {
                 Err(anyhow!(
                     "on-disk fs schema version {} != supported {} — refusing to mount \
-                     (incompatible layout; wipe/re-create this volume or use a matching build)",
+                     (version 5 converts with `autumn-convert fs-v6`; otherwise use a matching build)",
                     found,
                     schema::SCHEMA_VERSION
                 ))
@@ -510,6 +513,56 @@ async fn apply_attr_now_inner(state: &mut FsState, ino: u64, change: &AttrChange
         }
         note_written(state, ino, &next, bytes);
         return Ok(state.inodes.get(&ino).filter(|_| vouched).map(|is| is.meta.clone()).unwrap_or(next));
+    }
+    Err(anyhow!("EBUSY: inode {ino} kept changing"))
+}
+
+/// Raise `ino`'s stored stripe reach to at least `to`, before extents land
+/// below it; the cached stripe follows. Only the reach changes in the store:
+/// the cached size may be ahead of the extents that landed, and storing it here
+/// would publish it early.
+pub(crate) async fn raise_reach(state: &mut FsState, ino: u64, to: u64) -> Result<()> {
+    let k = key::inode_key(ino);
+    let lease = state.write_lease_for(ino);
+    let mut guess = state.stored_inodes.remove(&ino);
+    for _ in 0..16 {
+        let guessed = guess.is_some();
+        let stored = match guess.take() {
+            Some(b) => b,
+            None => match state.kv_get_opt(&k).await? {
+                Some(b) => b,
+                None => return Err(anyhow!("ENOENT: inode {ino} is gone")),
+            },
+        };
+        let mut next = schema::decode_inode_meta(&stored).map_err(|e| anyhow!("inode {ino}: {e}"))?;
+        let Some(s) = next.stripe.as_mut() else { return Err(anyhow!("inode {ino} is not striped")) };
+        // "Already high enough" from a guess is not known: read it.
+        if s.reach >= to && guessed {
+            continue;
+        }
+        let landed = if s.reach >= to {
+            remember_stored(state, ino, stored);
+            true
+        } else {
+            s.reach = to;
+            let bytes = schema::encode_inode_meta(&next);
+            let put = Some(bytes::Bytes::copy_from_slice(&bytes));
+            match state.client.compare_put(&k, Some(&stored), put, WriteOptions::fenced(lease)).await {
+                Ok(true) => {
+                    note_written(state, ino, &next, bytes);
+                    true
+                }
+                Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => false,
+                Err(e) => return Err(anyhow::Error::new(e).context("KV put")),
+            }
+        };
+        if landed {
+            let reach = next.stripe.as_ref().map_or(to, |s| s.reach);
+            if let Some(c) = state.inodes.get_mut(&ino).and_then(|is| is.meta.stripe.as_mut()) {
+                c.reach = c.reach.max(reach);
+            }
+            return Ok(());
+        }
     }
     Err(anyhow!("EBUSY: inode {ino} kept changing"))
 }

@@ -10,6 +10,11 @@
 //!     every PS stopped, manager and extent nodes up: each partition's
 //!     checkpoint record to the current form (a CRC; a kind when it has none)
 //!
+//! autumn-convert fs-v6 --manager HOST:PORT [--credential-file F] [--dry-run]
+//!                    [--parallel N]
+//!     every fs client stopped (mounts, S3 gateways, `autumn.Fs`), the cluster
+//!     up: the `fs` tree from schema 5 to 6 (`autumn_fs::convert_v6`)
+//!
 //! autumn-convert disk-records --etcd HOST:PORT,... [--etcd-user U
 //!                    --etcd-password-file F] [--etcd-cacert F [--etcd-cert F
 //!                    --etcd-key F]] [--dry-run]
@@ -30,7 +35,7 @@ use autumn_partition_server::checkpoint_convert::{convert_partition, Outcome};
 use autumn_rpc::manager_rpc::{self, rkyv_decode, rkyv_encode};
 use autumn_stream::{normalize_endpoint, ConnPool};
 
-const USAGE: &str = "usage: autumn-convert <checkpoint|disk-records> [flags]";
+const USAGE: &str = "usage: autumn-convert <checkpoint|disk-records|fs-v6> [flags]";
 
 /// The manager evicts a PS it has not heard from in 10 s.
 const LIVE_PS_HEARTBEAT_SECS: u64 = 10;
@@ -63,6 +68,7 @@ fn main() -> ExitCode {
     let r = match cmd {
         "checkpoint" => rt.block_on(checkpoint_cmd(&p)),
         "disk-records" => rt.block_on(disk_records_cmd(&p)),
+        "fs-v6" => rt.block_on(fs_v6_cmd(&p)),
         other => {
             eprintln!("error: unknown subcommand {other:?}\n{USAGE}");
             return ExitCode::from(2);
@@ -75,6 +81,29 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+async fn fs_v6_cmd(p: &ConvertParams) -> Result<()> {
+    let manager = p.manager.get();
+    let client = match p.credential_file.get() {
+        Some(path) => {
+            let (principal, secret) = autumn_client::read_credential_file(&path).context("--credential-file")?;
+            autumn_client::ClusterClient::connect_with_credential(&manager, "fs", principal, secret)
+                .await
+                .context("connect to manager (with credential)")?
+        }
+        None => autumn_client::ClusterClient::connect(&manager, "fs").await.context("connect to manager")?,
+    };
+    let dry_run = p.dry_run.get();
+    let t = Instant::now();
+    let r = autumn_fs::convert_v6::convert(&client, p.parallel.get(), dry_run).await?;
+    let secs = t.elapsed().as_secs_f64();
+    match (r.stamp, dry_run) {
+        (_, true) => println!("fs schema {:?}: {} schema-5 inodes to convert, all decode", r.stamp, r.inodes),
+        (Some(autumn_fs::schema::SCHEMA_VERSION), false) if r.inodes == 0 => println!("fs schema 6: nothing to convert"),
+        (_, false) => println!("fs schema 5 -> 6: {} inodes converted in {secs:.1} s", r.inodes),
+    }
+    Ok(())
 }
 
 async fn disk_records_cmd(p: &ConvertParams) -> Result<()> {

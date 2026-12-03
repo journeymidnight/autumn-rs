@@ -264,6 +264,11 @@ fn main() -> Result<()> {
 
                 let sync_interval =
                     Duration::from_secs(autumn_fuse::params().dirty_sync_secs.get());
+                // Every shard creates files, each with the declared stripe:
+                // read it once here so the shards start with it.
+                if let Err(e) = autumn_fs::geom::declared(&mut state).await {
+                    tracing::warn!(error = %format_args!("{e:#}"), "reading the stripe geometry; each shard reads it at its first create");
+                }
                 let shards = autumn_fuse::shard::Shards::spawn(
                     &state,
                     autumn_fuse::params().meta_shards.get(),

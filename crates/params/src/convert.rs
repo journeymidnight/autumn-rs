@@ -18,6 +18,9 @@ crate::params! {
         keep_newest: Vec<u64>;
         /// The partition servers' `--max-extent-size-bytes`.
         max_extent_size_bytes: u64 = 16 * crate::GIB, [crate::GIB, 64 * crate::GIB];
+        /// An authz credential file, `<principal>\n<hex>` (`fs-v6`, when the
+        /// cluster has authz on).
+        credential_file: Option<std::path::PathBuf>;
         /// The managers' etcd endpoints (`disk-records`).
         etcd: Vec<String>;
         /// The managers' `--etcd-user`.

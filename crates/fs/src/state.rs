@@ -204,8 +204,8 @@ pub struct FsState {
     /// page is never stale; see `segment::load_range`.
     pub segment_pages: crate::segment::PageCache,
 
-    /// The filesystem's declared stripe geometry, read once per session when
-    /// the first data object is written.
+    /// The filesystem's declared stripe geometry, read once per session
+    /// (`geom::declared`; mounting reads it, so a mount's shards start with it).
     pub stripe_geom: Option<crate::schema::StripeLayout>,
 
     /// Unreachable inodes this session still had open when their last name
@@ -430,6 +430,7 @@ impl FsState {
             dir_attrs: self.dir_attrs.clone(),
             direct_read: self.direct_read,
             pipelined_writes: self.pipelined_writes,
+            stripe_geom: self.stripe_geom.clone(),
             shard_of: Some((shards, me)),
             ..Self::from_parts(self.client.clone(), self.client_id.clone())
         }

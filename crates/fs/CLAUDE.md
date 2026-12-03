@@ -24,7 +24,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | File | Responsibility |
 |------|------|
 | `key.rs` | KV key encoding/decoding (including the striped key builder) |
-| `schema.rs` | InodeMeta / DirentValue / StripeLayout / ReaddirEntry / WriteBuffer + constants |
+| `schema.rs` | InodeMeta / DirentValue / FileStripe / StripeLayout / ReaddirEntry / WriteBuffer + constants |
 | `geom.rs` | declared stripe geometry read/write (`[0x04]stripe_geom`) |
 | `meta.rs` | inode metadata get/put, `alloc_inode` (numbers from the manager), `ensure_root`/`ensure_schema_version`, S_IF* mode constants |
 | `dir.rs` | lookup/readdir/mkdir/rmdir/rename/create/unlink/symlink/readlink/resolve/resolve_follow — returns `(ino, InodeMeta)` / DT_* entries |
@@ -35,6 +35,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
 | `lease_tasks.rs` | per-session lease background tasks (heartbeat + invalidation poll + revoked eviction) |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
+| `convert_v6.rs` | schema 5 → 6, run by `autumn-convert fs-v6` |
 
 Invariant: this crate **does not depend on fuser** and knows no kernel reply types; the
 core→fuser conversion lives only in `autumn-fuse`'s `attr.rs`. The PyO3 binding gives the
@@ -137,7 +138,7 @@ file are contiguous and ordered by logical offset.
 
 | Prefix | Use | Key format | Value |
 |------|------|---------|-------|
-| `0x06` | Inode metadata | `[0x06][meta_hash(ino)][0x01][ino: u64 BE]` | InodeMeta (rkyv) |
+| `0x06` | Inode metadata | `[0x06][meta_hash(ino)][0x03][ino: u64 BE]` (schema 5: kind `0x01`) | InodeMeta (rkyv) |
 | `0x06` | Directory entry | `[0x06][meta_hash(parent)][0x02][parent: u64 BE][name]` | DirentValue (rkyv) |
 | `0x03` | File data extent | `[0x03][ino: u64 BE][logical_off: u64 BE]` | raw bytes ≤ 8 MiB (`MAX_EXTENT`) |
 | `0x03` | Striped extent | `[0x03][lane: u8][ino BE][logical_off BE]` | raw bytes ≤ `MAX_EXTENT` |
@@ -192,38 +193,95 @@ hundreds of thousands of small blocks to orders of magnitude fewer extents of �
   (`system_publish::an_inline_file_written_afterwards_reads_back`).
 - All addressing/read/write/truncate/delete logic is in `crate::extent`.
 
-### Lane striping (large files striped across partitions)
+### Lane striping (every new file)
 
-A large file's extents are spread across `lanes` partitions, so single-file reads and writes run in parallel past the single partition/log_stream
-ceiling.
+A file's extents are spread over `lanes` partitions: a large file's units go to
+different partitions, so one file is written and read in parallel past the
+single partition/log_stream ceiling, and small files start on different lanes,
+so many small files do not all land in one partition.
 
-- **Per-file stamp**: `InodeMeta.stripe: Option<StripeLayout>`. `Some` = striped
-  (extents use `[0x03][lane][ino][off]`), `None` = single-partition legacy layout
-  (`[0x03][ino][off]`). **Set at create, immutable afterwards**; the read side branches on it to pick the key layout,
-  so old files stay correct without migration.
-- **striped key** (18 B): `[0x03][lane][ino BE][off BE]`, `lane =
-  stripe_lane(off, lanes, unit_bytes) = (off / unit_bytes) % lanes`. The lane byte is in the
-  HIGH position (right after 0x03) and dominates partition routing; the lane boundary `[0x03][lane]` is STATIC (independent of ino),
-  so fs can be presplit into lane partitions at bootstrap without any ino.
+- **Per-file stripe**: `InodeMeta.stripe: Option<FileStripe>`. `Some` = striped
+  (`[0x03][lane][ino][off]`, one extent per `unit_bytes` at the unit's start),
+  `None` = the single-partition layout (`[0x03][ino][off]`, variable-length
+  extents). Set at create and never changed (except `reach`); every
+  path branches on it, so files of both layouts live side by side.
+- **Who stripes**: every file created through `dir::create_at` (the mount,
+  `autumn.Fs`) and `autumnfs put` (non-inline). Files converted from schema 5
+  keep their layout. `meta::new_file_meta` alone is unstriped (tests build
+  single-partition files with it); publish/multipart files are segmented.
+- **Lane**: `key::stripe_lane = (first_lane + off / unit_bytes) % lanes`, the lane
+  byte right after `0x03` so it dominates routing; lane boundaries
+  `[0x03][lane]` are static. `first_lane = ino % lanes` (`FileStripe::for_new_file`,
+  unit = `MAX_EXTENT`): with `(off / unit) % lanes` alone every file under 8 MiB
+  was on lane 0 — measured, one partition at 140% busy while the others idled
+  (64 writers on one mount); after, the busiest at 49%. Files striped before
+  schema 6 have `first_lane` 0, which is the layout they were written with.
+  Data objects of segmented files rotate the same way (`data_extent_key`).
+- **Writing** (`extent::write_region_striped`): a write that starts at a unit's
+  start and covers everything the unit holds is put as is; anything else reads,
+  patches and puts the unit's extent (a read error propagates, as in the
+  single-partition RMW). Sequential writes from a unit boundary never read.
+  The extent map of a striped file is computed from the size ("may hold
+  content"); `seed_striped_map` loads it before the first write grows the size,
+  otherwise the first flush would count its own bytes as held and read back
+  every unit. Pipelined appends (`plan_append_only`) and the write-behind batch
+  (`write::plan_append`) take striped files that start on a unit boundary, and
+  a write buffer that starts inside a unit flushes at the unit's end
+  (`write::buffer_cap`), so only a stream's first flush rewrites a unit and
+  the rest pipeline (1 GiB appended to a 100-byte file: 555–616 MiB/s,
+  aligned 603–626).
+  **Cost, open (user to decide)**: a unit is one value, so an append inside a
+  unit rewrites all of it — an fsync'd 100-byte append to a 7 MiB file 36 ms vs
+  0.28 ms in the single-partition layout; 300 `>>` appends to a 260 KB file
+  1.7 ms each on both. Unsynced appends pay it once per flush.
+- **The key bound** (`FileStripe.reach`): no extent key of the file lies at or
+  past `max(size, reach)`. The keys are computed, so this bound is the only way
+  to find what a crash leaves: extents of a shrink not yet deleted, and extents
+  a flush landed before the size that covers them was stored (up to
+  `--dirty-sync-secs` on the mount, or for good when the lease is taken
+  away). Rules:
+  - create: one unit (the create writes the inode anyway); a file under a unit
+    never raises it;
+  - a write that would land a key past it raises it in the store first
+    (`meta::raise_reach`: a compare-and-set of the stored inode with only the
+    reach changed; the cached size may be ahead of what landed and must not
+    go out), unit-aligned and at least doubling (at most +1 GiB), so a growing
+    file raises it a logarithmic number of times; the write-behind batch
+    leaves a file that would raise it to `flush_inode`;
+  - a shrink's commit stores `max(old size, reach)`; its cleanup, once
+    complete, lowers the cached reach to the new size (stored by the next put);
+  - a grow over the size (`clean_beyond_eof`: a sparse write, a truncate up)
+    trims `[size, reach)` first and then lowers it; for a small file that is
+    one read. A contiguous append needs no trim: it writes every byte it
+    exposes;
+  - a reclaim deletes up to `max(size, reach)` of the stored inode and of this
+    session's cached one, whichever is further (the cache may predate another
+    mount's writes; the store may lag this session's). Deletes go out in
+    batches of 1024 (`delete_many`).
+  Review finding: with only a shrink bound, a `dd` killed before its close left
+  every landed unit unreachable (`extents_landed_before_their_size_are_bounded`,
+  red without the raise in `write_region_striped` or in `plan_append_only`), and a
+  reclaim from a stale cache leaked what another mount wrote
+  (`a_reclaim_deletes_what_another_mount_wrote`, red with the cache only).
 - **declared geometry** `[0x04]stripe_geom` → rkyv `StripeLayout { lanes: u8,
-  unit_bytes: u32 }`. `geom::read_stripe_geom` reads it once per session and caches it: key present = fs
-  declared itself; key missing = default `DEFAULT_STRIPE_LANES`=24 lanes, unit=`MAX_EXTENT`; **hard KV
-  errors PROPAGATE** (not swallowed as lanes=1; otherwise one transient blip creates a permanently single-partition large file whose only symptom is
-  "inexplicably poor throughput", the hardest to diagnose). `autumn-op namespace-create --name fs --parts N` (24 lanes) writes the declaration in
-  the **same command** that cuts the lane boundaries (written only after every split point is cut; if the write fails the command fails), so declaration and
-  placement never diverge, and an fs whose split did not finish holds no declaration.
-- **24 lanes is overprovisioning**: any partition count that divides 24 (1,2,3,4,6,8,12,24) spreads every
-  file evenly; the lane count is a permanent layout constant, not a function of cluster shape → files written by a 1-partition fs are already
-  sorted by lane, and a later split at lane boundaries gains parallelism RETROACTIVELY, with no data rewrite.
-- **`striped_extent_offsets(size, unit)`** enumerates the aligned offsets `(0, u, 2u, …)` for
-  reader/rm/delete to compute lane keys — **`unit` always comes from the file's PERSISTED
-  `StripeLayout.unit_bytes`, not the `MAX_EXTENT` constant**: `MAX_EXTENT` may be
-  retuned on fully provisioned hardware; stepping by the current constant would, after it shrinks, enumerate mismatched offsets for old striped files → half the file reads as zeros
-  with no error (sparse semantics). `StripeLayout::checked()` validates `lanes ≥ 1 && unit_bytes ≥ 1`
-  (guarding the key builder against div-by-zero), and every path that reads `meta.stripe` goes through it.
-- **The fuse mount refuses striped writes**: `write::write` / `write::truncate` return
-  "not supported yet; use autumnfs" for an inode whose `meta.stripe` is non-empty. fuse **can read** striped files;
-  **striped writes are done only by `autumnfs`** (a large file is stamped striped at create per the declaration).
+  unit_bytes: u32 }`, read once per session (`geom::declared`; `ensure_root` reads
+  it, so a mount's shards start with it and a create does not wait for it): key
+  present = fs declared itself; key missing = default `DEFAULT_STRIPE_LANES`=24;
+  **hard KV errors PROPAGATE** (not swallowed as lanes=1, which would stripe
+  nothing with no symptom but poor throughput). `autumn-op namespace-create
+  --name fs --parts N` (24 lanes) writes the declaration in the **same command**
+  that cuts the lane boundaries (only after every split point is cut).
+- **24 lanes is overprovisioning**: any partition count that divides 24 spreads
+  every file evenly; files written on a 1-partition fs are already sorted by
+  lane, and a later split at lane boundaries gains parallelism retroactively.
+- **`striped_extent_offsets(size, unit)`** enumerates the unit offsets for
+  reader/rm/delete — **`unit` always comes from the file's PERSISTED
+  `unit_bytes`, not `MAX_EXTENT`**: after a retune, stepping by the constant
+  would name keys an old file never had and read half of it as zeros (sparse
+  semantics). `FileStripe::checked()` validates `lanes ≥ 1`, `unit_bytes ≥ 1`,
+  `first_lane < lanes`, and every path reading a stored stripe goes through it.
+  This build writes only units that are one extent (`unit_bytes == MAX_EXTENT`);
+  a larger persisted unit is readable but refused for writes.
 
 ## KV data model
 
@@ -236,12 +294,12 @@ ceiling.
 ```
 
 ```
-  [0x06][h(1)][0x01][ino=1]  →  InodeMeta{ mode=S_IFDIR|0755, nlink=3, size=0, ... }
-  [0x06][h(3)][0x01][ino=3]  →  InodeMeta{ mode=S_IFREG|0644, nlink=1, size=614400, inline_data=None, stripe=None }
+  [0x06][h(1)][0x03][ino=1]  →  InodeMeta{ mode=S_IFDIR|0755, nlink=3, size=0, ... }
+  [0x06][h(3)][0x03][ino=3]  →  InodeMeta{ mode=S_IFREG|0644, nlink=1, size=614400, inline_data=None, stripe=FileStripe{24, 8 MiB, first_lane=3, reach=8 MiB} }
   [0x06][h(1)][0x02][parent=1]["docs"]        →  { child_inode=2, file_type=DT_DIR }
   [0x06][h(2)][0x02][parent=2]["readme.txt"]  →  { child_inode=3, file_type=DT_REG }   (name in the key, not the value)
-  [0x03][ino=3][off=0]            →  [≤ 8 MiB raw bytes]
-  [0x04]["next_inode"] / ["schema_version"]=5 / ["stripe_geom"]=StripeLayout(rkyv)
+  [0x03][lane=3][ino=3][off=0]    →  [≤ 8 MiB raw bytes]
+  [0x04]["next_inode"] / ["schema_version"]=6 / ["stripe_geom"]=StripeLayout(rkyv)
 ```
 
 `DirentValue.child_inode` points at an `InodeMeta`; the ino in an extent key is that InodeMeta's
@@ -249,9 +307,9 @@ inode number; `InodeMeta.size` bounds the visible extent range.
 
 ### InodeMeta — "what this thing is"
 
-Key `[0x06][h(ino)][0x01][ino BE]`, describing the file/directory's **own attributes** (corresponding to Linux `struct stat`):
+Key `[0x06][h(ino)][0x03][ino BE]`, describing the file/directory's **own attributes** (corresponding to Linux `struct stat`):
 `mode` (type + permissions), `uid`/`gid`, `size` (0 for directories), `nlink`, `atime`/`mtime`/
-`ctime`, `inline_data` (small-file data ≤4KB), `symlink_target`, `stripe` (stripe geometry or
+`ctime`, `inline_data` (small-file data ≤4KB), `symlink_target`, `stripe` (`FileStripe` or
 None). **It contains neither the file name nor the parent directory** — an inode does not know its name or location, which is what makes hard links work.
 
 ### DirentValue — "who is called what under which directory"
@@ -286,8 +344,8 @@ Embedding one in the other would make hard links impossible (several names shari
 | `unlink(parent, name)` | 1× Get dirent + 1× CAS delete dirent + tombstone + N× Delete extent + 1× Delete inode + 1× Get + 1× CAS parent |
 | `rename(old, new)` | 3× Get dirent (+1 Range per check if the new name is a dir) + 1× CAS delete old + 1× CAS new + Get + CAS of each parent inode |
 | `read(ino, off, size)` | 1× Get per overlapping extent (sub-range, batched and concurrent) |
-| `write(ino, off, data)` | after buffering: aligned 1× Put / unaligned 1× Get + 1× Put (RMW) |
-| `truncate(ino, 0)` | meta Put (commit) + N× Delete extent |
+| `write(ino, off, data)` | after buffering: aligned 1× Put / unaligned 1× Get + 1× Put (RMW; for a striped file, a write not starting at a unit start or not covering what the unit holds) |
+| `truncate(ino, 0)` | meta Put (commit, striped: with `reach`) + N× Delete extent (striped: batched) |
 
 ino → inode data is an **O(log N) KV Get** (the ino is encoded in the key, an LSM-tree lookup, not ext4's
 O(1) array index); ino → data is linked implicitly through extent keys, and the KV layer manages physical placement transparently. The performance
@@ -302,7 +360,7 @@ most repeated lookups.
 | `INLINE_THRESHOLD` | 4 KiB | small-file inline threshold (matches VALUE_THROTTLE) |
 | `DEFAULT_STRIPE_LANES` | 24 | default lane count when the fs declares no geometry |
 | `ROOT_INO` | 1 | root inode (FUSE_ROOT_ID) |
-| `SCHEMA_VERSION` | 5 | see fail-loud below |
+| `SCHEMA_VERSION` | 6 | see fail-loud below |
 | `DT_REG`/`DT_DIR`/`DT_LNK` | 8/4/10 | dirent types |
 
 Parameters (`FsParams` in `crates/params/src/fs.rs`, process-wide `autumn_fs::params()`, parsed as flags by the
@@ -321,19 +379,21 @@ binary that embeds the fs layer):
 ## Core data structures
 
 ```rust
-struct InodeMeta {          // rkyv, key [0x06][h(ino)][0x01][ino BE]
+struct InodeMeta {          // rkyv, key [0x06][h(ino)][0x03][ino BE]
     mode: u32, uid: u32, gid: u32, size: u64, nlink: u32,
     atime_secs: i64, atime_nsecs: u32,
     mtime_secs: i64, mtime_nsecs: u32,
     ctime_secs: i64, ctime_nsecs: u32,
     inline_data: Option<Vec<u8>>,     // ≤4KB small file
     symlink_target: Option<Vec<u8>>,
-    stripe: Option<StripeLayout>,     // Some = striped, None = single-partition legacy
+    stripe: Option<FileStripe>,       // Some = striped, None = single-partition layout
+    generation: u64, segments: Option<SegmentMap>,
 }
 
 struct DirentValue { child_inode: u64, file_type: u8 }  // key [0x06][h(parent)][0x02][parent BE][name]
 
-struct StripeLayout { lanes: u8, unit_bytes: u32 }       // [0x04]stripe_geom + per-inode
+struct StripeLayout { lanes: u8, unit_bytes: u32 }       // [0x04]stripe_geom
+struct FileStripe { lanes: u8, unit_bytes: u32, first_lane: u8, reach: u64 }  // per inode
 
 // runtime state (compio thread-local, not persisted)
 struct InodeState {
@@ -451,6 +511,15 @@ is the contract of `spawn_blocking`, not `spawn` — I misquoted that line at th
 No second buffer is needed: the values in `plan` are already owned data copied out with `Bytes::copy_from_slice`,
 so the buffer is free as soon as planning ends.
 
+**A write elsewhere waits for the flushes in flight.** A full buffer leaves the buffer
+empty, so the gap test (`offset != wb.offset + wb.len` with data buffered) does not see
+a following write that jumps back; `write_inner` therefore drains when the buffer is
+empty, flushes are pending, and the write is not the next byte. Otherwise that write's
+flush rewrote a unit (striped) or an extent the pending put had not landed yet, and one of
+the two writes was lost (review finding; `system_fs_striped`
+`a_rewrite_behind_a_pipelined_flush_waits_for_it`, red 3/3 without the drain). The
+contiguous stream never drains.
+
 **Only pure appends take this path.** RMW / holes / leftovers past EOF all fall back to the inline `write_region` —
 they need to read the extent map, and the extents of in-flight flushes are not in the map yet. The criteria of `plan_append_only`
 (returns None if any of `offset > file_size`, `s >= file_size`, `s + l > offset` holds) are that boundary.
@@ -481,8 +550,8 @@ only decides **whether to reply EIO**; it **must not** be used to decide whether
 Do not fall back on the assumption "FLUSH always comes before RELEASE anyway" either — the same fuser documentation says
 "filesystems shouldn't assume that flush will always be called ... or that it will be
 called at all", which is exactly the hole this record exists to plug.
-⚠️ The reachable shape of this is **the extent key and the inode key landing in different partitions** (`[0x03][ino][off]` and
-`[0x06][h][0x01][ino]` sort far apart and are necessarily separated after a split) with the extent side unavailable; lease revocation is **not** it —
+⚠️ The reachable shape of this is **the extent key and the inode key landing in different partitions** (`[0x03]…` and
+`[0x06][h][0x03][ino]` sort far apart and are necessarily separated after a split) with the extent side unavailable; lease revocation is **not** it —
 `put_inode` carries the fence too, so both sides fail together. The fsync guard in `scripts/fuse_chaos.sh` kills the whole cluster and
 **cannot isolate this one** (the meta put fails too); isolating it for real requires freezing a single partition.
 
@@ -887,10 +956,27 @@ the old cursor never advanced.
 
 ## Schema version stamp (fail-loud)
 
-`schema::SCHEMA_VERSION` = **5**, stored at `[0x04]schema_version` (relative key, i.e.
+`schema::SCHEMA_VERSION` = **6**, stored at `[0x04]schema_version` (relative key, i.e.
 `fs/[0x04]schema_version`). `meta::ensure_schema_version` at mount (the `ensure_root`
-entry) stamps it if missing, checks it if present, and **fails loud and refuses to mount on mismatch** (guarding against a future incompatible layout silently reading/writing corrupt data).
-- Any other stamp (including v4, written by v0.1.0–v0.1.3) is refused; there is no converter.
+entry) stamps it if missing, checks it if present, and **fails loud and refuses to mount on mismatch**.
+- **5 → 6** (`FileStripe` with `first_lane`/`reach`; inode keys move from kind
+  `0x01` to `0x03`): `autumn-convert fs-v6` (`convert_v6::convert`), run once with every
+  fs client stopped. It pages each hash run `[0x06][h][0x01]`, decodes the frozen
+  schema-5 inode, puts it at the new key, then deletes the old one; the stamp is
+  written last. The key kind says which form a value is in, so a stopped run is
+  simply run again and nothing guesses a format from bytes. Before stamp 6 no
+  schema-6 client mounts, so the old key is the inode: the new key is written over,
+  and the old one is deleted only if it still holds the bytes converted (a
+  compare-and-delete); one that changed meanwhile is converted again on the next
+  page. At stamp 6 (a rerun sweeping for an old-build client that kept running)
+  schema-6 clients may be writing the new key, so it is only created; same bytes =
+  a stopped run's own put, different bytes stop the run for the operator. The run
+  stamps `CONVERTING` (neither build mounts it) before touching anything, and refuses
+  while `[0x04]rbase/` holds an S3 retire's schema-5 inode copy (before stamp 6). Each
+  page restarts at the run's prefix, so a run walks the tombstones of what it already
+  converted: about N²/2048 entries for N inodes in one hash run (not measured at scale). Extents do not move: a striped schema-5 file
+  gets `first_lane` 0. Measured: 604 inodes in 0.1 s on a loopback cluster.
+- Any other stamp (including v4, written by v0.1.0–v0.1.3) is refused.
 - A missing stamp means a fresh tree and is stamped. Every current writer (fuse, `autumnfs`,
   autumn-s3, `autumn.Fs`) stamps through `ensure_root`, so an unstamped tree with inodes can
   only come from a pre-v4 tool, which is not supported.

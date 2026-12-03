@@ -693,7 +693,10 @@ pub async fn create(
 /// `create` as inode `ino`, which the caller allocated (`meta::alloc_inode`)
 /// so it can take the inode's lease while the inode is written.
 pub async fn create_at(state: &mut FsState, parent: u64, name: &OsStr, mode: u32, ino: u64) -> Result<InodeMeta> {
-    let meta = new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let mut meta = new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    // Striped from the first byte: even a one-unit file then lands on its own
+    // lane, not with every other small file on lane 0.
+    meta.stripe = Some(crate::schema::FileStripe::for_new_file(&crate::geom::declared(state).await?, ino));
     let read = check_parent(state, parent).await?;
     create_child_at(state, parent, name, meta.clone(), DT_REG, ino).await?;
     touch_dir_mtime(state, parent, read).await;

@@ -314,6 +314,19 @@ async fn move_inline_to_extent(state: &mut FsState, ino: u64) -> Result<()> {
     Ok(())
 }
 
+/// How many bytes a write buffer starting at `offset` holds before it flushes.
+/// A striped file's buffer that starts inside a unit flushes at the unit's end:
+/// that flush rewrites the unit, and every buffer after it starts on a unit,
+/// so the stream's later flushes are plain puts that can be pipelined.
+fn buffer_cap(stripe: Option<&FileStripe>, offset: u64) -> usize {
+    match stripe {
+        Some(s) if s.unit_bytes as usize == MAX_EXTENT && offset % MAX_EXTENT as u64 != 0 => {
+            (MAX_EXTENT as u64 - offset % MAX_EXTENT as u64) as usize
+        }
+        _ => write_buf_cap(),
+    }
+}
+
 /// Write data to a file. Returns bytes written.
 pub async fn write(state: &mut FsState, ino: u64, offset: i64, data: &[u8]) -> Result<u32> {
     let t_total = std::time::Instant::now();
@@ -337,16 +350,6 @@ async fn write_inner(state: &mut FsState, ino: u64, offset: i64, data: &[u8]) ->
 
     ensure_inode_cached(state, ino).await?;
 
-    // fuse cannot yet MODIFY a striped file — writing here
-    // would emit LEGACY-layout `[0x03][ino][off]` extents into an inode whose data
-    // lives under `[0x03][lane][ino][off]`, mixing layouts + corrupting the file.
-    // fuse READS striped files fine; deferred fuse write-striping (B2) will lift
-    // this. Until then, refuse (use autumnfs to (re)write large striped files).
-    if state.inodes.get(&ino).and_then(|is| is.meta.stripe.as_ref()).is_some() {
-        return Err(anyhow::anyhow!(
-            "fuse write to a striped file (ino {ino}) is not supported yet; use autumnfs"
-        ));
-    }
     move_inline_to_extent(state, ino).await?;
 
     // A write that GROWS the file past the current
@@ -365,17 +368,25 @@ async fn write_inner(state: &mut FsState, ino: u64, offset: i64, data: &[u8]) ->
             drain_pending(state, ino).await?;
             extent::clean_beyond_eof(state, ino, cur_size).await?;
         }
+        extent::seed_striped_map(state, ino)?;
     }
 
     // Gap detection: if buffer has data and the write is not contiguous, flush first.
-    let needs_flush = {
+    let (needs_flush, behind_flushes) = {
         let is = state.inodes.get(&ino).unwrap();
-        if let Some(ref wb) = is.write_buf {
-            wb.len > 0 && offset != wb.offset + wb.len as i64
-        } else {
-            false
+        match is.write_buf {
+            Some(ref wb) => (
+                wb.len > 0 && offset != wb.offset + wb.len as i64,
+                // An emptied buffer after a pipelined flush: a write elsewhere
+                // may rewrite a unit that flush is still putting.
+                wb.len == 0 && !is.pending_flushes.is_empty() && offset != wb.offset,
+            ),
+            None => (false, false),
         }
     };
+    if behind_flushes {
+        drain_pending(state, ino).await?;
+    }
     if needs_flush {
         // `flush_inode` drains for us. Do NOT drain unconditionally here: the
         // contiguous case only copies into the buffer and touches no extent
@@ -413,14 +424,15 @@ async fn write_inner(state: &mut FsState, ino: u64, offset: i64, data: &[u8]) ->
         let (flush_needed, copied) = {
             let is = state.inodes.get_mut(&ino).unwrap();
             let wb = is.write_buf.as_mut().unwrap();
-            let space = write_buf_cap() - wb.len;
+            let cap = buffer_cap(is.meta.stripe.as_ref(), wb.offset as u64);
+            let space = cap - wb.len;
             let to_copy = std::cmp::min(space, remaining.len());
             if wb.buf.len() < wb.len + to_copy {
                 wb.buf.resize(wb.len + to_copy, 0);
             }
             wb.buf[wb.len..wb.len + to_copy].copy_from_slice(&remaining[..to_copy]);
             wb.len += to_copy;
-            (wb.len >= write_buf_cap(), to_copy)
+            (wb.len >= cap, to_copy)
         };
         FILL_NS.fetch_add(t_fill.elapsed().as_nanos() as u64, Ordering::Relaxed);
         written += copied;
@@ -649,8 +661,9 @@ struct Planned {
 /// past every known extent — a new file's whole content — go together: their
 /// data in one `put_many_leased`, each extent fenced on its own file's write
 /// lease, then their inode puts concurrently, each compared against the bytes
-/// this session last saw. Anything else (an unknown extent map, a segmented or
-/// striped file, a flush already in flight, a sticky error, a lost compare)
+/// this session last saw. Anything else (an unknown extent map, a segmented
+/// file, a striped one not starting on a unit, a flush already in flight, a
+/// sticky error, a lost compare)
 /// takes `flush_inode` on its own. One result per inode, in `inos` order;
 /// failures stick to the inode as `flush_inode`'s do.
 pub async fn flush_many(state: &mut FsState, inos: &[u64]) -> Vec<(u64, Result<()>)> {
@@ -764,7 +777,12 @@ pub async fn flush_many(state: &mut FsState, inos: &[u64]) -> Vec<(u64, Result<(
 fn plan_append(state: &mut FsState, ino: u64) -> Option<Planned> {
     let lease = state.write_lease_for(ino);
     let is = state.inodes.get_mut(&ino)?;
-    if is.flush_error.is_some() || !is.pending_flushes.is_empty() || is.meta.segments.is_some() || is.meta.stripe.is_some() {
+    if is.flush_error.is_some() || !is.pending_flushes.is_empty() || is.meta.segments.is_some() {
+        return None;
+    }
+    // A striped file: units are whole extents here, so only from a unit start.
+    let stripe = is.meta.stripe.clone();
+    if stripe.as_ref().is_some_and(|s| s.checked().is_err() || s.unit_bytes as usize != MAX_EXTENT) {
         return None;
     }
     let ext = is.extents.as_ref()?;
@@ -778,6 +796,10 @@ fn plan_append(state: &mut FsState, ino: u64) -> Option<Planned> {
     if offset < end_of_known || offset > size || ext.iter().any(|&(s, _)| s >= size) {
         return None;
     }
+    // A striped write past the recorded reach raises it first, on its own.
+    if stripe.as_ref().is_some_and(|s| offset % MAX_EXTENT as u64 != 0 || s.reach_for(offset + wb.len as u64).is_some()) {
+        return None;
+    }
     let data = bytes::Bytes::copy_from_slice(&wb.buf[..wb.len]);
     wb.len = 0;
     let mut chunks = Vec::new();
@@ -785,7 +807,7 @@ fn plan_append(state: &mut FsState, ino: u64) -> Option<Planned> {
     while at < data.len() {
         let n = (data.len() - at).min(MAX_EXTENT);
         let start = offset + at as u64;
-        chunks.push((crate::key::extent_key(ino, start), start, data.slice(at..at + n)));
+        chunks.push((extent::extent_key(ino, start, stripe.as_ref()), start, data.slice(at..at + n)));
         at += n;
     }
     Some(Planned { ino, lease, chunks })
@@ -870,15 +892,6 @@ async fn truncate_held(state: &mut FsState, ino: u64, new_size: u64) -> Result<(
         get_inode(state, ino).await?;
     }
     ensure_inode_cached(state, ino).await?;
-    // fuse truncate of a striped file would run the legacy
-    // range-scan extent cleanup, which finds no `[0x03][lane]…` keys → leaks the
-    // striped extents (and a grow would emit legacy-layout ones). Refuse until
-    // fuse write-striping (B2); reads work. Use autumnfs to manage striped files.
-    if state.inodes.get(&ino).and_then(|is| is.meta.stripe.as_ref()).is_some() {
-        return Err(anyhow::anyhow!(
-            "fuse truncate of a striped file (ino {ino}) is not supported yet; use autumnfs"
-        ));
-    }
     // BestEffort: `ftruncate` is not one of Linux's writeback-error retirement
     // points either, and this one is the most tempting to get wrong because
     // truncate is about to rewrite the size anyway — but it returns before it
@@ -938,6 +951,13 @@ async fn truncate_held(state: &mut FsState, ino: u64, new_size: u64) -> Result<(
     // Update + persist metadata (the commit point).
     let meta = {
         let is = state.inodes.get_mut(&ino).unwrap();
+        if new_size < old_size {
+            // The extents past the new size go after the commit; until they
+            // are gone the inode says where they may be.
+            if let Some(s) = is.meta.stripe.as_mut() {
+                s.reach = s.keys_end(old_size);
+            }
+        }
         is.meta.size = new_size;
         let (s, ns) = now_ts();
         is.meta.mtime_secs = s;

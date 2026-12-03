@@ -317,10 +317,7 @@ use crate::state::FsState;
 /// Geometry for new data objects: the declared lane count (read once per
 /// session), one `MAX_EXTENT` per unit.
 async fn geometry(state: &mut FsState) -> Result<(u8, u32)> {
-    if state.stripe_geom.is_none() {
-        state.stripe_geom = Some(crate::geom::read_stripe_geom(&state.client).await?);
-    }
-    Ok(object_geometry(state.stripe_geom.as_ref().expect("just set")))
+    Ok(object_geometry(&crate::geom::declared(state).await?))
 }
 
 /// Record that `file_ino` created `id`, BEFORE writing it.

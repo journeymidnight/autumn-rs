@@ -551,12 +551,12 @@ async fn read_file_to_writer(
         // MAX_EXTENT constant — see `striped_extent_offsets`) and derive each
         // extent's lane; the window `get_many_into` below then fans the reads
         // out across the lane partitions in parallel.
-        let (lanes, unit) = s.checked().map_err(|e| anyhow!("read {ino}: {e}"))?;
+        let (_, unit) = s.checked().map_err(|e| anyhow!("read {ino}: {e}"))?;
         // Bounded enumeration (corrupt huge size can't wrap / OOM).
         for off in
             schema::striped_extent_offsets(meta.size, unit).map_err(|e| anyhow!("read {ino}: {e}"))?
         {
-            extents.push((off, key::extent_key_striped(ino, off, lanes, unit)));
+            extents.push((off, s.key(ino, off)));
         }
     } else {
         // Legacy single-partition layout: range-scan `[0x03][ino]` (PS
@@ -642,9 +642,15 @@ async fn read_file_to_writer(
                     .context("pad sparse hole")?;
                 written = *off;
             }
+            // Bytes past the size (an unfinished shrink's tail) are not the file's.
+            let n = n.min(meta.size.saturating_sub(*off) as usize);
             out.write_all(&buf[..n]).context("write extent to output")?;
             written += n as u64;
         }
+    }
+    // A trailing hole (a grow by truncate) reads as zeros.
+    if meta.size > written {
+        std::io::copy(&mut std::io::repeat(0).take(meta.size - written), out).context("pad sparse tail")?;
     }
     out.flush().context("flush output")?;
     Ok(())
@@ -816,6 +822,7 @@ async fn write_file_data(
     written: &mut Vec<Vec<u8>>,
 ) -> Result<()> {
     let mut meta = new_file_meta();
+    let stripe = stripe.map(|g| schema::FileStripe::for_new_file(&g, new_ino));
 
     // Read the FIRST chunk to decide inline vs extent: a file that fits in one
     // sub-`INLINE_THRESHOLD` read is stored inline in the inode (no extent keys),
@@ -888,7 +895,7 @@ async fn write_file_data(
                     eof = true;
                 } else {
                     let ek = match &stripe {
-                        Some(s) => key::extent_key_striped(new_ino, off, s.lanes, s.unit_bytes),
+                        Some(s) => s.key(new_ino, off),
                         None => key::extent_key(new_ino, off),
                     };
                     // Track BEFORE the RPC — a put may land then a later one fail,
@@ -919,9 +926,9 @@ async fn write_file_data(
         }
     }
     meta.size = off;
-    // Only stamp `stripe` for a file that actually took the extent path — an
-    // inline small file has no extents to stripe (reader checks inline_data first).
-    meta.stripe = if meta.inline_data.is_some() { None } else { stripe };
+    // An inline file is striped too: a read serves `inline_data` first, and a
+    // later write moves it into the striped layout.
+    meta.stripe = stripe;
 
     cluster
         .put(&key::inode_key(new_ino), &schema::encode_inode_meta(&meta), autumn_client::WriteOptions::default())
@@ -989,8 +996,9 @@ async fn cmd_touch(state: &mut FsState, path: &str) -> Result<()> {
         return Ok(());
     }
     let cluster = state.client.clone();
-    // Empty file (never striped).
-    let ino = write_file_from_reader(&cluster, parent, &name, std::io::empty(), None).await?;
+    // Striped like a put, so a mount's later writes spread too.
+    let stripe = Some(declared_stripe_geom(&cluster).await?).filter(|g| g.lanes >= 2);
+    let ino = write_file_from_reader(&cluster, parent, &name, std::io::empty(), stripe).await?;
     println!("touched → ino {ino}");
     Ok(())
 }

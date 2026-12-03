@@ -123,7 +123,9 @@ fn closes_answer_first_and_the_batch_lands_after() {
         }
         // The data is there, not only the size.
         for (i, ino) in inos.iter().enumerate() {
-            let data = probe.kv_get(&key::extent_key(*ino, 0)).await.expect("extent");
+            let raw = probe.kv_get(&key::inode_key(*ino)).await.expect("inode");
+            let stripe = schema::decode_inode_meta(&raw).expect("decode").stripe.expect("a new file is striped");
+            let data = probe.kv_get(&stripe.key(*ino, 0)).await.expect("extent");
             assert_eq!(data, vec![7; size(i)], "file {i}'s data");
         }
 

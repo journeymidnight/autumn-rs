@@ -359,7 +359,7 @@ pub enum ForGet {
 
 /// Whether the inode holds the file's whole content inline.
 fn whole_inline(m: &InodeMeta) -> bool {
-    m.inline_data.as_ref().is_some_and(|d| d.len() as u64 == m.size) && m.segments.is_none() && m.stripe.is_none()
+    m.inline_data.as_ref().is_some_and(|d| d.len() as u64 == m.size) && m.segments.is_none()
 }
 
 /// Open an object for a GET. `None` is no such key (or a directory).

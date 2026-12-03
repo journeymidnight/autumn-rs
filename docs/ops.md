@@ -3708,9 +3708,11 @@ Large-file striping spreads one file's extents across N **lanes** so a single
 write escapes the one-partition/one-log_stream ceiling. The key idea is that
 **lanes and partitions are separate decisions**:
 
-* **lanes** = the KEY LAYOUT. `lane = (offset / unit) % lanes`, encoded high in
-  the key so it dominates routing. Default **24** (`DEFAULT_STRIPE_LANES`) —
-  every file is striped whether or not anyone ran presplit.
+* **lanes** = the KEY LAYOUT. `lane = (first_lane + offset / unit) % lanes`,
+  encoded high in the key so it dominates routing, with `first_lane = inode %
+  lanes`, so files of one unit (under 8 MiB) spread over the lanes too. Default
+  **24** (`DEFAULT_STRIPE_LANES`) — every file created through a mount,
+  `autumn.Fs` or `autumnfs put` is striped whether or not anyone ran presplit.
 * **partitions** = PLACEMENT. A partition owns a *contiguous run* of lanes.
 
 Striping unconditionally is what makes placement changeable later: a file
@@ -3730,7 +3732,8 @@ Two pieces of state, different jobs:
   files get stamped with. Absent ⇒ the 24-lane default.
 * `InodeMeta.stripe` — each file's ACTUAL geometry, immutable once written. Reads
   consult only this, never the cluster's current shape, so any
-  split/merge/rebalance leaves existing files correct.
+  split/merge/rebalance leaves existing files correct. Files without one (made
+  before schema 6 by a mount) keep the single-partition layout.
 
 ```bash
 # Create fs cut into 6 lane partitions (6 divides 24 → 4 lanes each) and 6
@@ -3746,7 +3749,7 @@ $AO namespace-create --name fs --parts 5     # rejected:
 
 The lane count is the fixed 24; `--parts` only chooses how many partitions they
 are spread over. The same N cuts the file METADATA (inodes and directory
-entries, schema v5): it sits behind a hash byte at `[0x06][h][..]`, so N runs of
+entries, since schema v5): it sits behind a hash byte at `[0x06][h][..]`, so N runs of
 hashes are N partitions that each hold an even share of all inodes and
 directories, however inode numbers grow. `--parts N` therefore makes 2N
 partitions. Small-file and S3 GET/HEAD load lands on the metadata partitions:
@@ -3756,6 +3759,13 @@ thread at 90%), and ~66K with it spread over 5.
 **Presplit an EMPTY keyspace, before loading data.** A data-bearing partition
 can't be re-split until major compaction clears CoW out-of-range keys, so cuts
 land only partially (`has_overlap`) if you load first.
+
+Checking that small files spread: copy a few hundred small files through a
+mount while tailing the PS log; the per-partition write summary should show
+every fs lane partition taking writes at a similar rate, none far above the
+rest. Measured (fs `--parts 6`, 64 writers on one mount): busiest partition
+140% busy with the others ~25% before schema 6, ≤ 49% after. A tree written
+before schema 6 converts once ("Upgrading to 0.5.0: fs schema 6").
 
 ### Declared boundaries: split there first, never merge there
 
@@ -5880,6 +5890,35 @@ its key and nothing is written), and each write compares what it read and
 that no manager leads (`... changed during the conversion, or a manager
 started`). A rerun reports the converted records as `already converted`;
 `--dry-run` only reads, and runs beside the managers.
+
+#### Upgrading to 0.5.0: fs schema 6 (`autumn-convert fs-v6`)
+
+Schema 6 changed the inode value (the stripe gained `first_lane` and
+`reach`) and moved inode keys to a new kind byte. A schema-6 build
+refuses to mount a schema-5 tree ("on-disk fs schema version 5 != supported 6
+… autumn-convert fs-v6"); a schema-5 build refuses a converted one. Releases
+carrying it are a minor version bump.
+
+```bash
+# 1. Stop every fs client: fuse mounts, autumn-s3 gateways, autumn.Fs users,
+#    autumnfs. The cluster itself (manager, PS, EN) stays up.
+# 2. Check, then convert. No data extent moves; only inode values are rewritten.
+target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001 --dry-run
+# → fs schema 5: 604 inodes to convert, all decode
+target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001
+# → fs schema 5 -> 6: 604 inodes converted in 0.1 s
+target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001   # again: a no-op
+# → fs schema 6: nothing to convert
+# 3. Start the new clients.
+```
+
+With authz on add `--credential-file F` (a principal granted `fs/`); a cluster
+secret is not needed. A run that stops anywhere (crash, Ctrl-C, an error) is
+just run again: an inode is written at its new key before its old key is
+deleted, and the stamp is written only when no old key is left. Verify by
+hand: before converting, `md5sum` a sample of files through the old mount;
+after, the same sums through the new mount, and an overwrite of one old file
+reads back.
 
 #### A checkpoint record no copy can read
 

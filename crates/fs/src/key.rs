@@ -7,7 +7,7 @@
 //! | 0x03   | File extent   | [0x03][ino: u64 BE][logical_off: u64 BE]           |
 //! | 0x04   | FS superblock | [0x04][field bytes]                                |
 //! | 0x05   | Segment page  | [0x05][map_id: u64 BE][page: u32 BE]               |
-//! | 0x06   | Inode meta    | [0x06][meta_hash(ino)][0x01][ino: u64 BE]          |
+//! | 0x06   | Inode meta    | [0x06][meta_hash(ino)][0x03][ino: u64 BE]          |
 //! | 0x06   | Dir entry     | [0x06][meta_hash(parent)][0x02][parent BE][name]   |
 //!
 //! Metadata (v5) sits behind a hash byte so it spreads over the partitions
@@ -22,7 +22,10 @@
 //! `[0x03][ino]` prefix returns a file's extents in offset order.
 
 const PREFIX_META: u8 = 0x06;
-const META_INODE: u8 = 0x01;
+/// 0x01 held schema-5 inodes; a new kind byte lets the conversion tell a
+/// converted inode from one still to convert without decoding it.
+const META_INODE: u8 = 0x03;
+const META_INODE_V5: u8 = 0x01;
 const META_DIRENT: u8 = 0x02;
 const PREFIX_EXTENT: u8 = 0x03;
 const PREFIX_SUPER: u8 = 0x04;
@@ -55,7 +58,7 @@ fn meta_key(owner: u64, kind: u8, extra: usize) -> Vec<u8> {
     key
 }
 
-/// Encode inode metadata key: `[0x06][h(ino)][0x01][ino BE]`
+/// Encode inode metadata key: `[0x06][h(ino)][0x03][ino BE]`
 pub fn inode_key(ino: u64) -> Vec<u8> {
     meta_key(ino, META_INODE, 0)
 }
@@ -64,6 +67,21 @@ pub fn inode_key(ino: u64) -> Vec<u8> {
 #[cfg(test)]
 pub fn parse_inode_key(key: &[u8]) -> Option<u64> {
     if key.len() == 11 && key[0] == PREFIX_META && key[2] == META_INODE {
+        let ino = u64::from_be_bytes(key[3..11].try_into().unwrap());
+        (key[1] == meta_hash(ino)).then_some(ino)
+    } else {
+        None
+    }
+}
+
+/// A schema-5 inode key, `[0x06][h(ino)][0x01][ino BE]` (`crate::convert_v6`).
+pub fn inode_key_v5(ino: u64) -> Vec<u8> {
+    meta_key(ino, META_INODE_V5, 0)
+}
+
+/// The inode number of a schema-5 inode key.
+pub fn parse_inode_key_v5(key: &[u8]) -> Option<u64> {
+    if key.len() == 11 && key[0] == PREFIX_META && key[2] == META_INODE_V5 {
         let ino = u64::from_be_bytes(key[3..11].try_into().unwrap());
         (key[1] == meta_hash(ino)).then_some(ino)
     } else {
@@ -133,18 +151,20 @@ pub fn parse_extent_key(key: &[u8]) -> Option<(u64, u64)> {
 // `[0x03][lane]` are STATIC (ino-independent), so fs can be pre-split into lane
 // partitions at bootstrap without knowing any ino.
 
-/// Which lane an extent at `logical_off` lives on: `(off / unit_bytes) % lanes`.
-/// `lanes` must be ≥ 1 and `unit_bytes` ≥ 1 (validated by the writer).
-pub fn stripe_lane(logical_off: u64, lanes: u8, unit_bytes: u32) -> u8 {
-    ((logical_off / unit_bytes as u64) % lanes as u64) as u8
+/// Which lane the extent at `logical_off` lives on:
+/// `(first_lane + logical_off / unit_bytes) % lanes`. `lanes` ≥ 1 and
+/// `unit_bytes` ≥ 1 (`FileStripe::checked`).
+pub fn stripe_lane(logical_off: u64, lanes: u8, unit_bytes: u32, first_lane: u8) -> u8 {
+    let lanes = lanes as u64;
+    ((logical_off / unit_bytes as u64 % lanes + first_lane as u64) % lanes) as u8
 }
 
 /// Encode a STRIPED file data extent key: `[0x03][lane][ino BE][logical_off BE]`
-/// (18 B). `lane = stripe_lane(logical_off, lanes, unit_bytes)`.
-pub fn extent_key_striped(ino: u64, logical_off: u64, lanes: u8, unit_bytes: u32) -> Vec<u8> {
+/// (18 B), lane from `stripe_lane`.
+pub fn extent_key_striped(ino: u64, logical_off: u64, lanes: u8, unit_bytes: u32, first_lane: u8) -> Vec<u8> {
     let mut key = Vec::with_capacity(18);
     key.push(PREFIX_EXTENT);
-    key.push(stripe_lane(logical_off, lanes, unit_bytes));
+    key.push(stripe_lane(logical_off, lanes, unit_bytes, first_lane));
     key.extend_from_slice(&ino.to_be_bytes());
     key.extend_from_slice(&logical_off.to_be_bytes());
     key
@@ -223,7 +243,7 @@ pub fn schema_version_key() -> Vec<u8> {
 /// subsequent file with no error; a transient lookup failure degraded to
 /// `lanes=1` permanently for that file).
 ///
-/// Absent key = this fs is not striped (new files stay single-partition). It
+/// Absent key = the default geometry (`schema::DEFAULT_STRIPE_LANES`). It
 /// lives beside `[0x04]schema_version` so it is read by the same fail-loud
 /// mount-time sequence, and it is a NEW key — no existing value layout changes,
 /// so adopting it needs no schema bump and no reset.
@@ -596,7 +616,7 @@ mod tests {
         // Superblock (0x04) sorts ABOVE every extent key (0x03), so declaring
         // geometry never lands inside a lane partition — it stays with the rest
         // of the metadata and is reachable no matter how fs is presplit.
-        assert!(k > extent_key_striped(u64::MAX, 0, 255, MAX_EXTENT as u32));
+        assert!(k > extent_key_striped(u64::MAX, 0, 255, MAX_EXTENT as u32, 254));
     }
 
     #[test]
@@ -653,22 +673,47 @@ mod tests {
 
     #[test]
     fn striped_extent_keys_round_trip_and_route_by_lane() {
-        // 4 lanes, unit = 8 MiB → extent e lands on lane e%4.
+        // 4 lanes, unit = 8 MiB, first lane 3 → extent e lands on lane (3+e)%4.
         let (lanes, unit) = (4u8, 8 * 1024 * 1024u32);
         for e in 0..12u64 {
             let off = e * unit as u64;
-            let k = extent_key_striped(100, off, lanes, unit);
+            let k = extent_key_striped(100, off, lanes, unit, 3);
             assert_eq!(k.len(), 18);
             let (lane, ino, o) = parse_striped_extent_key(&k).unwrap();
-            assert_eq!((lane, ino, o), ((e % 4) as u8, 100, off));
+            assert_eq!((lane, ino, o), (((3 + e) % 4) as u8, 100, off));
             // The lane byte sits at position 1 (right after 0x03) so it dominates
             // routing: the key falls in `[[0x03][lane], [0x03][lane+1])`.
             assert!(k.as_slice() >= stripe_lane_boundary(lane).as_slice());
             assert!(k.as_slice() < stripe_lane_boundary(lane + 1).as_slice());
         }
+        // First lane 0 is the layout files striped before schema 6 have.
+        assert_eq!(stripe_lane(5 * unit as u64, lanes, unit, 0), 1);
+        // No overflow at the top of the offset range.
+        assert_eq!(stripe_lane(u64::MAX, 255, 1, 254), ((u64::MAX % 255 + 254) % 255) as u8);
         // A non-striped (17 B) key never parses as striped and vice-versa.
         assert!(parse_striped_extent_key(&extent_key(100, 0)).is_none());
-        assert!(parse_extent_key(&extent_key_striped(100, 0, 4, 4096)).is_none());
+        assert!(parse_extent_key(&extent_key_striped(100, 0, 4, 4096, 0)).is_none());
+    }
+
+    #[test]
+    fn new_files_of_one_unit_spread_over_the_lanes() {
+        use crate::schema::{FileStripe, StripeLayout};
+        let declared = StripeLayout { lanes: 24, unit_bytes: 8 << 20 };
+        let mut seen = [0u32; 24];
+        for ino in 1000..1000 + 24 * 10 {
+            let k = FileStripe::for_new_file(&declared, ino).key(ino, 0);
+            seen[k[1] as usize] += 1;
+        }
+        assert!(seen.iter().all(|&n| n == 10), "{seen:?}");
+    }
+
+    #[test]
+    fn schema_5_inode_keys_are_their_own_kind() {
+        assert_ne!(inode_key_v5(7), inode_key(7));
+        assert_eq!(parse_inode_key_v5(&inode_key_v5(7)), Some(7));
+        assert_eq!(parse_inode_key_v5(&inode_key(7)), None);
+        assert_eq!(parse_inode_key(&inode_key_v5(7)), None);
+        assert!(inode_key_v5(7).starts_with(&meta_hash_boundary(meta_hash(7))));
     }
 
     #[test]
@@ -705,7 +750,7 @@ mod tests {
         let dk = dirent_key(1, b"x");
         let ck = extent_key(1, 0);
         let sk = next_inode_key();
-        assert!(ik < dk, "same hash: inode kind 0x01 < dirent kind 0x02");
+        assert!(dk < ik, "same hash: dirent kind 0x02 < inode kind 0x03");
         assert!(ck < sk, "chunk prefix 0x03 < super prefix 0x04");
         assert!(sk < ik && sk < dk, "super prefix 0x04 < metadata region 0x06");
     }

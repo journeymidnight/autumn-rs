@@ -71,3 +71,11 @@ pub async fn write_stripe_geom(
         .await
         .map_err(|e| anyhow!("declare stripe geometry: {e}"))
 }
+
+/// The declared geometry, read once per session.
+pub async fn declared(state: &mut crate::state::FsState) -> Result<StripeLayout> {
+    if state.stripe_geom.is_none() {
+        state.stripe_geom = Some(read_stripe_geom(&state.client).await?);
+    }
+    Ok(state.stripe_geom.clone().expect("just set"))
+}

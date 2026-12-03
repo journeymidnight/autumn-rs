@@ -25,7 +25,7 @@ use anyhow::{anyhow, Result};
 use bytes::Bytes;
 
 use crate::key;
-use crate::schema::{StripeLayout, MAX_EXTENT};
+use crate::schema::{FileStripe, MAX_EXTENT};
 use crate::state::FsState;
 
 // There is no fuse-side per-put pipeline depth: `put_many` takes no
@@ -47,7 +47,7 @@ pub async fn read_extents(
     state: &mut FsState,
     ino: u64,
     file_size: u64,
-    stripe: Option<&StripeLayout>,
+    stripe: Option<&FileStripe>,
     start: u64,
     end: u64,
 ) -> Result<Vec<(u64, u32)>> {
@@ -106,7 +106,7 @@ pub async fn extents_snapshot(
     state: &mut FsState,
     ino: u64,
     file_size: u64,
-    stripe: Option<&StripeLayout>,
+    stripe: Option<&FileStripe>,
 ) -> Result<Vec<(u64, u32)>> {
     if let Some(is) = state.inodes.get(&ino) {
         if let Some(ext) = &is.extents {
@@ -134,7 +134,7 @@ async fn scan_extents(
     state: &mut FsState,
     ino: u64,
     file_size: u64,
-    stripe: Option<&StripeLayout>,
+    stripe: Option<&FileStripe>,
 ) -> Result<Vec<(u64, u32)>> {
     if let Some(s) = stripe {
         // Bounded enumeration (corrupt huge size can't wrap / OOM).
@@ -210,6 +210,140 @@ pub(crate) fn upsert(ext: &mut Vec<(u64, u32)>, start: u64, len: u32) {
     }
 }
 
+/// The key of the extent starting at `start`.
+pub(crate) fn extent_key(ino: u64, start: u64, stripe: Option<&FileStripe>) -> Vec<u8> {
+    match stripe {
+        Some(s) => s.key(ino, start),
+        None => key::extent_key(ino, start),
+    }
+}
+
+/// A striped file's unit, which this build writes only when it is one extent.
+fn striped_unit(stripe: &FileStripe) -> Result<u64> {
+    let (_, unit) = stripe.checked().map_err(|e| anyhow!(e))?;
+    if unit as usize > MAX_EXTENT {
+        return Err(anyhow!("striped unit {unit} exceeds the extent size {MAX_EXTENT}; not writable here"));
+    }
+    Ok(unit as u64)
+}
+
+/// Before the first write of a striped file whose extent map is not loaded:
+/// the map as the size says it is, taken before the write grows the size.
+/// Without it the first flush would compute the map from a size that already
+/// counts its own bytes and read back every unit it writes.
+pub fn seed_striped_map(state: &mut FsState, ino: u64) -> Result<()> {
+    let Some(is) = state.inodes.get_mut(&ino) else { return Ok(()) };
+    if is.extents.is_some() {
+        return Ok(());
+    }
+    let Some(s) = &is.meta.stripe else { return Ok(()) };
+    let (_, unit) = s.checked().map_err(|e| anyhow!(e))?;
+    let starts = crate::schema::striped_extent_offsets(is.meta.size, unit).map_err(|e| anyhow!(e))?;
+    is.extents = Some(infer_lengths(&starts, is.meta.size));
+    Ok(())
+}
+
+/// `write_region` for a striped file. Each unit is one extent at the unit's
+/// start: a write that starts at a unit's start and covers everything the unit
+/// holds is put as it is; any other rewrites the unit's extent (read, patch,
+/// put). Sequential writes from a unit boundary therefore never read.
+async fn write_region_striped(
+    state: &mut FsState,
+    ino: u64,
+    offset: u64,
+    data: &[u8],
+    file_size: u64,
+    stripe: &FileStripe,
+) -> Result<()> {
+    let unit = striped_unit(stripe)?;
+    if let Some(to) = stripe.reach_for(offset + data.len() as u64) {
+        crate::meta::raise_reach(state, ino, to).await?;
+    }
+    let mut ext = extents_snapshot(state, ino, file_size, Some(stripe)).await?;
+    let lease = state.write_lease_for(ino);
+    let (mut keys, mut values, mut upserts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut pos = offset;
+    let mut rest = data;
+    while !rest.is_empty() {
+        let u = stripe.unit_start(pos);
+        let n = ((u + unit).min(pos + rest.len() as u64) - pos) as usize;
+        let held = match ext.binary_search_by_key(&u, |&(s, _)| s) {
+            Ok(i) => ext[i].1 as u64,
+            Err(_) => 0,
+        };
+        if pos == u && n as u64 >= held {
+            keys.push(stripe.key(ino, u));
+            values.push(Bytes::copy_from_slice(&rest[..n]));
+            upserts.push((u, n as u32));
+        } else {
+            // Propagate a read error: treating the unit as empty would put
+            // zeros over the bytes this write does not cover.
+            let k = stripe.key(ino, u);
+            let mut val = state.kv_get_opt(&k).await?.unwrap_or_default();
+            let at = (pos - u) as usize;
+            if val.len() < at + n {
+                val.resize(at + n, 0);
+            }
+            val[at..at + n].copy_from_slice(&rest[..n]);
+            state.kv_put_fenced(&k, &val, lease).await?;
+            upsert(&mut ext, u, val.len() as u32);
+        }
+        pos += n as u64;
+        rest = &rest[n..];
+    }
+    flush_appends(state, &mut keys, &mut values, &mut upserts, &mut ext, lease).await?;
+    if let Some(is) = state.inodes.get_mut(&ino) {
+        is.extents = Some(ext);
+    }
+    Ok(())
+}
+
+/// Remove a striped file's extent bytes in `[from, to)`: delete every unit
+/// that starts at or after `from` (in batches), cut the unit straddling it.
+/// Unit keys are computed, so `to` must cover every key that may exist.
+async fn trim_striped(
+    state: &mut FsState,
+    ino: u64,
+    stripe: &FileStripe,
+    from: u64,
+    to: u64,
+    lease: autumn_client::WriteLease,
+) -> Result<()> {
+    const BATCH: usize = 1024;
+    let (_, unit) = stripe.checked().map_err(|e| anyhow!(e))?;
+    let unit = unit as u64;
+    if from >= to {
+        return Ok(());
+    }
+    crate::schema::striped_extent_count(to, unit as u32).map_err(|e| anyhow!(e))?;
+    let straddler = stripe.unit_start(from);
+    if straddler < from {
+        let k = stripe.key(ino, straddler);
+        if let Some(mut val) = state.kv_get_opt(&k).await? {
+            let keep = (from - straddler) as usize;
+            if val.len() > keep {
+                val.truncate(keep);
+                state.kv_put_fenced(&k, &val, lease).await?;
+            }
+        }
+    }
+    let mut u = from.div_ceil(unit).saturating_mul(unit);
+    let mut keys = Vec::with_capacity(BATCH);
+    while u < to || !keys.is_empty() {
+        if u < to && keys.len() < BATCH {
+            keys.push(stripe.key(ino, u));
+            u = u.checked_add(unit).unwrap_or(u64::MAX);
+            continue;
+        }
+        let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+        for (r, k) in state.client.delete_many(&refs, WriteOptions::fenced(lease)).await.into_iter().zip(&refs) {
+            r.map_err(|e| anyhow!("striped extent {ino} {k:02x?}: {e}"))?;
+        }
+        keys.clear();
+    }
+    Ok(())
+}
+
 /// Write `data` at `[offset, offset+data.len())`, splitting into non-overlapping
 /// extents of at most `MAX_EXTENT`. Maintains the runtime extent cache.
 ///
@@ -267,22 +401,28 @@ pub async fn plan_append_only(
     if data.is_empty() {
         return Ok(None);
     }
-    // A striped inode is not this path's business (the mount refuses striped
-    // writes upstream), nor is a segmented one (its writes splice the map);
-    // bail rather than compute extent keys here.
-    if state
-        .inodes
-        .get(&ino)
-        .is_some_and(|is| is.meta.stripe.is_some() || is.meta.segments.is_some())
-    {
+    // A segmented file's writes splice its map instead.
+    let Some(is) = state.inodes.get(&ino) else { return Ok(None) };
+    if is.meta.segments.is_some() {
         return Ok(None);
+    }
+    let stripe = is.meta.stripe.clone();
+    // A striped file's extents start on unit boundaries: an append that
+    // starts inside a unit rewrites that unit's extent, which `write_region` does.
+    if let Some(s) = &stripe {
+        if striped_unit(s)? != MAX_EXTENT as u64 || offset % MAX_EXTENT as u64 != 0 {
+            return Ok(None);
+        }
+        if let Some(to) = s.reach_for(offset + data.len() as u64) {
+            crate::meta::raise_reach(state, ino, to).await?;
+        }
     }
     // Same guard `write_region` opens with: beyond-EOF residue needs the
     // sweep, which mutates. Refuse instead of pipelining it.
     if offset > file_size {
         return Ok(None);
     }
-    let ext = extents_snapshot(state, ino, file_size, None).await?;
+    let ext = extents_snapshot(state, ino, file_size, stripe.as_ref()).await?;
     if ext
         .iter()
         .any(|&(s, l)| s >= file_size || s + l as u64 > offset)
@@ -299,7 +439,7 @@ pub async fn plan_append_only(
         // Every chunk is fresh territory by the check above, so the cap is the
         // extent size alone — there is no following extent to stop short of.
         let n = ((pos + MAX_EXTENT as u64).min(pos + rest.len() as u64) - pos) as usize;
-        keys.push(key::extent_key(ino, pos));
+        keys.push(extent_key(ino, pos, stripe.as_ref()));
         values.push(Bytes::copy_from_slice(&rest[..n]));
         upserts.push((pos, n as u32));
         pos += n as u64;
@@ -344,6 +484,9 @@ pub async fn write_region(
     }
     if state.inodes.get(&ino).is_some_and(|is| is.meta.segments.is_some()) {
         return crate::segment::write_file_range(state, ino, offset, data).await;
+    }
+    if let Some(stripe) = state.inodes.get(&ino).and_then(|is| is.meta.stripe.clone()) {
+        return write_region_striped(state, ino, offset, data, file_size, &stripe).await;
     }
     let mut ext = extents_snapshot(state, ino, file_size, None).await?;
     // Leftover extents from a crashed shrink must
@@ -578,10 +721,13 @@ pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> 
         // the file gone, all of it goes. On a replay the inode may already be
         // gone, and then the records are consulted whatever it was; a plain
         // file that still exists has none, so the scan is skipped.
-        let plain = match state.kv_get_opt(&crate::key::inode_key(ino)).await? {
-            Some(b) => crate::schema::decode_inode_meta(&b).is_ok_and(|m| m.segments.is_none()),
-            None => false,
+        let stored = match state.kv_get_opt(&crate::key::inode_key(ino)).await? {
+            // Undecodable: keep the tombstone. Its striped keys cannot be
+            // named without it, and the inode and tombstone go after them.
+            Some(b) => Some(crate::schema::decode_inode_meta(&b).map_err(|e| anyhow!("reclaim {ino}: {e}"))?),
+            None => None,
         };
+        let plain = stored.as_ref().is_some_and(|m| m.segments.is_none());
         if !plain {
             crate::segment::reclaim(state, ino, None, lease).await?;
             let _ = state.kv_delete_fenced(&crate::key::segment_garbage_key(ino), lease).await;
@@ -589,7 +735,7 @@ pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> 
         if !still_exclusive().await {
             return anyhow::Ok(false);
         }
-        delete_all_extents_with(state, ino, lease).await?;
+        delete_extents_named(state, ino, lease, stored.as_ref()).await?;
         if !still_exclusive().await {
             return anyhow::Ok(false);
         }
@@ -676,40 +822,33 @@ pub async fn delete_all_extents_with(
     ino: u64,
     lease: autumn_client::WriteLease,
 ) -> Result<()> {
-    // a striped inode's extents live under `[0x03][lane][ino][off]`,
-    // NOT scannable by the `[0x03][ino]` prefix — a range-scan would MISS them and
-    // leak. Look up stripe+size (cached from the caller's get_inode; on
-    // tombstone-replay the cache is cold, so read the inode from KV if it still
-    // exists) and delete the COMPUTED lane keys (MAX_EXTENT-granular up to size).
-    let stripe_size: Option<(Option<StripeLayout>, u64)> =
-        match state.inodes.get(&ino).map(|is| (is.meta.stripe.clone(), is.meta.size)) {
-            Some(v) => Some(v),
-            None => match state.kv_get_opt(&key::inode_key(ino)).await? {
-                Some(bytes) => {
-                    crate::schema::decode_inode_meta(&bytes).ok().map(|m| (m.stripe, m.size))
-                }
-                None => None, // inode already gone (crash mid-removal) — nothing to scan
-            },
-        };
-    if let Some((Some(s), size)) = stripe_size {
-        // Striped cleanup MUST fail-loud. `remove_unreachable_inode`
-        // deletes the inode key + tombstone only AFTER this returns Ok; a striped
-        // extent can't be re-enumerated without the inode's stripe+size, so if we
-        // swallowed a checked()/delete error and returned Ok, the leftover lane
-        // extents would leak PERMANENTLY (the tombstone-replay path loses its
-        // recompute source). Propagate errors → the tombstone survives → next
-        // mount retries. (Legacy path can range-scan on replay, so it stays
-        // best-effort.)
-        let (lanes, unit) = s.checked().map_err(|e| anyhow!("striped unlink {ino}: {e}"))?;
-        // Stride from the PERSISTED unit_bytes: enumerating on today's
-        // MAX_EXTENT after a retune would compute the WRONG keys and leak every
-        // extent it failed to name (see `striped_extent_offsets`).
-        for off in crate::schema::striped_extent_offsets(size, unit).map_err(|e| anyhow!(e))? {
-            state
-                .kv_delete_fenced(&key::extent_key_striped(ino, off, lanes, unit), lease)
-                .await
-                .map_err(|e| anyhow!("striped unlink {ino} extent @{off}: {e}"))?;
-        }
+    // A striped inode's extents live under `[0x03][lane][ino][off]`, which no
+    // scan of `[0x03][ino]` finds: their keys are computed from the stripe, so
+    // the bound must be the furthest any copy names. The cached inode may be
+    // stale (another mount wrote the file since), the stored one may lag this
+    // session's unpublished writes: take both. Errors propagate: the caller
+    // deletes the inode only after this succeeds.
+    let stored = match state.kv_get_opt(&key::inode_key(ino)).await? {
+        Some(bytes) => Some(crate::schema::decode_inode_meta(&bytes).map_err(|e| anyhow!("inode {ino}: {e}"))?),
+        None => None, // inode already gone (crash mid-removal) — nothing to scan
+    };
+    delete_extents_named(state, ino, lease, stored.as_ref()).await
+}
+
+/// `delete_all_extents_with` given the stored inode (`None`: gone).
+async fn delete_extents_named(
+    state: &mut FsState,
+    ino: u64,
+    lease: autumn_client::WriteLease,
+    stored: Option<&crate::schema::InodeMeta>,
+) -> Result<()> {
+    let cached = state.inodes.get(&ino).map(|is| &is.meta);
+    let striped = |m: &crate::schema::InodeMeta| m.stripe.clone().map(|s| (s.keys_end(m.size), s));
+    let bound = [stored.and_then(striped), cached.and_then(striped)].into_iter().flatten().max_by_key(|(end, _)| *end);
+    if let Some((end, s)) = bound {
+        trim_striped(state, ino, &s, 0, end, lease)
+            .await
+            .map_err(|e| anyhow!("striped unlink {ino}: {e}"))?;
         invalidate(state, ino);
         return Ok(());
     }
@@ -743,6 +882,16 @@ pub async fn truncate_extents(
     old_size: u64,
 ) -> Result<()> {
     if new_size >= old_size {
+        return Ok(());
+    }
+    if let Some(stripe) = state.inodes.get(&ino).and_then(|is| is.meta.stripe.clone()) {
+        let lease = state.write_lease_for(ino);
+        trim_striped(state, ino, &stripe, new_size, stripe.keys_end(old_size), lease).await?;
+        // Nothing past the size now; the next inode put records it.
+        if let Some(s) = state.inodes.get_mut(&ino).and_then(|is| is.meta.stripe.as_mut()) {
+            s.reach = s.reach_at(new_size);
+        }
+        invalidate(state, ino);
         return Ok(());
     }
     let ext = extents_snapshot(state, ino, old_size, None).await?;
@@ -787,6 +936,18 @@ pub async fn truncate_extents(
 /// `eof - start`. Idempotent; an error leaves leftovers for the next
 /// grow to retry.
 pub async fn clean_beyond_eof(state: &mut FsState, ino: u64, eof: u64) -> Result<()> {
+    // A striped file's keys past `eof` can only lie below its reach.
+    if let Some(stripe) = state.inodes.get(&ino).and_then(|is| is.meta.stripe.clone()) {
+        if stripe.reach > eof {
+            let lease = state.write_lease_for(ino);
+            trim_striped(state, ino, &stripe, eof, stripe.reach, lease).await?;
+            invalidate(state, ino);
+            if let Some(s) = state.inodes.get_mut(&ino).and_then(|is| is.meta.stripe.as_mut()) {
+                s.reach = s.reach_at(eof);
+            }
+        }
+        return Ok(());
+    }
     // Raw starts — inference is size-relative and exactly what we must
     // NOT trust here.
     let prefix = key::extent_prefix(ino);

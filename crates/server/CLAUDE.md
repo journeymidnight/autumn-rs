@@ -574,7 +574,16 @@ changes a persisted format incompatibly is a minor-version bump, and the
 subcommand is deleted later (docs/ops.md, "Persisted formats and conversions").
 The binary is the CLI and the cluster plumbing; each conversion lives beside the
 format it produces and holds the old form itself:
-`autumn_partition_server::checkpoint_convert`, `autumn_manager::disk_convert`.
+`autumn_partition_server::checkpoint_convert`, `autumn_manager::disk_convert`,
+`autumn_fs::convert_v6`.
+
+- `fs-v6 --manager … [--credential-file F] [--dry-run] [--parallel N]`
+  (0.4.x → 0.5.0): the `fs` tree from schema 5 to 6
+  (`autumn_fs::convert_v6`; crates/fs/CLAUDE.md "Schema version stamp"), every
+  fs client stopped, the cluster up. Inode keys move to a new kind byte, so a
+  stopped run is run again; the stamp goes last. Test:
+  `crates/manager/tests/system_fs_striped.rs`
+  (`a_schema_5_tree_converts_and_an_interrupted_run_finishes`).
 
 - `disk-records --etcd … [--etcd-user/--etcd-password-file, --etcd-cacert/
   --etcd-cert/--etcd-key]` (anything before 0.4.0 → 0.4.0): every

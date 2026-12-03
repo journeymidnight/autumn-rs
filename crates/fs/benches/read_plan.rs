@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use autumn_fs::{
     meta, read,
-    schema::{InodeState, StripeLayout, MAX_EXTENT},
+    schema::{InodeState, FileStripe, StripeLayout, MAX_EXTENT},
     state::FsState,
 };
 
@@ -24,10 +24,10 @@ fn main() {
                 let mut inode = meta::new_file_meta(0o644, 0, 0);
                 inode.size = size;
                 if striped {
-                    inode.stripe = Some(StripeLayout {
-                        lanes: 24,
-                        unit_bytes: MAX_EXTENT as u32,
-                    });
+                    inode.stripe = Some(FileStripe::for_new_file(
+                        &StripeLayout { lanes: 24, unit_bytes: MAX_EXTENT as u32 },
+                        42,
+                    ));
                 }
                 state.inodes.insert(
                     42,

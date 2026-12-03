@@ -72,7 +72,7 @@ pub fn encode_dirent(dirent: &DirentValue) -> Vec<u8> {
     autumn_rpc::partition_rpc::rkyv_encode(dirent).to_vec()
 }
 
-/// Inode metadata stored in KV at key `key::inode_key` (`[0x06][meta_hash(ino)][0x01][ino BE]`).
+/// Inode metadata stored in KV at key `key::inode_key` (`[0x06][meta_hash(ino)][0x03][ino BE]`).
 #[derive(Archive, Serialize, Deserialize, Clone, Debug)]
 pub struct InodeMeta {
     /// File type + permissions (e.g. S_IFREG | 0o644).
@@ -93,14 +93,11 @@ pub struct InodeMeta {
     pub inline_data: Option<Vec<u8>>,
     /// Symlink target path. None for non-symlinks.
     pub symlink_target: Option<Vec<u8>>,
-    /// `Some` iff this file's data extents are STRIPED across
-    /// `lanes` partitions. `None` = the legacy single-partition layout
-    /// (`[0x03][ino][off]`, all extents in one partition/log_stream). A large
-    /// file (> threshold) is stamped striped at create so its extents round-robin
-    /// across lane partitions (`[0x03][lane][ino][off]`) → parallel write/read
-    /// beyond the single-stream ceiling. Immutable once set; the reader branches
-    /// on this to pick the key layout, so old files stay correct with no migration.
-    pub stripe: Option<StripeLayout>,
+    /// `Some`: the file's extents are striped over lanes (`FileStripe`),
+    /// `[0x03][lane][ino][off]`, one per `unit_bytes`. `None`: the
+    /// single-partition layout `[0x03][ino][off]`, variable-length extents.
+    /// Set at create and never changed, except `reach`.
+    pub stripe: Option<FileStripe>,
     /// Content generation: raised by every change to the file's bytes (a
     /// flushed write, a truncate, a replaced segment map). Together with the
     /// inode number it identifies one version of the content, which is what
@@ -326,10 +323,8 @@ pub fn encode_segment_page(segments: &Vec<Segment>) -> Vec<u8> {
     autumn_rpc::partition_rpc::rkyv_encode(segments).to_vec()
 }
 
-/// per-file stripe geometry. An extent at logical offset `off` lives
-/// on lane `(off / unit_bytes) % lanes`, whose wire key is `[0x03][lane][ino][off]`.
-/// Lane partitions are pre-split at `[0x03][lane]` (static, ino-independent) and
-/// placed on distinct PSs, so consecutive extents hit different PSs in parallel.
+/// The fs-wide declared stripe geometry (`[0x04]stripe_geom`), which new
+/// files and data objects take their lane count from.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StripeLayout {
     /// Number of stripe lanes = number of pre-split lane partitions. 1..=255.
@@ -352,6 +347,83 @@ impl StripeLayout {
             ));
         }
         Ok((self.lanes, self.unit_bytes))
+    }
+}
+
+/// A file's stripe. The extent at logical offset `off` (a multiple of
+/// `unit_bytes`) lives on lane `(first_lane + off / unit_bytes) % lanes`, key
+/// `[0x03][lane][ino][off]`. Lane partitions are cut at `[0x03][lane]`.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct FileStripe {
+    pub lanes: u8,
+    pub unit_bytes: u32,
+    /// The lane of the first unit: `ino % lanes` for a file created since
+    /// schema 6, so files of one unit spread over the lanes as well; 0 for a
+    /// file striped before (its keys were laid out from lane 0).
+    pub first_lane: u8,
+    /// No extent key of the file lies at or past `max(size, reach)`. The keys
+    /// are computed, never found by a scan, so this bound is how far a reclaim
+    /// deletes and a grow trims: a write that would land a key past it raises
+    /// it in the store first (`meta::raise_reach`), and a shrink keeps its old
+    /// size in it until the extents past the new size are gone. A new file
+    /// starts at one unit, so a file under a unit never raises it.
+    pub reach: u64,
+}
+
+impl FileStripe {
+    /// The stripe of a new file numbered `ino`: the declared lane count, one
+    /// `MAX_EXTENT` per unit.
+    pub fn for_new_file(declared: &StripeLayout, ino: u64) -> FileStripe {
+        let lanes = declared.lanes.max(1);
+        FileStripe { lanes, unit_bytes: MAX_EXTENT as u32, first_lane: (ino % lanes as u64) as u8, reach: MAX_EXTENT as u64 }
+    }
+
+    /// Validate the persisted fields before they feed a division: a corrupt
+    /// inode must give an error, not a panic. Every path that reads a stored
+    /// stripe goes through this.
+    pub fn checked(&self) -> Result<(u8, u32), String> {
+        if self.lanes < 1 || self.unit_bytes < 1 || self.first_lane >= self.lanes {
+            return Err(format!(
+                "invalid stripe (corrupt inode?): lanes={} unit_bytes={} first_lane={}",
+                self.lanes, self.unit_bytes, self.first_lane
+            ));
+        }
+        Ok((self.lanes, self.unit_bytes))
+    }
+
+    /// The key of the extent at `off` (a multiple of `unit_bytes`).
+    pub fn key(&self, ino: u64, off: u64) -> Vec<u8> {
+        crate::key::extent_key_striped(ino, off, self.lanes, self.unit_bytes, self.first_lane)
+    }
+
+    /// Where the unit holding `off` starts.
+    pub fn unit_start(&self, off: u64) -> u64 {
+        off / self.unit_bytes as u64 * self.unit_bytes as u64
+    }
+
+    /// Where the extent keys of a file of `size` bytes may end.
+    pub fn keys_end(&self, size: u64) -> u64 {
+        size.max(self.reach)
+    }
+
+    /// The reach to record before a key ending at `end` lands, when `end` is
+    /// past the current one: unit-aligned and at least double the current
+    /// reach (at most 1 GiB more), so a growing file raises it a logarithmic
+    /// number of times and a reclaim deletes at most about twice what exists.
+    pub fn reach_for(&self, end: u64) -> Option<u64> {
+        if end <= self.reach {
+            return None;
+        }
+        let unit = self.unit_bytes.max(1) as u64;
+        let aligned = end.div_ceil(unit).saturating_mul(unit);
+        let doubled = self.reach.saturating_add(self.reach.min(1 << 30));
+        Some(aligned.max(doubled))
+    }
+
+    /// The reach once nothing lies past `size`.
+    pub fn reach_at(&self, size: u64) -> u64 {
+        let unit = self.unit_bytes.max(1) as u64;
+        size.div_ceil(unit).saturating_mul(unit).max(unit)
     }
 }
 
@@ -508,10 +580,11 @@ pub const ROOT_INO: u64 = 1;
 /// `meta::ensure_schema_version` stamps a fresh filesystem with it and refuses
 /// to mount any other stamp. The layout it names is the one in `key` (metadata
 /// behind a hash byte) with the `InodeMeta` / `DirentValue` encodings here.
-/// Earlier versions (up to 4, released through v0.1.3) are not readable.
+/// Version 5 converts with `autumn-convert fs-v6` (`crate::convert_v6`);
+/// earlier ones are not readable.
 ///
 /// BUMP this whenever the key layout / value encoding changes incompatibly.
-pub const SCHEMA_VERSION: u64 = 5;
+pub const SCHEMA_VERSION: u64 = 6;
 
 // File type constants (from libc)
 pub const DT_REG: u8 = 8;
