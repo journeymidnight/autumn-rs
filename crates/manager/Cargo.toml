@@ -103,5 +103,9 @@ required-features = ["fuse-tests"]
 name = "fuse_meta_cache"
 required-features = ["fuse-tests"]
 
+[[test]]
+name = "fuse_write_behind"
+required-features = ["fuse-tests"]
+
 [lints]
 workspace = true

@@ -253,7 +253,7 @@ pub(crate) fn remember_stored(state: &mut FsState, ino: u64, bytes: Vec<u8>) {
 }
 
 /// After this session wrote `bytes` (decoding to `meta`) to inode `ino`.
-fn note_written(state: &mut FsState, ino: u64, meta: &InodeMeta, bytes: Vec<u8>) {
+pub(crate) fn note_written(state: &mut FsState, ino: u64, meta: &InodeMeta, bytes: Vec<u8>) {
     if meta.mode & S_IFMT == S_IFDIR {
         if let Some(d) = &state.dir_attrs {
             d.borrow_mut().put(ino, meta.clone(), bytes.clone());

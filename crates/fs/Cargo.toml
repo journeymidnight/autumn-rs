@@ -22,6 +22,8 @@ autumn-client = { path = "../client" }
 
 anyhow.workspace = true
 bytes.workspace = true
+# join_all for the concurrent inode puts of a flush_many batch.
+futures = "0.3"
 tracing = "0.1"
 rkyv = { version = "0.8", features = ["alloc"] }
 crc32c.workspace = true

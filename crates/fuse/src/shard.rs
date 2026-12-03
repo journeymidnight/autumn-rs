@@ -28,7 +28,7 @@ use futures::StreamExt;
 use autumn_fs::state::{ino_shard, FsState, Reclaim};
 use autumn_fs::write;
 
-use crate::bridge::{FsRequest, SweepWhat};
+use crate::bridge::{FsRequest, Reply, SweepWhat};
 use crate::dispatch;
 use crate::read_pool::ReadPool;
 
@@ -164,26 +164,155 @@ async fn run(
     sync_every: Duration,
 ) {
     let mut last_sync = Instant::now();
+    let mut behind = WriteBehind::default();
+    let delay = Duration::from_millis(crate::params().write_behind_delay_ms.get());
     loop {
-        let remaining = (last_sync + sync_every).saturating_duration_since(Instant::now());
+        let now = Instant::now();
+        let sync_at = last_sync + sync_every;
+        let wake = behind.since.map_or(sync_at, |t| sync_at.min(t + delay));
+        let remaining = wake.saturating_duration_since(now);
         if remaining.is_zero() {
-            periodic_sync(&mut state, &peers).await;
-            last_sync = Instant::now();
+            if behind.since.is_some_and(|t| now >= t + delay) {
+                behind.write_out(&mut state, pool.as_deref(), &peers).await;
+            }
+            if now >= sync_at {
+                behind.write_out(&mut state, pool.as_deref(), &peers).await;
+                periodic_sync(&mut state, &peers).await;
+                last_sync = Instant::now();
+            }
             continue;
         }
         match compio::time::timeout(remaining, rx.next()).await {
             Ok(Some(req)) => {
+                let Some(req) = behind.take(&mut state, req) else {
+                    if behind.full() {
+                        behind.write_out(&mut state, pool.as_deref(), &peers).await;
+                    }
+                    continue;
+                };
+                // Anything else that names a waiting file, and Destroy, sees
+                // it written first.
+                if matches!(req, FsRequest::Destroy) || request_ino(&req).is_some_and(|i| behind.holds(i)) {
+                    behind.write_out(&mut state, pool.as_deref(), &peers).await;
+                }
                 test_stall::wait(&req).await;
                 if !dispatch::handle_request_in(&mut state, req, pool.as_deref(), Some(&peers)).await {
                     return;
                 }
             }
             Ok(None) => return,
-            Err(_) => {
-                periodic_sync(&mut state, &peers).await;
-                last_sync = Instant::now();
+            Err(_) => {}
+        }
+    }
+}
+
+/// Closed files of one shard waiting to be written (`--write-behind`): their
+/// FLUSH and RELEASE are answered at once, and the shard writes them out
+/// together (`write::flush_many`), then runs each RELEASE (lease release,
+/// last-close reclaim). The write lease stays held until then, so no other
+/// writer gets the file in between; fsync, and any other request naming a
+/// waiting file, writes the batch out first.
+#[derive(Default)]
+struct WriteBehind {
+    inos: Vec<u64>,
+    releases: Vec<FsRequest>,
+    bytes: u64,
+    since: Option<Instant>,
+}
+
+impl WriteBehind {
+    fn holds(&self, ino: u64) -> bool {
+        self.inos.contains(&ino)
+    }
+
+    fn full(&self) -> bool {
+        let p = crate::params();
+        self.inos.len() >= p.write_behind_files.get() || self.bytes >= p.write_behind_bytes.get()
+    }
+
+    /// Answer `req` now and keep its work for the batch, or hand it back.
+    fn take(&mut self, state: &mut FsState, req: FsRequest) -> Option<FsRequest> {
+        if !crate::params().write_behind.get() {
+            return Some(req);
+        }
+        match req {
+            FsRequest::Flush { ino, reply } if self.holds(ino) || self.admit(state, ino) => {
+                let _ = reply.send(Ok(()));
+                None
+            }
+            FsRequest::Release { ino, flags, flush, reply } if self.holds(ino) => {
+                let _ = reply.send(Ok(()));
+                // Its answer went to the kernel already; an error is logged.
+                let reply = Reply::new(move |r: anyhow::Result<()>| {
+                    if let Err(e) = r {
+                        tracing::warn!(ino, error = %format_args!("{e:#}"), "write-behind release failed");
+                    }
+                });
+                self.releases.push(FsRequest::Release { ino, flags, flush, reply });
+                None
+            }
+            req => Some(req),
+        }
+    }
+
+    /// Queue `ino` if its close may be answered before its data is written:
+    /// buffered or dirty state, under a live write lease, with nothing in
+    /// flight and no error to report.
+    fn admit(&mut self, state: &FsState, ino: u64) -> bool {
+        let Some(is) = state.inodes.get(&ino) else { return false };
+        let pending = is.write_buf.as_ref().map_or(0, |wb| wb.len);
+        let writer = state.held_leases.borrow().get(&ino).is_some_and(|l| {
+            !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE
+        });
+        if !writer || is.flush_error.is_some() || !is.pending_flushes.is_empty() || (pending == 0 && !is.dirty) {
+            return false;
+        }
+        self.inos.push(ino);
+        self.bytes += pending as u64;
+        self.since.get_or_insert_with(Instant::now);
+        true
+    }
+
+    async fn write_out(&mut self, state: &mut FsState, pool: Option<&ReadPool>, peers: &Peers) {
+        if self.inos.is_empty() {
+            return;
+        }
+        let inos = std::mem::take(&mut self.inos);
+        let releases = std::mem::take(&mut self.releases);
+        (self.bytes, self.since) = (0, None);
+        for (ino, r) in write::flush_many(state, &inos).await {
+            if let Err(e) = r {
+                // Sticks to the inode: the next fsync reports it.
+                tracing::warn!(ino, error = %format_args!("{e:#}"), "write-behind flush failed");
             }
         }
+        for req in releases {
+            dispatch::handle_request_in(state, req, pool, Some(peers)).await;
+        }
+    }
+}
+
+/// The inode a request names, if it names one.
+fn request_ino(req: &FsRequest) -> Option<u64> {
+    use FsRequest::*;
+    match req {
+        Forget { ino, .. }
+        | GetAttr { ino, .. }
+        | SetAttr { ino, .. }
+        | Readdir { ino, .. }
+        | Link { ino, .. }
+        | Readlink { ino, .. }
+        | Open { ino, .. }
+        | Read { ino, .. }
+        | Write { ino, .. }
+        | Flush { ino, .. }
+        | Release { ino, .. }
+        | Fsync { ino, .. }
+        | LookupInode { ino, .. }
+        | Sweep { ino, .. } => Some(*ino),
+        UnlinkOwned { entry, .. } => Some(entry.ino),
+        RenameOwned { target, .. } => Some(*target),
+        _ => None,
     }
 }
 

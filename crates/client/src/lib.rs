@@ -4893,7 +4893,24 @@ impl ClusterClient {
             return items.iter().map(|_| Err(AutumnError::InvalidArgument(why.clone()))).collect();
         }
         let items: Vec<(&[u8], RegBytes)> = items.iter().map(|(k, v)| (*k, v.clone().into())).collect();
-        self.batch_put(&items, ranks, opts.expires_at(), opts.lease).await
+        let leases = vec![opts.lease; items.len()];
+        self.batch_put(&items, ranks, opts.expires_at(), &leases).await
+    }
+
+    /// `put_many` with item `i` fenced on `leases[i]`: one batch for the data
+    /// of several files, each under its own writer's lease. No TTL.
+    pub async fn put_many_leased<V: Clone + Into<RegBytes>>(
+        &self,
+        items: &[(&[u8], V)],
+        leases: &[WriteLease],
+    ) -> Vec<std::result::Result<(), AutumnError>> {
+        if items.len() != leases.len() {
+            let why = format!("{} items, {} leases", items.len(), leases.len());
+            return items.iter().map(|_| Err(AutumnError::InvalidArgument(why.clone()))).collect();
+        }
+        let ranks = vec![0; items.len()];
+        let items: Vec<(&[u8], RegBytes)> = items.iter().map(|(k, v)| (*k, v.clone().into())).collect();
+        self.batch_put(&items, &ranks, 0, leases).await
     }
 
     /// **The batched-read API that does not require caller-owned
@@ -5022,7 +5039,7 @@ impl ClusterClient {
         items: &[(&[u8], RegBytes)],
         ranks: &[u32],
         expires_at: u64,
-        lease: WriteLease,
+        leases: &[WriteLease],
     ) -> Vec<std::result::Result<(), AutumnError>> {
         let mut results: Vec<std::result::Result<(), AutumnError>> =
             (0..items.len()).map(|_| Ok(())).collect();
@@ -5091,8 +5108,8 @@ impl ClusterClient {
             let ops: Vec<partition_rpc::BatchPutOp> = group
                 .iter()
                 .map(|(i, k, v)| partition_rpc::BatchPutOp {
-                    inode_hint: lease.inode_hint,
-                    lease_epoch: lease.lease_epoch,
+                    inode_hint: leases[*i].inode_hint,
+                    lease_epoch: leases[*i].lease_epoch,
                     key: k.clone(),
                     value_len: v.len() as u32,
                     expires_at,
@@ -5126,7 +5143,7 @@ impl ClusterClient {
                     // `part_id` after the topology change).
                     let _ = self.refresh_regions().await;
                     for (idx, k, v) in group.iter() {
-                        results[*idx] = self.put_opts(k, v.clone(), expires_at, lease, ranks[*idx]).await;
+                        results[*idx] = self.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await;
                     }
                     continue;
                 }
@@ -5166,12 +5183,12 @@ impl ClusterClient {
                 group.iter().zip(resp.statuses.iter()).zip(plan)
             {
                 if resend {
-                    let resend = self.put_opts(k, v.clone(), expires_at, lease, ranks[*idx]).await;
+                    let resend = self.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await;
                     results[*idx] = resent_batch_op(*status, resend);
                 } else if *status == partition_rpc::CODE_FENCED {
                     results[*idx] = Err(AutumnError::Fenced(format!(
                         "batch_put op fenced (ino={}, epoch={})",
-                        lease.inode_hint, lease.lease_epoch
+                        leases[*idx].inode_hint, leases[*idx].lease_epoch
                     )));
                 } else if *status != 0 {
                     results[*idx] = Err(AutumnError::ServerError(format!(
@@ -5220,7 +5237,7 @@ impl ClusterClient {
             let mut out = Vec::with_capacity(positions.len());
             for pos in positions {
                 let (idx, k, v) = &bulk[pos];
-                out.push((*idx, this.put_opts(k, v.clone(), expires_at, lease, ranks[*idx]).await));
+                out.push((*idx, this.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await));
             }
             out
         });

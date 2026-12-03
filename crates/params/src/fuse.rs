@@ -44,6 +44,16 @@ crate::params! {
         prefetch_max_fronts: usize = 16, [1, 1024];
         /// A prefetched block nobody read is freed after this long.
         prefetch_idle_secs: u64 = 5, [1, 3600];
+        /// Answer a close before its data is durable: the shard writes closed
+        /// files in batches, and fsync waits. A file closed but not yet
+        /// written is lost if the daemon or host dies.
+        write_behind: bool = false;
+        /// Closed files a shard gathers before writing them out.
+        write_behind_files: usize = 64, [1, 4096];
+        /// Buffered bytes a shard gathers before writing them out.
+        write_behind_bytes: u64 = 64 * MIB, [MIB, 4096 * MIB];
+        /// Longest a closed file waits for others to join its batch.
+        write_behind_delay_ms: u64 = 2, [0, 1000];
         /// How long a directory's attributes, read or written by this mount,
         /// are answered without a read (0 = always read). Another mount's change
         /// to a directory shows this much later at most.

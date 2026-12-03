@@ -636,6 +636,161 @@ pub async fn flush_inode(state: &mut FsState, ino: u64, report: FlushReport) -> 
     Ok(())
 }
 
+/// One inode's part of a `flush_many` batch: its buffered bytes as new extents.
+struct Planned {
+    ino: u64,
+    lease: autumn_client::WriteLease,
+    /// `(key, start, bytes)` per extent.
+    chunks: Vec<(Vec<u8>, u64, bytes::Bytes)>,
+}
+
+/// `flush_inode` (BestEffort) for several inodes at once, for a caller that
+/// gathered closes (`--write-behind`). Files whose buffered bytes only append
+/// past every known extent — a new file's whole content — go together: their
+/// data in one `put_many_leased`, each extent fenced on its own file's write
+/// lease, then their inode puts concurrently, each compared against the bytes
+/// this session last saw. Anything else (an unknown extent map, a segmented or
+/// striped file, a flush already in flight, a sticky error, a lost compare)
+/// takes `flush_inode` on its own. One result per inode, in `inos` order;
+/// failures stick to the inode as `flush_inode`'s do.
+pub async fn flush_many(state: &mut FsState, inos: &[u64]) -> Vec<(u64, Result<()>)> {
+    let mut planned = Vec::new();
+    let mut alone = Vec::new();
+    for &ino in inos {
+        match plan_append(state, ino) {
+            Some(p) => planned.push(p),
+            None => alone.push(ino),
+        }
+    }
+
+    // Data, one batch.
+    let mut keys = Vec::new();
+    let mut values = Vec::new();
+    let mut leases = Vec::new();
+    for p in &planned {
+        for (k, _, v) in &p.chunks {
+            keys.push(k.clone());
+            values.push(v.clone());
+            leases.push(p.lease);
+        }
+    }
+    let items: Vec<(&[u8], bytes::Bytes)> = keys.iter().map(|k| k.as_slice()).zip(values).collect();
+    let mut put = state.client.put_many_leased(&items, &leases).await.into_iter();
+    let mut landed = Vec::new();
+    let mut out: Vec<(u64, Result<()>)> = Vec::new();
+    for p in planned {
+        let mut failed = None;
+        let mut ext_updates = Vec::new();
+        for (_, start, v) in &p.chunks {
+            match put.next().expect("one result per item") {
+                Ok(()) if failed.is_none() => ext_updates.push((*start, v.len() as u32)),
+                Ok(()) => {}
+                Err(e) => {
+                    failed.get_or_insert(anyhow::Error::new(e).context("KV put"));
+                }
+            }
+        }
+        if let Some(is) = state.inodes.get_mut(&p.ino) {
+            if let Some(ext) = is.extents.as_mut() {
+                for (start, len) in ext_updates {
+                    extent::upsert(ext, start, len);
+                }
+            }
+        }
+        match failed {
+            Some(e) => out.push((p.ino, Err(settle_refused_flush(state, p.ino, e)))),
+            None => landed.push(p.ino),
+        }
+    }
+
+    // Inode puts, concurrently, on the bytes this session last saw.
+    let client = state.client.clone();
+    let mut tries = Vec::new();
+    let mut unguessed = Vec::new();
+    for ino in landed {
+        let Some(is) = state.inodes.get(&ino).filter(|is| is.dirty) else {
+            out.push((ino, Ok(())));
+            continue;
+        };
+        let decoded = state
+            .stored_inodes
+            .remove(&ino)
+            .and_then(|g| crate::schema::decode_inode_meta(&g).ok().map(|m| (g, m)));
+        let Some((guess, current)) = decoded else {
+            unguessed.push(ino);
+            continue;
+        };
+        let mut next = is.meta.clone();
+        next.nlink = current.nlink;
+        if (current.ctime_secs, current.ctime_nsecs) > (next.ctime_secs, next.ctime_nsecs) {
+            (next.ctime_secs, next.ctime_nsecs) = (current.ctime_secs, current.ctime_nsecs);
+        }
+        let bytes = crate::schema::encode_inode_meta(&next);
+        tries.push((ino, guess, next, bytes, state.write_lease_for(ino)));
+    }
+    let results = futures::future::join_all(tries.iter().map(|(ino, guess, _, bytes, lease)| {
+        let k = crate::key::inode_key(*ino);
+        let value = bytes::Bytes::copy_from_slice(bytes);
+        let client = client.clone();
+        let (guess, lease) = (guess.clone(), *lease);
+        async move { client.compare_put(&k, Some(&guess), Some(value), autumn_client::WriteOptions::fenced(lease)).await }
+    }))
+    .await;
+    for ((ino, _, next, bytes, _), r) in tries.into_iter().zip(results) {
+        match r {
+            Ok(true) => {
+                if let Some(is) = state.inodes.get_mut(&ino) {
+                    is.meta = next.clone();
+                    is.dirty = false;
+                    is.write_epoch = 0;
+                }
+                state.dirty_inodes.remove(&ino);
+                crate::meta::note_written(state, ino, &next, bytes);
+                out.push((ino, Ok(())));
+            }
+            // Lost, or not known to have landed: the put that reads settles it.
+            _ => unguessed.push(ino),
+        }
+    }
+    for ino in unguessed.into_iter().chain(alone) {
+        out.push((ino, flush_inode(state, ino, FlushReport::BestEffort).await));
+    }
+    out.sort_by_key(|(ino, _)| inos.iter().position(|i| i == ino));
+    out
+}
+
+/// Take `ino`'s buffered bytes as new extents if they only append past every
+/// known extent (`write_region`'s append path with nothing to read or clean).
+fn plan_append(state: &mut FsState, ino: u64) -> Option<Planned> {
+    let lease = state.write_lease_for(ino);
+    let is = state.inodes.get_mut(&ino)?;
+    if is.flush_error.is_some() || !is.pending_flushes.is_empty() || is.meta.segments.is_some() || is.meta.stripe.is_some() {
+        return None;
+    }
+    let ext = is.extents.as_ref()?;
+    let size = is.meta.size;
+    let Some(wb) = is.write_buf.as_mut().filter(|wb| wb.len > 0) else {
+        // Nothing buffered: only the meta, which the inode put carries.
+        return Some(Planned { ino, lease, chunks: Vec::new() });
+    };
+    let offset = wb.offset as u64;
+    let end_of_known = ext.iter().map(|&(s, l)| s + l as u64).max().unwrap_or(0);
+    if offset < end_of_known || offset > size || ext.iter().any(|&(s, _)| s >= size) {
+        return None;
+    }
+    let data = bytes::Bytes::copy_from_slice(&wb.buf[..wb.len]);
+    wb.len = 0;
+    let mut chunks = Vec::new();
+    let mut at = 0;
+    while at < data.len() {
+        let n = (data.len() - at).min(MAX_EXTENT);
+        let start = offset + at as u64;
+        chunks.push((crate::key::extent_key(ino, start), start, data.slice(at..at + n)));
+        at += n;
+    }
+    Some(Planned { ino, lease, chunks })
+}
+
 /// A put of this inode's unpublished state failed. The failure sticks to the
 /// inode until a `FlushReport::ToApplication` flush reports it (the write that
 /// made the state returned long ago; while it stands, flushes return it instead

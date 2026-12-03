@@ -287,6 +287,12 @@ bulk decisions go through `bulk_worthwhile`. No `concurrency` arg — internal d
   partition (keys and `value_len`s in ctrl, the values as their own iovecs in the
   raw tail — `Bytes::clone` is a refcount bump, so no value byte is copied on the
   way to `writev`). Result `i` matches `items[i]`.
+- `put_many_leased(items, leases) → Vec<Result<()>>` — `put_many` with item `i`
+  fenced on `leases[i]` (no TTL): one batch for the data of several files, each
+  under its own writer's lease (the mount's write-behind). The wire always
+  carried a lease per op (`BatchPutOp.inode_hint` / `lease_epoch`) and the PS
+  checks each; `batch_put` now takes one lease per item, and `put_many` passes
+  its single lease for all.
 - `get_many(keys: &[&[u8]]) → Vec<Result<Option<Vec<u8>>>>` — **simpler batched read.**
   SDK allocates a `Vec<u8>` per value; one `MSG_BATCH_GET` per partition
   (`batch_get_part`), whose reply carries every value in the frame's raw tail with
@@ -343,7 +349,7 @@ bulk decisions go through `bulk_worthwhile`. No `concurrency` arg — internal d
   (not `Err`).
 
 **Internal-only (`pub(crate)`):** `batch_put` / `batch_delete` — the server-batched RPC layer for writes,
-reached through `put_many`. Kept `pub(crate)` so unit tests + the delegation layer share
+reached through `put_many` / `put_many_leased`. Kept `pub(crate)` so unit tests + the delegation layer share
 one implementation; callers should not invoke directly.
 
 ## Batch fan-out primitive — `fan_out` / `fan_out_collect`

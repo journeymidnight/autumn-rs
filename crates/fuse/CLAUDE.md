@@ -188,6 +188,36 @@ KV/租约入口逐个打点）后砍掉的几步，每条都不改持久化语�
 消融整份写回 → 红）、`fuse_shard_forwarding.rs`
 （UNLINK 回复时数据仍在、随后回收，消融内联回收 → 红）。
 
+### write-behind（`--write-behind`，默认关）
+
+close 不等持久化：分片对符合条件的 FLUSH（本挂载持写租约且有写 fd、有缓冲或脏状态、没有在途的
+流水线 flush、没有待报的错误）立即回复，把 inode 放进本分片的写回队列（`shard.rs::WriteBehind`）；
+随后的 RELEASE 也立即回复，排在批后执行。写租约一直持到落盘，别的写者拿不到这个文件。批在这些时候
+写出：满 `--write-behind-files`（64）个文件或 `--write-behind-bytes`（64 MiB）、第一个文件等满
+`--write-behind-delay-ms`（2 ms）、有按 inode 指向队列里文件的请求（读、再打开、fsync、从别的分片转来
+的 unlink/rename……都先写出；在归属分片上直接执行的 unlink 不必：租约还在，它进 `unlinked_open`，回收排在
+被推迟的 RELEASE 里、写出之后）、周期 sync、Destroy（数据和 RELEASE 一起，租约随之释放）。写出走 `write::flush_many`：只追加在
+已知 extent 之后的文件（新文件的全部内容）数据合成一次 `put_many_leased`——每个条目带**各自文件的**
+租约围栏（线上 `BatchPutOp` 本来就有 `inode_hint`/`lease_epoch`，只是 SDK 以前整批一个），被撤销的
+那个文件单独被拒，同批其他文件照常落盘；inode CAS 用上次看到的字节一波并发，输了的再走 `flush_inode`；
+其余（分段/条带文件、extent 未知、要读改写）逐个 `flush_inode`。失败照常粘在 inode 上，下次 fsync 报。
+代价：已 close 未写出的文件在守护进程或主机崩溃时丢失；写错误由下一次 fsync 或这个文件的下一次 close
+报出（出过错的文件不再进队列，close 走同步 FLUSH）；排队期间写租约被撤销（强制抢占的 5 s 宽限、分片卡住
+超过宽限）时数据被围栏拒绝而丢弃；写出前别的挂载打开可能读到旧内容，以写方式打开拿到 EBUSY。
+已知代价（推断，未测）：一批的 RELEASE 在写出后逐个执行，每个一次 manager 往返，期间同分片的其他请求排在
+后面；实测单写者的批通常只有一个文件。
+
+实测（本机，同一集群交替）：单进程 `cp -a` 600×260 KB，关 475 / 488 / 485 → 开 541 / 565 / 552 files/s；
+8 写者 799 / 761 → 893 / 906；32 写者 1042 / 1044 → 1071 / 1038（不变）。收益小的原因（strace 每文件）：
+close 1.48 → 0.03 ms，但下一个文件的 CREATE 0.38 → 1.39 ms——后端的写一样多，只是从 close 挪到了下一个
+文件的 inode / 目录项写上：PS 每个分区的日志一次提交一批，后来的写排在前一批后面。单进程写者是批里通常
+只有一个文件（文件分散在 16 个分片上，每片 2 ms 内只来一个）。多写者时撞上同一道单挂载上限（约 1050
+files/s；四个挂载能到约 1700，原因还没定位）。
+
+守卫：`crates/manager/tests/fuse_write_behind.rs`（close 回复时数据还没写、随后写出，消融不延迟 → 红；
+fsync 回复时已持久；Destroy 写出队列并执行 RELEASE，消融 Destroy 不先写出 → 租约冲突红；同批每个文件
+各自围栏，消融整批一个租约 → 另一文件被拒红）。
+
 ## 挂载侧的操作路径
 
 ### 读 I/O 线程池（`read_pool.rs`，`--read-io-threads`，默认 4）
@@ -620,7 +650,8 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 （内核 `attr_timeout` / `entry_timeout`，30 s；`negative_timeout` 5 s 不可调）、
 `--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
 到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性
-缓存，0 = 每次读，见「每个小文件的串行往返」）、
+缓存，0 = 每次读，见「每个小文件的串行往返」）、`--write-behind`（关）及其 `-files` / `-bytes` /
+`-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、
 `--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。

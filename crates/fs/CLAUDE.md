@@ -118,6 +118,13 @@ are unchanged unless they set them):
   writes of one directory noted out of order leave the older for one TTL.
 - A deferred SETATTR shares the fate of unflushed data: a flush refused by the
   fence (the lease was revoked) drops both.
+- `write::flush_many(state, inos)`: `flush_inode` (BestEffort) for several
+  inodes at once, for the mount's write-behind. Files whose buffered bytes only
+  append past every known extent go together — data in one
+  `ClusterClient::put_many_leased` (each item fenced on its own file's lease),
+  inode puts concurrently on the bytes last seen; the rest, and any lost
+  compare, take `flush_inode` alone. One result per inode; failures stick as
+  `flush_inode`'s do.
 - `extent::remove_unreachable_inode` hands the removal to `reclaim_later` when
   the state has one (the mount: a `Sweep` on the inode's owner shard; S3 already
   had one); the tombstone it wrote first is what a lost hand-off replays from.

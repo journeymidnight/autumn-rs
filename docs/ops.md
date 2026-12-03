@@ -1506,6 +1506,21 @@ bytes; and a directory's attributes are answered from this mount's cache for
 directory shows up to that much later. An unlink answers before the file's data
 is removed; the removal follows within a moment.
 
+`--write-behind true` answers a close before the file's data is durable; each
+shard writes closed files out in batches within `--write-behind-delay-ms` (2),
+and fsync still waits. A closed file not yet written out is lost if the daemon
+or its host dies, a write error shows at the file's next fsync or close, and another mount
+opening the file in between may read the old content or get EBUSY for a write.
+Off by default; for bulk loads that sync at the end. Locally it made one `cp -a`
+of 600 small files about 15% faster and eight writers likewise, and nothing at
+32 writers, where one mount meets its ~1050 files/s limit either way.
+
+```bash
+cargo test -p autumn-manager --features fuse-tests --test fuse_write_behind
+#   → closes_answer_first_and_the_batch_lands_after ... ok
+#   → each_file_in_a_batch_is_fenced_on_its_own_lease ... ok
+```
+
 Every request is still answered within `--reply-timeout-secs` (EIO after it).
 In-process guard (one inode's request held, another inode's must answer; the
 same with one shard is the control and must wait):
