@@ -1135,12 +1135,16 @@ do_start() {
         wait_ps_ready 120
         # Nothing is registered by default; a dev cluster serves fs and kvc
         # (docs/ops.md "Enabling fs / kvc"). AUTUMN_NAMESPACES="" registers none.
+        # fs is presplit like a deployment's (AUTUMN_FS_PARTS, default 6): in one
+        # partition every file's metadata and data share one log, and small-file
+        # numbers measured on it are that partition's.
         local _ns _rule _bench_done=0
         local _bp="${AUTUMN_BOOTSTRAP_PRESPLIT:-}"; local _bparts="${_bp%%:*}"
         [[ "$_bparts" =~ ^[0-9]+$ ]] && (( _bparts > 1 )) || _bparts=1
         for _ns in ${AUTUMN_NAMESPACES-fs kvc}; do
             _rule=()
             [[ "$_ns" == kvc ]] && _rule=(--parts 16)
+            [[ "$_ns" == fs ]] && _rule=(--parts "${AUTUMN_FS_PARTS:-6}")
             [[ "$_ns" == bench ]] && { _rule=(--parts "$_bparts"); _bench_done=1; }
             "$AO" --cluster-secret-file "$CLUSTER_SECRET_FILE" --manager "$MANAGER_ADDR" --transport "$TRANSPORT" \
                 namespace-create --name "$_ns" "${_rule[@]}" || die "namespace-create $_ns failed"

@@ -195,8 +195,10 @@ $AO info                               # partitions starting fs/, kvc/, kvc/1 â€
   data makes children that share its log extents, and each re-reads every
   shared extent before GC frees it: one 314 GB fs partition cut seven ways kept
   GC busy for hours.
-- `cluster.sh` creates `fs` and `kvc` (`--parts 16`) on its first start;
+- `cluster.sh` creates `fs` (`--parts 6`, `AUTUMN_FS_PARTS=N` to change) and
+  `kvc` (`--parts 16`) on its first start;
   `AUTUMN_NAMESPACES="fs kvc bench"` picks the list, `AUTUMN_NAMESPACES=""` none.
+  Small-file numbers from an `fs` in one partition measure that partition's log.
   `AUTUMN_BOOTSTRAP_PRESPLIT=N` creates `bench` in N partitions (listed or not).
 - A cluster from an earlier release keeps the namespace rows it had (`fs`,
   `kvc`, `mem` were registered automatically then); `namespace-delete --name mem`
