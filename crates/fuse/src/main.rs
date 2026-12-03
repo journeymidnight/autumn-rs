@@ -181,6 +181,12 @@ fn main() -> Result<()> {
                     }
                 };
                 state.direct_read = p.direct_read.get();
+                let dir_ttl = p.dir_attr_ttl_ms.get();
+                if dir_ttl > 0 {
+                    state.dir_attrs = Some(std::rc::Rc::new(std::cell::RefCell::new(
+                        autumn_fs::state::DirAttrs::new(Duration::from_millis(dir_ttl)),
+                    )));
+                }
                 // Only the mount: every non-write request goes through
                 // `dispatch::handle_request`, which drains an in-flight flush
                 // before the handler runs. Nothing else has that funnel.

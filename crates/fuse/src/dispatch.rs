@@ -492,42 +492,18 @@ pub async fn handle_request_in(
                 if let Some(s) = size {
                     write::truncate(state, ino, s).await?;
                 }
-                let mut meta = get_inode(state, ino).await?;
-                if let Some(m) = mode {
-                    meta.mode = (meta.mode & S_IFMT) | (m & 0o7777);
-                }
-                if let Some(u) = uid {
-                    meta.uid = u;
-                }
-                if let Some(g) = gid {
-                    meta.gid = g;
-                }
-                // Resolve a SetAttr time (explicit timestamp or "now") into
-                // the meta's secs/nsecs pair — identical for atime and mtime.
-                fn apply_time(t: fuser::TimeOrNow, secs: &mut i64, nsecs: &mut u32) {
-                    match t {
-                        fuser::TimeOrNow::SpecificTime(st) => {
-                            let d = st.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-                            *secs = d.as_secs() as i64;
-                            *nsecs = d.subsec_nanos();
-                        }
-                        fuser::TimeOrNow::Now => {
-                            let (s, ns) = now_ts();
-                            *secs = s;
-                            *nsecs = ns;
-                        }
+                // Resolve a SetAttr time (explicit timestamp or "now").
+                let time = |t: fuser::TimeOrNow| match t {
+                    fuser::TimeOrNow::SpecificTime(st) => {
+                        let d = st.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+                        (d.as_secs() as i64, d.subsec_nanos())
                     }
-                }
-                if let Some(t) = atime {
-                    apply_time(t, &mut meta.atime_secs, &mut meta.atime_nsecs);
-                }
-                if let Some(t) = mtime {
-                    apply_time(t, &mut meta.mtime_secs, &mut meta.mtime_nsecs);
-                }
-                let (s, ns) = now_ts();
-                meta.ctime_secs = s;
-                meta.ctime_nsecs = ns;
-                let meta = put_inode(state, ino, &meta).await?;
+                    fuser::TimeOrNow::Now => now_ts(),
+                };
+                let change = AttrChange { mode, uid, gid, atime: atime.map(time), mtime: mtime.map(time) };
+                // A size change may hold a lease only for this request
+                // (`transient`), so its other edits are written now.
+                let meta = set_attr(state, ino, &change, size.is_none()).await?;
                 Ok(inode_to_attr(ino, &meta))
             }
             .await;
@@ -613,26 +589,35 @@ pub async fn handle_request_in(
             reply,
         } => {
             let result = async {
-                // M2: the file-create KV steps live in the shared
-                // core (`dir::create`) so the fuse mount and the PyO3
-                // `autumn.Fs` binding never drift. Open semantics — lease
-                // acquire + the runtime `InodeState` cache + the `FileAttr`
-                // reply — stay here at the FUSE reply boundary.
-                let (ino, meta) = dir::create(state, parent, &name, mode).await?;
-                // Create produces a
-                // writable fd just like Open. AcquireLease BEFORE
-                // publishing the inode cache so a concurrent Open
-                // from another mount can't get a writer-lease on
-                // the same inode. Brand-new inode → no contention
-                // is possible at the manager (new ino), but the
-                // bookkeeping keeps held_leases consistent so the
-                // matching Release fires ReleaseLease and other
-                // mounts can then take over.
+                // The file-create KV steps live in the shared core
+                // (`dir::create_at`); the lease, the `InodeState` cache and
+                // the reply stay at the FUSE boundary. Create produces a
+                // writable fd like Open, so it takes the write lease — beside
+                // the create, not after it: the lease is an etcd write at the
+                // manager, the create two PS writes, and nothing orders them
+                // (a fresh inode, nobody else can ask for it). The name may
+                // still publish before the grant, as it always did.
+                let ino = alloc_inode(state).await?;
                 let req_mode = lease_mode_for_open(flags);
                 use lease::AcquireResult;
                 let cluster = state.client.clone();
                 let id = state.client_id.clone();
-                let acquired_version = match lease::acquire(&cluster, &id, ino, req_mode).await {
+                let (created, acquired) = futures::join!(
+                    dir::create_at(state, parent, &name, mode, ino),
+                    lease::acquire(&cluster, &id, ino, req_mode)
+                );
+                let meta = match created {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        if let Ok(AcquireResult::Granted(_)) = acquired {
+                            if let Err(re) = lease::release(&cluster, &id, ino).await {
+                                tracing::warn!(ino, error = %re, "create failed; releasing its lease failed, TTL revoke is the backstop");
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
+                let acquired_version = match acquired {
                     Ok(AcquireResult::Granted(info)) => {
                         let mut slot = FuseLease {
                             writer_refs: 0,
@@ -682,7 +667,8 @@ pub async fn handle_request_in(
                         flush_error: None,
                         dirty: false,
                         open_count: 1,
-                        extents: None,
+                        // A new file has no data yet: its first flush need not look.
+                        extents: Some(Vec::new()),
                         cached_version: acquired_version,
                     },
                 );

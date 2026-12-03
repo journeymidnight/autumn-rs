@@ -184,6 +184,10 @@ pub async fn get_inode(state: &mut FsState, ino: u64) -> Result<InodeMeta> {
     if cache_trusted(state, ino) {
         return Ok(state.inodes[&ino].meta.clone());
     }
+    // Only directories enter this cache.
+    if let Some(a) = state.dir_attrs.as_ref().and_then(|d| d.borrow().get(ino)) {
+        return Ok(a.meta);
+    }
     let marked = state.meta_invalidated.borrow_mut().remove(&ino);
     let fresh = match fetch_inode(state, ino).await {
         Ok(m) => m,
@@ -216,11 +220,46 @@ pub(crate) fn cache_trusted(state: &FsState, ino: u64) -> bool {
         || (held.is_some() && !state.meta_invalidated.borrow().contains(&ino))
 }
 
-/// Read inode metadata from KV, ignoring and not touching the cache.
+/// Read inode metadata from KV, past the inode cache. Notes the bytes read
+/// (`stored_inodes`, and `dir_attrs` for a directory).
 pub async fn fetch_inode(state: &mut FsState, ino: u64) -> Result<InodeMeta> {
+    let read_at = std::time::Instant::now();
     let value = state.kv_get(&key::inode_key(ino)).await?;
-    schema::decode_inode_meta(&value)
-        .map_err(|e| anyhow!("decode InodeMeta for ino {}: {}", ino, e))
+    let meta = schema::decode_inode_meta(&value)
+        .map_err(|e| anyhow!("decode InodeMeta for ino {}: {}", ino, e))?;
+    if meta.mode & S_IFMT == S_IFDIR {
+        if let Some(d) = &state.dir_attrs {
+            d.borrow_mut().put_read_at(ino, meta.clone(), value.clone(), read_at);
+        }
+    }
+    remember_stored(state, ino, value);
+    Ok(meta)
+}
+
+/// Note `bytes` as what inode `ino`'s key holds (`FsState::stored_inodes`).
+/// The baseline pays off within moments (a create's flush, a lookup's
+/// unlink), so the table is small, and a large value (inline data) is left out.
+pub(crate) fn remember_stored(state: &mut FsState, ino: u64, bytes: Vec<u8>) {
+    const CAP: usize = 4096;
+    const MAX_BYTES: usize = 1024;
+    if bytes.len() > MAX_BYTES {
+        state.stored_inodes.remove(&ino);
+        return;
+    }
+    if state.stored_inodes.len() >= CAP {
+        state.stored_inodes.clear();
+    }
+    state.stored_inodes.insert(ino, bytes);
+}
+
+/// After this session wrote `bytes` (decoding to `meta`) to inode `ino`.
+fn note_written(state: &mut FsState, ino: u64, meta: &InodeMeta, bytes: Vec<u8>) {
+    if meta.mode & S_IFMT == S_IFDIR {
+        if let Some(d) = &state.dir_attrs {
+            d.borrow_mut().put(ino, meta.clone(), bytes.clone());
+        }
+    }
+    remember_stored(state, ino, bytes);
 }
 
 /// Re-read inode metadata from KV, BYPASSING the cache, and refresh the cached
@@ -290,11 +329,28 @@ pub async fn get_inode_uncached(state: &mut FsState, ino: u64) -> Result<(InodeM
 /// named. An inode that is gone stays gone (ENOENT). Fenced like any write
 /// under a held WRITE lease. Returns the inode as written.
 pub async fn put_inode(state: &mut FsState, ino: u64, meta: &InodeMeta) -> Result<InodeMeta> {
+    let r = put_inode_inner(state, ino, meta).await;
+    if r.is_err() {
+        // A try may have landed unseen.
+        forget_dir_attrs(state, ino);
+    }
+    r
+}
+
+async fn put_inode_inner(state: &mut FsState, ino: u64, meta: &InodeMeta) -> Result<InodeMeta> {
     let k = key::inode_key(ino);
     let lease = state.write_lease_for(ino);
+    // The first try compares against the bytes this session last saw, if it
+    // has them; a change made elsewhere since fails it, and the next reads.
+    let mut guess = state.stored_inodes.remove(&ino);
     for _ in 0..16 {
-        let Some(stored) = state.kv_get_opt(&k).await? else {
-            return Err(anyhow!("ENOENT: inode {ino} is gone"));
+        let guessed = guess.is_some();
+        let stored = match guess.take() {
+            Some(b) => b,
+            None => match state.kv_get_opt(&k).await? {
+                Some(b) => b,
+                None => return Err(anyhow!("ENOENT: inode {ino} is gone")),
+            },
         };
         let current = schema::decode_inode_meta(&stored).map_err(|e| anyhow!("inode {ino}: {e}"))?;
         let mut next = meta.clone();
@@ -308,7 +364,9 @@ pub async fn put_inode(state: &mut FsState, ino: u64, meta: &InodeMeta) -> Resul
         // An attempt whose outcome is unknown is settled by reading again:
         // these bytes read back means it landed, and an attempt still in
         // flight expected bytes that are then gone.
-        let written = bytes == stored
+        // Equal to bytes just read: nothing to write. A guess may be stale,
+        // so it is always compared.
+        let written = (!guessed && bytes == stored)
             || match state.client.compare_put(&k, Some(&stored), Some(bytes::Bytes::copy_from_slice(&bytes)), WriteOptions::fenced(lease)).await {
                 Ok(w) => w,
                 Err(autumn_client::AutumnError::OutcomeUnknown(_)) => false,
@@ -318,17 +376,159 @@ pub async fn put_inode(state: &mut FsState, ino: u64, meta: &InodeMeta) -> Resul
             if let Some(is) = state.inodes.get_mut(&ino) {
                 is.meta = next.clone();
             }
+            note_written(state, ino, &next, bytes);
             return Ok(next);
         }
     }
     Err(anyhow!("EBUSY: inode {ino} kept changing"))
 }
 
+/// What a SETATTR changes besides the size. Times are `(secs, nsecs)`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttrChange {
+    pub mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub atime: Option<(i64, u32)>,
+    pub mtime: Option<(i64, u32)>,
+}
+
+impl AttrChange {
+    fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.uid.is_none() && self.gid.is_none() && self.atime.is_none() && self.mtime.is_none()
+    }
+
+    fn apply(&self, m: &mut InodeMeta) {
+        if let Some(mode) = self.mode {
+            m.mode = (m.mode & S_IFMT) | (mode & 0o7777);
+        }
+        if let Some(uid) = self.uid {
+            m.uid = uid;
+        }
+        if let Some(gid) = self.gid {
+            m.gid = gid;
+        }
+        if let Some((s, ns)) = self.atime {
+            (m.atime_secs, m.atime_nsecs) = (s, ns);
+        }
+        if let Some((s, ns)) = self.mtime {
+            (m.mtime_secs, m.mtime_nsecs) = (s, ns);
+        }
+        (m.ctime_secs, m.ctime_nsecs) = now_ts();
+    }
+}
+
+/// Apply `change` to inode `ino`; the inode as changed.
+///
+/// While this session has the file open for writing (a live WRITE lease, a
+/// write fd) and `may_defer`, the change goes into the cached meta and out
+/// with the next flush — the close or an fsync, which is when a local
+/// filesystem makes it durable too — instead of a read and a compare-and-set
+/// of its own: `cp -a` sets times and mode on every file it writes. Other
+/// sessions see it at the close, as they see the bytes; nobody else can
+/// write the file meanwhile. Otherwise it is written now.
+pub async fn set_attr(state: &mut FsState, ino: u64, change: &AttrChange, may_defer: bool) -> Result<InodeMeta> {
+    let writing = state.held_leases.borrow().get(&ino).is_some_and(|l| {
+        !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE
+    });
+    if may_defer && writing && state.inodes.contains_key(&ino) {
+        let epoch = state.write_lease_for(ino).lease_epoch;
+        let is = state.inodes.get_mut(&ino).expect("checked above");
+        change.apply(&mut is.meta);
+        is.write_epoch = is.write_epoch.max(epoch);
+        is.dirty = true;
+        let meta = is.meta.clone();
+        state.dirty_inodes.insert(ino);
+        return Ok(meta);
+    }
+    if change.is_empty() {
+        // A size-only SETATTR: the truncate wrote everything.
+        return get_inode(state, ino).await;
+    }
+    apply_attr_now(state, ino, change).await
+}
+
+/// Write `change` onto the inode as stored now, by compare-and-set. The
+/// change is a delta, so it lands on the stored attributes rather than on a
+/// copy this session read earlier — a directory's comes from a cache up to a
+/// TTL old, and writing it back whole would undo another mount's chmod. A
+/// dirty cached meta (ahead of the store) takes the change too, so its next
+/// flush does not undo it; any other takes the stored result.
+async fn apply_attr_now(state: &mut FsState, ino: u64, change: &AttrChange) -> Result<InodeMeta> {
+    let r = apply_attr_now_inner(state, ino, change).await;
+    if r.is_err() {
+        // A try may have landed unseen.
+        forget_dir_attrs(state, ino);
+    }
+    r
+}
+
+async fn apply_attr_now_inner(state: &mut FsState, ino: u64, change: &AttrChange) -> Result<InodeMeta> {
+    let k = key::inode_key(ino);
+    let lease = state.write_lease_for(ino);
+    let mut guess = state.stored_inodes.remove(&ino);
+    for _ in 0..16 {
+        let stored = match guess.take() {
+            Some(b) => b,
+            None => match state.kv_get_opt(&k).await? {
+                Some(b) => b,
+                None => return Err(anyhow!("ENOENT: inode {ino} is gone")),
+            },
+        };
+        let mut next = schema::decode_inode_meta(&stored).map_err(|e| anyhow!("inode {ino}: {e}"))?;
+        let stored_ctime = (next.ctime_secs, next.ctime_nsecs);
+        change.apply(&mut next);
+        // Never older than the stored ctime (clocks of clients differ).
+        if stored_ctime > (next.ctime_secs, next.ctime_nsecs) {
+            (next.ctime_secs, next.ctime_nsecs) = stored_ctime;
+        }
+        let bytes = schema::encode_inode_meta(&next);
+        // The change is absolute values and a fresh ctime: one that landed
+        // unseen is applied again harmlessly by the next try.
+        let landed = match state.client.compare_put(&k, Some(&stored), Some(bytes::Bytes::copy_from_slice(&bytes)), WriteOptions::fenced(lease)).await {
+            Ok(w) => w,
+            Err(autumn_client::AutumnError::OutcomeUnknown(_)) => false,
+            Err(e) => return Err(anyhow::Error::new(e).context("KV put")),
+        };
+        if !landed {
+            continue;
+        }
+        // The cached meta is ahead of the store only while dirty (every
+        // unpublished change sets it); otherwise the store is the authority.
+        let vouched = state.inodes.get(&ino).is_some_and(|is| is.dirty);
+        if let Some(is) = state.inodes.get_mut(&ino) {
+            if vouched {
+                change.apply(&mut is.meta);
+                (is.meta.ctime_secs, is.meta.ctime_nsecs) = (next.ctime_secs, next.ctime_nsecs);
+                is.meta.nlink = next.nlink;
+            } else {
+                if (is.meta.size, is.meta.generation) != (next.size, next.generation) {
+                    is.extents = None;
+                }
+                is.meta = next.clone();
+            }
+        }
+        note_written(state, ino, &next, bytes);
+        return Ok(state.inodes.get(&ino).filter(|_| vouched).map(|is| is.meta.clone()).unwrap_or(next));
+    }
+    Err(anyhow!("EBUSY: inode {ino} kept changing"))
+}
+
+/// Drop `ino` from the directory-attribute cache: a write to it may have
+/// landed unseen.
+fn forget_dir_attrs(state: &mut FsState, ino: u64) {
+    if let Some(d) = &state.dir_attrs {
+        d.borrow_mut().forget(ino);
+    }
+}
+
 /// Writes the metadata of an inode nobody else can name yet (just
 /// allocated, or the root on a fresh volume).
 pub async fn put_new_inode(state: &mut FsState, ino: u64, meta: &InodeMeta) -> Result<()> {
     let lease = state.write_lease_for(ino);
-    state.kv_put_fenced(&key::inode_key(ino), &schema::encode_inode_meta(meta), lease).await?;
+    let bytes = schema::encode_inode_meta(meta);
+    state.kv_put_fenced(&key::inode_key(ino), &bytes, lease).await?;
+    note_written(state, ino, meta, bytes);
     if let Some(is) = state.inodes.get_mut(&ino) {
         is.meta = meta.clone();
     }
@@ -351,6 +551,8 @@ pub async fn change_links(state: &mut FsState, ino: u64, delta: i32) -> Result<I
     // already overwritten by another writer: applying the change again could
     // count a link down twice and reclaim a named file, so that is reported,
     // a count left high rather than low.
+    // No guessed baseline here: settling an unknown outcome needs bytes that
+    // were current when sent, or a count may be taken down twice.
     let mut sent: Vec<(Vec<u8>, InodeMeta)> = Vec::new();
     let mut unknown_expected: Option<Vec<u8>> = None;
     for _ in 0..16 {
@@ -385,6 +587,7 @@ pub async fn change_links(state: &mut FsState, ino: u64, delta: i32) -> Result<I
         match lost_reply_for_test(result).await {
             Ok(true) => {
                 note_links(state, ino, &m);
+                remember_stored(state, ino, value);
                 return Ok(m);
             }
             Ok(false) => {}

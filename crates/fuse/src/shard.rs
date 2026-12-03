@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures::StreamExt;
 
-use autumn_fs::state::{ino_shard, FsState};
+use autumn_fs::state::{ino_shard, FsState, Reclaim};
 use autumn_fs::write;
 
 use crate::bridge::{FsRequest, SweepWhat};
@@ -113,7 +113,17 @@ impl Shards {
             .into_iter()
             .enumerate()
             .map(|(me, rx)| {
-                let state = base.shard(me as u64, shards);
+                let mut state = base.shard(me as u64, shards);
+                // An unlinked inode's data is removed after the UNLINK is
+                // answered, on its owner (which is this shard: UNLINK runs there).
+                let to = txs.clone();
+                state.reclaim_later = Some(Box::new(move |r| match r {
+                    Reclaim::Inode(ino) => {
+                        forward(&to[ino_shard(ino, shards) as usize], FsRequest::Sweep { ino, what: SweepWhat::UnlinkTombstone })
+                    }
+                    // Only S3 multipart makes these; the mount never does.
+                    Reclaim::Upload(id) => tracing::warn!(id, "an upload reclaim on a mount; nothing here runs it"),
+                }));
                 let peers = Peers { me: me as u64, txs: txs.clone() };
                 compio::runtime::spawn(run(state, rx, pool.clone(), peers, sync_every))
             })

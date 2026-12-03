@@ -145,6 +145,49 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
 归属分片回收（消融：在分片 0 内联回收 → 红）；改名后按名字 LOOKUP、打开状态下 UNLINK（最后一次
 close 回收）、RENAME 覆盖别片拥有的文件。`bridge.rs::reply_tests` 钉 `Reply` 的一次性语义。
 
+### 每个小文件的串行往返
+
+单进程写小文件的速度 = 1 / 每个文件串行往返的总延迟，分片帮不上。逐次调用实测（本机，客户端
+KV/租约入口逐个打点）后砍掉的几步，每条都不改持久化语义：
+- **SETATTR 随 close 落盘**（`meta::set_attr`）：本挂载开着写 fd（持写租约、未撤销）且不改
+  size 时，utimens / chmod / chown 只改缓存 meta、标脏、记写租约 epoch，由下一次 flush（close
+  的 FLUSH 或 fsync）一起写；`cp -a` 每个文件省一读一写。改 size 的 SETATTR 不延迟（`O_TRUNC` 的
+  那次可能只持本请求的临时租约）；没有写 fd 时立即写，且把这次的改动（增量）套在 CAS 循环里读到的
+  **存储值**上，而不是先读出的副本上——目录的副本来自最长一个 TTL 前的缓存，整份写回会把别的挂载
+  刚做的 chmod 改回去（评审发现，`a_directory_chown_keeps_another_mount_s_chmod` 在旧写法上红）。
+  别的挂载在 close 后看到，与字节同。
+- **CREATE 的写租约与建文件并行**（`dir::create_at` 由调用方先 `alloc_inode`，`futures::join!`
+  建 inode + 公开名字 与 acquire）：租约是 manager 一次 etcd 写，与两次 PS 写互不依赖（新 inode
+  没人能问）。名字仍可能早于租约公开，与以前相同。创建失败而租约已批 → 释放。
+- **新文件的 extent 表已知为空**：Create 时 `extents: Some(vec![])`，第一次 flush 不再 range 扫。
+- **CAS 基准用上次看到的字节**（`FsState::stored_inodes`，每片最多 4096 条、单条 ≤1 KiB，满了清空）：
+  `put_inode` 第一次 compare-and-set 不先读；别处改过则 CAS 失败、照旧读了再试。过期的猜测**不走**
+  "与存储字节相同就不写"的捷径——那会把别的挂载的改动当成已一致、吞掉本次的写（`fuse_meta_cache.rs`
+  消融即红）。`change_links` **不用**猜测：它结算"结果未知"要靠发送时是当前值的字节，猜测过期时会把
+  该重试的情形判成错误（评审发现），而那里保护的是"链接数别减两次"。
+- **目录属性短 TTL 缓存**（`--dir-attr-ttl-ms`，默认 1000，跨分片共享）：目录没有租约，以前每个
+  GETATTR 都读 KV，而内核每次在目录里 CREATE 后都会再问一次父目录。本挂载对目录的每次写（`cas_dir`、
+  `put_inode`——目录的 chmod/chown/utimens，评审发现漏了它：权限检查按旧值走 30 s）成功后都更新缓存，
+  立即可见；读回的值只在缓存里没有比这次读更晚的条目时才放进去（跨分片并发时旧读不盖新写）。别的挂载
+  的改动最多晚一个 TTL（内核本身也缓存 30 s）。目录 mtime 的"每秒最多一次"因此按挂载算，且直接看缓存。
+  `cas_dir` 用缓存字节作基准输了**再读一次重试**：输给猜测不说明有更晚的改动落地，而 `touch_dir_mtime`
+  只试一次（评审发现：否则 mtime 这一秒的更新直接丢）。
+- **UNLINK 先回复、后回收数据**：名字删掉、链接数减掉、墓碑写下即回复；回收（三次 EXCLUSIVE 租约、
+  删 extent / inode / 墓碑）经 `FsState::reclaim_later` 作为 `Sweep` 排到归属分片上。墓碑本来就是
+  这件事崩溃后的重放依据，所以没有新的丢失窗口；只是空间晚一点回收。覆盖式 RENAME 同理。回收与前台
+  请求排同一个分片队列：大批 `rm -r` 之后紧跟着落到这些分片上的请求会排在回收后面。
+- 延迟的属性与未落盘的数据同命运：写租约在 flush 前被撤销，flush 被围栏拒绝时一起丢掉（应用在 close /
+  fsync 拿到 EIO）。
+
+实测（本机 loopback、3 EN，PS 计数器，每文件）：`cp -a` 4.0 读 → 1.2 读（写 5 → 5，客户端实际 4 次
+写：inode、目录项、数据、inode CAS）；`rm` 5 读 → 2 读（`change_links` 恢复先读之前测的，现在多 1 次）；单进程 `cp -a` 600 个文件交替三轮 365 / 331 /
+273 → 424 / 417 / 407 files/s，`rm -r` 739 / 574 / 457 → 970 / 659 / 531。守卫：
+`fuse_setattr_deferred.rs`（消融：不延迟 → 红；创建失败不还租约 → 红）、`fuse_meta_cache.rs`
+（自己的改动立即可见，消融 `cas_dir` 不更新缓存 → 红；目录 chmod 立即可见，消融 `put_inode` 不更新缓存
+→ 红；过期缓存下 mtime 仍前移，消融不重试 → 红；过期基准，消融捷径 → 红；chown 不改回别人的 chmod，
+消融整份写回 → 红）、`fuse_shard_forwarding.rs`
+（UNLINK 回复时数据仍在、随后回收，消融内联回收 → 红）。
+
 ## 挂载侧的操作路径
 
 ### 读 I/O 线程池（`read_pool.rs`，`--read-io-threads`，默认 4）
@@ -297,9 +340,9 @@ await 期间到来的新事件会重新标记，不会被随后的清除抹掉�
 truncate（`write::truncate_held`）也用这个判定：`open(O_TRUNC)` 的 SETATTR 先于 OPEN、没有 lease，
 从旧缓存大小算起就把 `echo x > f` 当成空操作，留下别的挂载写的尾巴。普通 write 不重读：FUSE 写一定持写
 lease；不持 lease 的写只有测试和 Python 裸接口。重读后 size 与 generation 都没变就保留 extent map。
-代价（都只在没持 lease 时，与从未打开过的文件相同）：GETATTR / LOOKUP / 不改 size 的 SETATTR 各多一次
-KV get（频率受内核 30 s attr/entry TTL 限制）；OPEN 多一次（存在性检查重读，随后 acquire 后再读一次）；
-改 size 的 SETATTR 多两次（truncate 一次、随后 SETATTR 自己的 `get_inode` 一次）；丢失一次轮询后
+代价（都只在没持 lease 时，与从未打开过的文件相同）：GETATTR / LOOKUP 各多一次 KV get（频率受内核
+30 s attr/entry TTL 限制）；OPEN 多一次（存在性检查重读，随后 acquire 后再读一次）；改 size 的 SETATTR
+多一次（truncate 的；其余属性套在存储值上，见「每个小文件的串行往返」）；丢失一次轮询后
 开着的 fd 没有 lease，每次 READ 多一次，直到重开。B 关闭后 30 s TTL 内 A 的内核仍可能用自己缓存的
 旧属性，这是 TTL 本身的语义。
 
@@ -576,7 +619,8 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 `-max-fronts` / `-idle-secs`（4 MiB / 64 MiB / 2 MiB / 3 MiB / 16 / 5 s）、`--attr-ttl-secs`
 （内核 `attr_timeout` / `entry_timeout`，30 s；`negative_timeout` 5 s 不可调）、
 `--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
-到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、
+到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性
+缓存，0 = 每次读，见「每个小文件的串行往返」）、
 `--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。

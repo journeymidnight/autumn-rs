@@ -95,5 +95,13 @@ required-features = ["fuse-tests"]
 name = "fuse_shard_forwarding"
 required-features = ["fuse-tests"]
 
+[[test]]
+name = "fuse_setattr_deferred"
+required-features = ["fuse-tests"]
+
+[[test]]
+name = "fuse_meta_cache"
+required-features = ["fuse-tests"]
+
 [lints]
 workspace = true

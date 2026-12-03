@@ -82,6 +82,46 @@ resolve on one shard and finish on the inode's owner, `dir::lookup` is split int
 count), and `dir::unlink_read` starts from an entry already read. A state that is not a
 shard (`shard_of: None`: Python, S3, tools) behaves as before.
 
+**Fewer round trips per file** (all opt-in by the state's fields, so Python and S3
+are unchanged unless they set them):
+- `meta::set_attr(state, ino, change, may_defer)`: with a write fd open here (a
+  live WRITE lease, `writer_refs > 0`) and `may_defer`, the change goes into the
+  cached meta, marked dirty under the lease epoch, and out with the next
+  `flush_inode`. Otherwise the change (`AttrChange`, a delta) is applied to the
+  inode as stored, inside the compare-and-set loop, not to a copy read earlier:
+  a directory's copy comes from `dir_attrs`, up to a TTL old, and writing it back
+  whole undid another mount's chmod (review finding; `fuse_meta_cache.rs`
+  `a_directory_chown_keeps_another_mount_s_chmod`, red on the copy path). A cached
+  meta that is dirty (ahead of the store) takes the change too, so its flush
+  keeps it; a clean one takes the stored result. A size-only SETATTR writes
+  nothing more after its truncate.
+  (A flush of a file open for writing still writes its cached attributes whole —
+  a chmod another mount makes meanwhile is undone at the close, as before.)
+- `dir::create_at(state, parent, name, mode, ino)`: `create` with a caller-
+  allocated inode, so the caller can take its lease while the inode is written.
+- `FsState::stored_inodes`: the bytes this session last wrote or read of an
+  inode (4096 entries, none over 1 KiB), the first compare-and-set baseline of
+  `put_inode` (no read first). A guess: a change made elsewhere fails it and the
+  next try reads. A guessed baseline never takes `put_inode`'s "same bytes,
+  nothing to write" shortcut — stale, that would take another session's change
+  for this one. `change_links` always reads: settling an unknown outcome needs
+  bytes that were current when sent, or a count can be taken down twice.
+- `FsState::dir_attrs` (`state::DirAttrs`, a TTL): directory attributes read or
+  written by this session, answered by `get_inode` and used as `cas_dir`'s
+  baseline; `touch_dir_mtime` skips a directory whose cached mtime is already
+  this second. Updated by every write of a directory (`cas_dir`, `put_inode`,
+  `put_new_inode`); a read is kept only if nothing newer arrived during it;
+  forgotten on a lost swap, on rmdir and when a write's outcome stays unknown.
+  A swap lost to a guessed baseline is tried once more on bytes read then. Known
+  gaps: a read that started before a `forget` can put the old entry back for one
+  TTL (an fd on a removed directory stats as live meanwhile), and two shards'
+  writes of one directory noted out of order leave the older for one TTL.
+- A deferred SETATTR shares the fate of unflushed data: a flush refused by the
+  fence (the lease was revoked) drops both.
+- `extent::remove_unreachable_inode` hands the removal to `reclaim_later` when
+  the state has one (the mount: a `Sweep` on the inode's owner shard; S3 already
+  had one); the tombstone it wrote first is what a lost hand-off replays from.
+
 ## KV key encoding
 
 All file system data lives in one KV namespace; the first key byte distinguishes the type.
@@ -234,7 +274,8 @@ Embedding one in the other would make hard links impossible (several names shari
 | `readdir(ino)` | paginated Range(prefix=`dirent_prefix(ino)`) + one batched get per page |
 | `getattr(ino)` | 1× Get inode |
 | `mkdir`/`create(parent, name)` | 1× Put inode + 1× CAS dirent (create-only) + 1× Get parent + 1× CAS parent (create: at most once a second per directory); the parent's Get moves before the publish the first time this session meets that directory (`check_parent`) |
-| `link`, `unlink` (file count) | 1× Get + 1× CAS inode (`change_links`); whole-inode writes (flush, truncate, setattr) also Get + CAS (one more round trip per dirty flush than the old put; an unknown outcome is settled by re-reading) |
+| `link`, `unlink` (file count) | 1× Get + 1× CAS inode (`change_links`); whole-inode writes (flush, truncate) CAS against the bytes this session last saw, else Get + CAS (an unknown outcome is settled by re-reading) |
+| `setattr` (no size change) | with a write fd open here: nothing until the next flush; else 1× CAS of the change applied to the stored bytes (Get first when this session has none) |
 | `unlink(parent, name)` | 1× Get dirent + 1× CAS delete dirent + tombstone + N× Delete extent + 1× Delete inode + 1× Get + 1× CAS parent |
 | `rename(old, new)` | 3× Get dirent (+1 Range per check if the new name is a dir) + 1× CAS delete old + 1× CAS new + Get + CAS of each parent inode |
 | `read(ino, off, size)` | 1× Get per overlapping extent (sub-range, batched and concurrent) |
@@ -473,8 +514,9 @@ overwrite the sub-range, write back). Then `InodeMeta.size` is updated.
   component; S3's `bucket_dir` and `publish::ensure_dirs` use it to judge directories
   without reading the inode: ensure_dirs on a 4-level existing path 13.1K → 27.2K/s.
 - **Parent directory inode** nlink and mtime are CAS'd against the bytes read (`cas_dir`): those that change nlink (mkdir,
-  rmdir, rename) re-read and retry on conflict, up to 16 times without sleeping (`update_dir`); those that change only mtime (create,
-  unlink, link) try once and accept a loss — the winning change started later; if the directory mtime is already within the current
+  rmdir, rename) re-read and retry on conflict until they land, backing off 100 µs → 1 ms (`update_dir`); those that change only mtime (create,
+  unlink, link) try once on bytes read and accept a loss — the winning change started later (a mount's cached guess that loses is
+  retried once on bytes read then, see "Fewer round trips per file"); if the directory mtime is already within the current
   whole second it is not written (a deliberate trade-off: directory times have 1-second precision, like file systems with 1-second timestamps: a change that
   falls in a new second always advances mtime/ctime; a stored mtime in another second — including the future — is written, so between clients with
   unsynchronized clocks it degrades to writing every time, slower but not wrong). When the parent was written every time, the
@@ -486,7 +528,7 @@ overwrite the sub-range, write back). Then `InodeMeta.size` is updated.
 - **An inode's link count is changed only by `meta::change_links`** (CAS on the stored bytes, also advancing ctime):
   link +1, unlink / rename over a file / link rollback −1; the one that brings the count to 0 does the reclaim; adding a link is refused (ENOENT) when the count
   is already 0 or the inode no longer exists. retire's last name is also CAS'd to 0 first before the
-  tombstone is written. Whole-inode writes (`meta::put_inode`: write flush, truncate, setattr) keep the stored
+  tombstone is written. Whole-inode writes (`meta::put_inode`: write flush, truncate) keep the stored
   nlink and CAS against the bytes read; if the inode no longer exists they return ENOENT and do not write it back; new inodes use
   `put_new_inode`. An unknown conditional-write outcome (`OutcomeUnknown`, e.g. a timeout during a PS leader change) is not an error; it is settled by re-reading:
   reading back its own bytes counts as success (`change_links` writes a new ctime every time, so the value is unique); reading back the bytes it

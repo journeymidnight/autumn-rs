@@ -478,6 +478,29 @@ async fn check_parent(state: &mut FsState, dir: u64) -> Result<Option<Vec<u8>>> 
 /// `read` if given, else the bytes read now. `Ok(false)`: another change
 /// landed in between.
 async fn cas_dir(state: &mut FsState, dir: u64, read: Option<Vec<u8>>, change: &impl Fn(&mut InodeMeta)) -> Result<bool> {
+    // Without bytes from the caller, those this mount last saw, if recent: a
+    // guess. Losing to one says nothing about a change landing after this one
+    // started, so it is tried once more on bytes read now.
+    let cached = match read {
+        Some(_) => None,
+        None => state.dir_attrs.as_ref().and_then(|d| d.borrow().get(dir)).map(|a| a.raw),
+    };
+    if let Some(guess) = cached {
+        if cas_dir_once(state, dir, Some(guess), true, change).await? {
+            return Ok(true);
+        }
+        return cas_dir_once(state, dir, None, false, change).await;
+    }
+    cas_dir_once(state, dir, read, false, change).await
+}
+
+async fn cas_dir_once(
+    state: &mut FsState,
+    dir: u64,
+    read: Option<Vec<u8>>,
+    guessed: bool,
+    change: &impl Fn(&mut InodeMeta),
+) -> Result<bool> {
     let k = key::inode_key(dir);
     let old = match read {
         Some(b) => b,
@@ -486,18 +509,29 @@ async fn cas_dir(state: &mut FsState, dir: u64, read: Option<Vec<u8>>, change: &
     let mut meta = schema::decode_inode_meta(&old).map_err(|e| anyhow!("inode {dir}: {e}"))?;
     change(&mut meta);
     let new = schema::encode_inode_meta(&meta);
-    if new == old {
+    if new == old && !guessed {
         return Ok(true);
     }
-    let swapped = state
-        .client
-        .compare_put(&k, Some(&old), Some(bytes::Bytes::copy_from_slice(&new)), WriteOptions::default())
-        .await
-        .map_err(|e| anyhow!("KV compare_put: {e}"))?;
+    let swapped = match state.client.compare_put(&k, Some(&old), Some(bytes::Bytes::copy_from_slice(&new)), WriteOptions::default()).await {
+        Ok(s) => s,
+        Err(e) => {
+            // It may have landed unseen.
+            if let Some(d) = &state.dir_attrs {
+                d.borrow_mut().forget(dir);
+            }
+            return Err(anyhow!("KV compare_put: {e}"));
+        }
+    };
     if swapped {
+        if let Some(d) = &state.dir_attrs {
+            d.borrow_mut().put(dir, meta.clone(), new.clone());
+        }
+        crate::meta::remember_stored(state, dir, new);
         if let Some(is) = state.inodes.get_mut(&dir) {
             is.meta = meta;
         }
+    } else if let Some(d) = &state.dir_attrs {
+        d.borrow_mut().forget(dir);
     }
     Ok(swapped)
 }
@@ -540,10 +574,14 @@ fn jitter(n: u64) -> u64 {
 /// does not put a write of it — a compare-and-set on its one busy key — on
 /// every create. Directory times thus have one-second resolution, as on a
 /// filesystem with 1 s timestamps: a change in a later second always moves
-/// them. One try: losing the race is fine, the change that won landed after
-/// this one started; so is comparing against `read`, read before it.
+/// them. One try on bytes read (a cached guess that loses is retried on bytes
+/// read then, inside `cas_dir`): losing that race is fine, the change that won
+/// landed after this one started; so is comparing against `read`, read before it.
 async fn touch_dir_mtime(state: &mut FsState, dir: u64, read: Option<Vec<u8>>) {
     let (s, ns) = now_ts();
+    if state.dir_attrs.as_ref().and_then(|d| d.borrow().mtime_secs(dir)) == Some(s) {
+        return;
+    }
     let r = cas_dir(state, dir, read, &|m: &mut InodeMeta| {
         if m.mtime_secs != s {
             m.mtime_secs = s;
@@ -581,10 +619,22 @@ async fn create_child(
     meta: InodeMeta,
     file_type: u8,
 ) -> Result<u64> {
+    let ino = alloc_inode(state).await?;
+    create_child_at(state, parent, name, meta, file_type, ino).await?;
+    Ok(ino)
+}
+
+async fn create_child_at(
+    state: &mut FsState,
+    parent: u64,
+    name: &OsStr,
+    meta: InodeMeta,
+    file_type: u8,
+    ino: u64,
+) -> Result<()> {
     // No existence check first: the create-only publish decides, and the
     // kernel looked the name up before asking.
     let dk = key::dirent_key(parent, name.as_encoded_bytes());
-    let ino = alloc_inode(state).await?;
     put_new_inode(state, ino, &meta).await?;
     let dv = schema::encode_dirent(&DirentValue { child_inode: ino, file_type });
     let created = state
@@ -596,7 +646,7 @@ async fn create_child(
         state.kv_delete(&key::inode_key(ino)).await?;
         return Err(anyhow!("EEXIST"));
     }
-    Ok(ino)
+    Ok(())
 }
 
 /// Create a directory. Returns `(ino, meta)` — the FUSE layer converts to
@@ -636,12 +686,19 @@ pub async fn create(
     name: &OsStr,
     mode: u32,
 ) -> Result<(u64, InodeMeta)> {
+    let ino = alloc_inode(state).await?;
+    Ok((ino, create_at(state, parent, name, mode, ino).await?))
+}
+
+/// `create` as inode `ino`, which the caller allocated (`meta::alloc_inode`)
+/// so it can take the inode's lease while the inode is written.
+pub async fn create_at(state: &mut FsState, parent: u64, name: &OsStr, mode: u32, ino: u64) -> Result<InodeMeta> {
     let meta = new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
     let read = check_parent(state, parent).await?;
-    let ino = create_child(state, parent, name, meta.clone(), DT_REG).await?;
+    create_child_at(state, parent, name, meta.clone(), DT_REG, ino).await?;
     touch_dir_mtime(state, parent, read).await;
     *state.lookup_count.entry(ino).or_insert(0) += 1;
-    Ok((ino, meta))
+    Ok(meta)
 }
 
 /// Longest symbolic link target (Linux's PATH_MAX, counting its NUL).
@@ -698,6 +755,9 @@ pub async fn rmdir(state: &mut FsState, parent: u64, name: &OsStr) -> Result<()>
     let dirent = removed.ok_or_else(|| anyhow!("EBUSY: the name kept changing"))?;
     state.inodes.remove(&dirent.child_inode);
     state.known_dirs.remove(&dirent.child_inode);
+    if let Some(d) = &state.dir_attrs {
+        d.borrow_mut().forget(dirent.child_inode);
+    }
     // After the commit point (the name is gone): a failure leaks the inode.
     if let Err(e) = state.kv_delete(&key::inode_key(dirent.child_inode)).await {
         tracing::warn!(ino = dirent.child_inode, error = %e, "removed directory's inode not deleted");
@@ -977,6 +1037,9 @@ async fn finish_rename(
             // Checked empty; nothing else names it now.
             state.inodes.remove(&t.child_inode);
             state.known_dirs.remove(&t.child_inode);
+            if let Some(d) = &state.dir_attrs {
+                d.borrow_mut().forget(t.child_inode);
+            }
             if let Err(e) = state.kv_delete(&key::inode_key(t.child_inode)).await {
                 tracing::warn!(ino = t.child_inode, error = %e, "replaced directory's inode not deleted");
             }

@@ -10,6 +10,8 @@
 //!   UNLINK of an open file (reclaimed at its last close, on the owner), and
 //!   RENAME over a file. Each must wait while the owner is held — finishing on
 //!   the shard that resolved the name answers at once.
+//! - An UNLINK answers before its data is reclaimed; the reclaim follows on
+//!   the owner.
 //!
 //! One test, run in order: the held inode is one process-wide failpoint.
 
@@ -138,6 +140,15 @@ async fn waits<T>(rx: &std::sync::mpsc::Receiver<T>) -> bool {
     rx.try_recv().is_err()
 }
 
+/// Wait up to 10 s for `k` to be gone.
+async fn gone(probe: &mut FsState, k: &[u8], what: &str) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while exists(probe, k).await {
+        assert!(Instant::now() < until, "{what}");
+        compio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn exists(probe: &mut FsState, k: &[u8]) -> bool {
     probe.kv_get_opt(k).await.expect("probe read").is_some()
 }
@@ -238,7 +249,21 @@ async fn names_resolved_elsewhere_finish_on_the_owner() {
     assert!(waited, "the RENAME over V finished on the shard that resolved the name");
     wait(rx).await.expect("rename reply").expect("rename");
     assert_eq!(lookup(&shards, &target).await.expect("lookup target"), b);
-    assert!(!exists(&mut probe, &key::inode_key(v)).await, "the replaced file was not reclaimed");
+    gone(&mut probe, &key::inode_key(v), "the replaced file was not reclaimed").await;
+
+    // An UNLINK is answered before its data goes: the reclaim queues behind
+    // the inode's next request, held here.
+    let c = create(&shards, "c").await;
+    release(&shards, c).await;
+    let (reply, rx) = bridge::reply_channel();
+    shards.send(FsRequest::Unlink { parent: ROOT_INO, name: "c".into(), reply });
+    hold(&shards, c);
+    wait(rx).await.expect("unlink reply").expect("unlink");
+    compio::time::sleep(Duration::from_millis(300)).await;
+    let kept = exists(&mut probe, &key::inode_key(c)).await;
+    let_go();
+    assert!(kept, "the UNLINK removed the data before answering");
+    gone(&mut probe, &key::inode_key(c), "the unlinked file was not reclaimed").await;
 
     shards.send(FsRequest::Destroy);
     shards.join().await;

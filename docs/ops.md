@@ -1497,6 +1497,15 @@ for j in $(seq 16); do mkdir -p $MP/w$j; ( for i in $(seq 100); do cp $SRC/f$i $
 echo "$(( 1600 * 1000000000 / ($(date +%s%N) - s) )) files/s"
 ```
 
+One process writing small files is bounded by each file's serial round trips
+instead. Two behaviours trade a little visibility for fewer of them: a
+`chmod`/`utimens`/`chown` of a file this mount has open for writing is written
+with the close (or an fsync), so another mount sees it at the close, like the
+bytes; and a directory's attributes are answered from this mount's cache for
+`--dir-attr-ttl-ms` (1000; 0 = always read), so another mount's change to a
+directory shows up to that much later. An unlink answers before the file's data
+is removed; the removal follows within a moment.
+
 Every request is still answered within `--reply-timeout-secs` (EIO after it).
 In-process guard (one inode's request held, another inode's must answer; the
 same with one shard is the control and must wait):
@@ -1504,10 +1513,18 @@ same with one shard is the control and must wait):
 ```bash
 cargo test -p autumn-manager --features fuse-tests --test fuse_shard_concurrency --test fuse_shard_forwarding
 #   → a_held_request_holds_up_only_its_own_shard ... ok
-#   → a_sweep_reclaims_an_inode_behind_its_owner_s_requests ... ok
-#     (a sweep that reclaims on the sweeping shard: "the sweep reclaimed X on shard 0 while
-#      X's owner was in the middle of a request")
-#   → names_resolved_on_another_shard_finish_on_the_owner ... ok
+#   → an_inode_s_part_runs_on_its_owner ... ok
+#     (sweeps, a name resolved on another shard, and an UNLINK's reclaim run on the
+#      inode's owner; a sweep reclaiming on shard 0 fails with "the sweep reclaimed X on
+#      shard 0 while X's owner was in the middle of a request")
+cargo test -p autumn-manager --features fuse-tests --test fuse_setattr_deferred --test fuse_meta_cache
+#   → setattr_under_an_open_write_fd_goes_out_with_the_close ... ok
+#   → a_create_that_loses_the_name_gives_its_lease_back ... ok
+#   → directory_attributes_show_this_mount_s_changes_at_once_and_others_within_the_ttl ... ok
+#   → a_directory_chmod_shows_on_this_mount_at_once ... ok
+#   → a_directory_changed_elsewhere_still_takes_this_mount_s_mtime ... ok
+#   → a_directory_chown_keeps_another_mount_s_chmod ... ok
+#   → a_stale_baseline_does_not_swallow_a_change ... ok
 ```
 
 If a previous daemon died it can leave a stale mount (`ls` reports "Transport

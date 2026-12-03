@@ -44,6 +44,10 @@ crate::params! {
         prefetch_max_fronts: usize = 16, [1, 1024];
         /// A prefetched block nobody read is freed after this long.
         prefetch_idle_secs: u64 = 5, [1, 3600];
+        /// How long a directory's attributes, read or written by this mount,
+        /// are answered without a read (0 = always read). Another mount's change
+        /// to a directory shows this much later at most.
+        dir_attr_ttl_ms: u64 = 1000, [0, 60_000];
         /// Kernel attr/entry cache TTL.
         attr_ttl_secs: u64 = 30, [0, 86_400];
         /// Background requests (readahead READs) the kernel keeps in flight; the

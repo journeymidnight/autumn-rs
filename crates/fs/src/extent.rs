@@ -506,8 +506,14 @@ async fn flush_appends(
 /// tombstone — extents, the inode key, then the tombstone itself. Used
 /// by unlink and rename-over-existing once the last dirent is gone, and
 /// replayed by `sweep_unlink_tombstones` after a crash. Idempotent.
+///
+/// The removal goes to the state's background reclaimer when it has one
+/// (`FsState::reclaim_later`): the name is gone and the tombstone written,
+/// so the caller is done; the removal is a dozen round trips nobody waits for.
 pub async fn remove_unreachable_inode(state: &mut FsState, ino: u64) -> Result<()> {
-    if tombstone_unreachable(state, ino, autumn_client::WriteLease::ANON).await? {
+    if tombstone_unreachable(state, ino, autumn_client::WriteLease::ANON).await?
+        && !state.defer_reclaim(crate::state::Reclaim::Inode(ino))
+    {
         reclaim_unreachable(state, ino).await?;
     }
     Ok(())

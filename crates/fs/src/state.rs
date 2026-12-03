@@ -214,6 +214,19 @@ pub struct FsState {
     /// different ones.
     pub unlinked_open: Rc<RefCell<HashSet<u64>>>,
 
+    /// The stored bytes of inodes as this session last wrote or read them:
+    /// the compare-and-set baseline of the next change, saving its read. Only
+    /// a guess — a change made elsewhere fails the compare, which then reads.
+    /// Cleared when large.
+    pub stored_inodes: HashMap<u64, Vec<u8>>,
+
+    /// Directory attributes recently read or written by this mount, answered
+    /// without a read while younger than the cache's TTL. Directories hold no
+    /// lease, so without it every GETATTR of one reads KV — and the kernel
+    /// asks after each create in it. `None`: every read goes to KV. Shared by
+    /// a mount's shards.
+    pub dir_attrs: Option<Rc<RefCell<DirAttrs>>>,
+
     /// `Some((shards, me))` when this state is one of a mount's `shards`
     /// (`FsState::shard`): it owns the inodes `ino_shard` maps to `me`, and
     /// `meta::alloc_inode` hands out only those.
@@ -236,6 +249,59 @@ pub struct FsState {
     /// and the reclaimer — its own state, its own client identity — deletes
     /// the bytes without holding anyone's lock. `None` reclaims inline.
     pub reclaim_later: Option<Box<dyn Fn(Reclaim)>>,
+}
+
+/// See `FsState::dir_attrs`.
+pub struct DirAttrs {
+    ttl: std::time::Duration,
+    entries: HashMap<u64, DirAttr>,
+}
+
+/// A directory's attributes and their stored bytes, as of `at`.
+#[derive(Clone)]
+pub struct DirAttr {
+    pub meta: crate::schema::InodeMeta,
+    pub raw: Vec<u8>,
+    at: std::time::Instant,
+}
+
+impl DirAttrs {
+    const CAP: usize = 1 << 16;
+
+    pub fn new(ttl: std::time::Duration) -> Self {
+        Self { ttl, entries: HashMap::new() }
+    }
+
+    /// The cached attributes of `dir`, if younger than the TTL.
+    pub fn get(&self, dir: u64) -> Option<DirAttr> {
+        self.entries.get(&dir).filter(|a| a.at.elapsed() < self.ttl).cloned()
+    }
+
+    /// The cached mtime (seconds) of `dir`, if younger than the TTL.
+    pub fn mtime_secs(&self, dir: u64) -> Option<i64> {
+        self.entries.get(&dir).filter(|a| a.at.elapsed() < self.ttl).map(|a| a.meta.mtime_secs)
+    }
+
+    /// Note `dir` as written or read now.
+    pub fn put(&mut self, dir: u64, meta: crate::schema::InodeMeta, raw: Vec<u8>) {
+        self.put_read_at(dir, meta, raw, std::time::Instant::now());
+    }
+
+    /// Note `dir` as read by a read that started at `read_at`, unless an entry
+    /// noted after that is already here: it may hold a change the read missed.
+    pub fn put_read_at(&mut self, dir: u64, meta: crate::schema::InodeMeta, raw: Vec<u8>, read_at: std::time::Instant) {
+        if self.entries.get(&dir).is_some_and(|a| a.at > read_at) {
+            return;
+        }
+        if self.entries.len() >= Self::CAP {
+            self.entries.clear();
+        }
+        self.entries.insert(dir, DirAttr { meta, raw, at: read_at });
+    }
+
+    pub fn forget(&mut self, dir: u64) {
+        self.entries.remove(&dir);
+    }
 }
 
 /// The shard of `shards` that owns inode `ino` (`FsState::shard`).
@@ -338,6 +404,8 @@ impl FsState {
             segment_pages: crate::segment::PageCache::new(),
             stripe_geom: None,
             unlinked_open: Rc::new(RefCell::new(HashSet::new())),
+            stored_inodes: HashMap::new(),
+            dir_attrs: None,
             shard_of: None,
             session: None,
             segment_garbage: HashSet::new(),
@@ -359,6 +427,7 @@ impl FsState {
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
             meta_invalidated: self.meta_invalidated.clone(),
             unlinked_open: self.unlinked_open.clone(),
+            dir_attrs: self.dir_attrs.clone(),
             direct_read: self.direct_read,
             pipelined_writes: self.pipelined_writes,
             shard_of: Some((shards, me)),
