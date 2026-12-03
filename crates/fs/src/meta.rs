@@ -433,12 +433,31 @@ fn note_links(state: &mut FsState, ino: u64, m: &InodeMeta) {
 /// pre-M0 non-CAS read-modify-write on the `[0x04]next_inode` fs KV key,
 /// which handed out duplicate batches under concurrent allocators (two
 /// mounts, or a mount + the Python `autumn.Fs` client).
+///
+/// A shard of a mount (`FsState::shard_of`) takes only the inodes it owns,
+/// one in every `shards` of a batch `shards` times as large.
 pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
-    if state.next_inode < state.inode_batch_end {
+    let shard_of = state.shard_of;
+    let owned = |ino: u64| match shard_of {
+        Some((shards, me)) => crate::state::ino_shard(ino, shards) == me,
+        None => true,
+    };
+    while state.next_inode < state.inode_batch_end {
         let ino = state.next_inode;
         state.next_inode += 1;
+        if owned(ino) {
+            return Ok(ino);
+        }
+    }
+    let ino = refill_inodes(state).await?;
+    if owned(ino) {
         return Ok(ino);
     }
+    Box::pin(alloc_inode(state)).await
+}
+
+async fn refill_inodes(state: &mut FsState) -> Result<u64> {
+    let batch = (inode_alloc_batch() * state.shard_of.map_or(1, |(shards, _)| shards)).min(u32::MAX as u64);
     // Batch refill. The legacy KV counter is passed as the migration FLOOR:
     // a pre-M0 filesystem stored its cursor there, so the manager's grant
     // never re-issues an inode below it. Missing/short key → no floor.
@@ -456,7 +475,7 @@ pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
     // counter, never rewinds it.
     let base = state
         .client
-        .alloc_inodes(inode_alloc_batch() as u32, floor)
+        .alloc_inodes(batch as u32, floor)
         .await
         .context("alloc_inodes from manager")?;
     // Best-effort: keep the legacy KV cursor roughly current so a disaster
@@ -469,7 +488,7 @@ pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
     // real etcd-lost recovery must offline-scan max(ino) instead. The
     // manager counter stays authoritative while etcd lives (grants use
     // max(counter, floor), so a stale floor can't rewind it).
-    let new_end = base + inode_alloc_batch();
+    let new_end = base + batch;
     let cur_cursor = match state.kv_get(&k).await {
         Ok(v) if v.len() == 8 => u64::from_be_bytes(v[..8].try_into().unwrap()),
         _ => 0,
@@ -480,7 +499,7 @@ pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
         }
     }
     state.next_inode = base;
-    state.inode_batch_end = base + inode_alloc_batch();
+    state.inode_batch_end = new_end;
     let ino = state.next_inode;
     state.next_inode += 1;
     Ok(ino)

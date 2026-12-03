@@ -1478,6 +1478,38 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_lease_restart
 #     (before the fix: cached version 5, re-acquired 2, GETATTR answered 0 for 4096 bytes)
 ```
 
+**Small files and concurrency.** Each file costs the mount a chain of serial
+round trips (`cp -a` of one file: about 6 PS writes, 7 PS reads and 2 etcd
+writes — create, the write lease, two SETATTRs, the close's flush, the lease
+release), so one process writes small files at the speed of that chain. Many
+processes on one mount run in parallel: requests run on `--meta-shards` shards
+(default 16), each inode on one, so a request waits only behind its own
+shard. A mount reports its request count per second nowhere; to check that one
+mount is not the limit, write with 16 processes through one mount and through
+four mounts of the same cluster — the files/s should match (they did locally,
+~720 files/s at the backend's limit, where one mount used to give a third of
+four):
+
+```bash
+SRC=$(mktemp -d); head -c 266240 /dev/urandom > $SRC/f; for i in $(seq 100); do cp $SRC/f $SRC/f$i; done
+s=$(date +%s%N)
+for j in $(seq 16); do mkdir -p $MP/w$j; ( for i in $(seq 100); do cp $SRC/f$i $MP/w$j/; done ) & done; wait
+echo "$(( 1600 * 1000000000 / ($(date +%s%N) - s) )) files/s"
+```
+
+Every request is still answered within `--reply-timeout-secs` (EIO after it).
+In-process guard (one inode's request held, another inode's must answer; the
+same with one shard is the control and must wait):
+
+```bash
+cargo test -p autumn-manager --features fuse-tests --test fuse_shard_concurrency --test fuse_shard_forwarding
+#   → a_held_request_holds_up_only_its_own_shard ... ok
+#   → a_sweep_reclaims_an_inode_behind_its_owner_s_requests ... ok
+#     (a sweep that reclaims on the sweeping shard: "the sweep reclaimed X on shard 0 while
+#      X's owner was in the middle of a request")
+#   → names_resolved_on_another_shard_finish_on_the_owner ... ok
+```
+
 If a previous daemon died it can leave a stale mount (`ls` reports "Transport
 endpoint is not connected"); clear it before re-mounting with
 `fusermount3 -u "$MP"` (or `umount -l "$MP"`).
@@ -4876,7 +4908,10 @@ daemon drains the notify in flight before exiting; a build without that (A/B via
 script in round 1 or 2 — one round is not enough to tell the two apart. Each
 round first waits for the fresh mount to log 100 invalidation events. Log lines
 of a clean shutdown: `shutting down: draining kernel invalidations` →
-`flushing dirty inodes` → `unmounting`. A SIGTERM during startup (connecting,
+`flushing dirty inodes` → `unmounting`; each round fails without the first of
+them ("died without running its SIGTERM handler"), which catches a thread
+created before the signals were blocked: it takes SIGTERM's default action, and
+that also exits, leaving a zombie only when a notify is in flight. A SIGTERM during startup (connecting,
 waiting for the cluster, up to ~60 s) exits only once startup finishes; a
 second SIGTERM does nothing — escalate with SIGKILL, which is safe then because
 no invalidation runs before startup completes.

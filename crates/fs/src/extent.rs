@@ -521,7 +521,7 @@ pub async fn remove_unreachable_inode(state: &mut FsState, ino: u64) -> Result<(
 pub async fn tombstone_unreachable(state: &mut FsState, ino: u64, lease: autumn_client::WriteLease) -> Result<bool> {
     state.kv_put_fenced(&crate::key::unlink_tombstone_key(ino), b"1", lease).await?;
     if state.held_leases.borrow().contains_key(&ino) {
-        state.unlinked_open.insert(ino);
+        state.unlinked_open.borrow_mut().insert(ino);
         return Ok(false);
     }
     Ok(true)
@@ -603,9 +603,20 @@ pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> 
 /// UNLINK-1: mount-time replay of interrupted unlinks. Returns the
 /// number of tombstones reaped.
 pub async fn sweep_unlink_tombstones(state: &mut FsState) -> Result<usize> {
+    let mut n = 0;
+    for ino in unlink_tombstones(state).await? {
+        if sweep_unlink_tombstone(state, ino).await {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Every inode with an unlink tombstone.
+pub async fn unlink_tombstones(state: &mut FsState) -> Result<Vec<u64>> {
     let prefix = crate::key::unlink_tombstone_prefix();
     let mut start_key = prefix.clone();
-    let mut n = 0;
+    let mut inos = Vec::new();
     loop {
         // Paginated like delete_all_extents (a single page
         // would cap the per-mount sweep at 4096 tombstones).
@@ -615,16 +626,7 @@ pub async fn sweep_unlink_tombstones(state: &mut FsState) -> Result<usize> {
         for k in &keys {
             if let Some(ino) = crate::key::parse_unlink_tombstone(k) {
                 last_ino = ino;
-                // Still open here: its last close reclaims it.
-                if state.held_leases.borrow().contains_key(&ino) {
-                    continue;
-                }
-                match reclaim_unreachable(state, ino).await {
-                    Ok(true) => n += 1,
-                    // Held elsewhere; the next sweep retries.
-                    Ok(false) => {}
-                    Err(e) => tracing::warn!(ino, "unlink tombstone replay failed (retried next sweep): {e}"),
-                }
+                inos.push(ino);
             }
         }
         if got < RANGE_PAGE as usize {
@@ -632,7 +634,25 @@ pub async fn sweep_unlink_tombstones(state: &mut FsState) -> Result<usize> {
         }
         start_key = crate::key::unlink_tombstone_key(last_ino.saturating_add(1));
     }
-    Ok(n)
+    Ok(inos)
+}
+
+/// Reclaim one tombstoned inode unless this session still has it open (its
+/// last close reclaims it then). Whether it was reclaimed; a failure is
+/// logged and the next sweep retries. On a mount's shards it runs on the
+/// inode's owner: between the open check and the end of the reclaim no
+/// request of that inode may run.
+pub async fn sweep_unlink_tombstone(state: &mut FsState, ino: u64) -> bool {
+    if state.held_leases.borrow().contains_key(&ino) {
+        return false;
+    }
+    match reclaim_unreachable(state, ino).await {
+        Ok(reclaimed) => reclaimed,
+        Err(e) => {
+            tracing::warn!(ino, "unlink tombstone replay failed (retried next sweep): {e}");
+            false
+        }
+    }
 }
 
 pub async fn delete_all_extents(state: &mut FsState, ino: u64) -> Result<()> {

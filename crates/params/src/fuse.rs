@@ -22,6 +22,9 @@ crate::params! {
         /// Lease identity of this mount (default: the host name).
         host: Option<String>;
 
+        /// Shards the mount's requests run on: each handles its own inodes'
+        /// requests one at a time, so a request waits only behind its shard.
+        meta_shards: u64 = 16, [1, 256];
         /// Read I/O threads, each with its own runtime and cluster client
         /// (0 = reads stay on the dispatcher).
         read_io_threads: usize = 4, [0, 256];

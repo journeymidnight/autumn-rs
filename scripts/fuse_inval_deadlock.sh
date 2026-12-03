@@ -284,6 +284,12 @@ REFAULT
   fi
   kill -9 "$READER" 2>/dev/null
   for i in $(seq 1 20); do [ -e "$FUSECTL/$CONN_R" ] || break; sleep 0.25; done
+  # Exiting is not enough: a thread created before the signals were blocked
+  # takes SIGTERM's default action, which also exits — and leaves a zombie
+  # only when a notify happens to be in flight.
+  local log="$WORK/fuse_r$r.log"; [ "$r" -eq 1 ] && log="$WORK/fuse_r.log"
+  grep -q "shutting down: draining kernel invalidations" "$log" \
+    || { fail "TERM round $r: the daemon died without running its SIGTERM handler"; return 1; }
   [ -z "$(conn_of "$MNT_R")" ] || { fail "TERM round $r: the daemon exited but $MNT_R is still mounted"; return 1; }
   [ -e "$FUSECTL/$CONN_R" ] && { fail "TERM round $r: the daemon exited but FUSE connection $CONN_R is still there"; return 1; }
   return 0

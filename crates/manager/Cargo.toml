@@ -87,5 +87,13 @@ required-features = ["fuse-tests"]
 name = "fuse_symlink"
 required-features = ["fuse-tests"]
 
+[[test]]
+name = "fuse_shard_concurrency"
+required-features = ["fuse-tests"]
+
+[[test]]
+name = "fuse_shard_forwarding"
+required-features = ["fuse-tests"]
+
 [lints]
 workspace = true

@@ -1,21 +1,144 @@
 //! FUSE thread ↔ compio thread bridge.
 //!
-//! `fuser` callbacks run on fuser's own threads. `ClusterClient` uses `Rc<RpcClient>`
-//! which is `!Send`. We bridge via `futures::channel::mpsc::unbounded`: fuser threads
-//! call `unbounded_send` (non-blocking, Send-safe) and block on a std oneshot for
-//! the reply. The compio thread awaits `rx.next()` so the dispatcher never busy-polls.
+//! `fuser` callbacks run on fuser's one session thread. `ClusterClient` uses
+//! `Rc<RpcClient>`, which is `!Send`, so requests cross over a
+//! `futures::channel::mpsc::unbounded` channel and the compio side awaits it.
+//! A callback does not wait for its answer: the request carries a [`Reply`]
+//! that answers the kernel from wherever the result is produced, so the
+//! session thread goes straight back to reading `/dev/fuse`. Waiting there
+//! made the whole mount one request at a time.
 
+use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 
-/// One-shot reply channel (std mpsc works fine for single reply).
-pub type Reply<T> = std::sync::mpsc::Sender<Result<T>>;
+type Answer<T> = Box<dyn FnOnce(Result<T>) + Send>;
 
-/// Create a reply pair: (sender for compio thread, receiver for fuser thread).
-pub fn reply_channel<T>() -> (Reply<T>, std::sync::mpsc::Receiver<Result<T>>) {
-    std::sync::mpsc::channel()
+/// The one answer to one request. Whichever comes first answers: `send`, the
+/// deadline (`Deadlines`, answers EIO), or dropping it unsent (answers EIO at
+/// once, as a dropped channel used to). The rest find it taken and do nothing.
+pub struct Reply<T> {
+    slot: Arc<Mutex<Option<Answer<T>>>>,
+}
+
+impl<T> Reply<T> {
+    pub fn new(answer: impl FnOnce(Result<T>) + Send + 'static) -> Self {
+        Self { slot: Arc::new(Mutex::new(Some(Box::new(answer)))) }
+    }
+
+    /// `false` when the deadline answered first.
+    pub fn send(self, result: Result<T>) -> bool {
+        match take(&self.slot) {
+            Some(answer) => {
+                answer(result);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl<T> Drop for Reply<T> {
+    fn drop(&mut self) {
+        if let Some(answer) = take(&self.slot) {
+            answer(Err(anyhow!("request dropped unanswered")));
+        }
+    }
+}
+
+fn take<T>(slot: &Mutex<Option<T>>) -> Option<T> {
+    slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+}
+
+/// A reply whose deadline can answer it.
+trait Pending: Send + Sync {
+    /// Answer with a timeout unless already answered.
+    fn expire(&self);
+    fn answered(&self) -> bool;
+}
+
+impl<T> Pending for Mutex<Option<Answer<T>>> {
+    fn expire(&self) {
+        if let Some(answer) = take(self) {
+            answer(Err(anyhow!("fs reply timeout")));
+        }
+    }
+    fn answered(&self) -> bool {
+        self.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+    }
+}
+
+/// Answers EIO for every request not answered within `--reply-timeout-secs`,
+/// on its own thread so a wedged compio thread cannot stop it. FUSE has no
+/// timeout: a request nobody answers parks its caller in uninterruptible
+/// sleep for good. Every deadline is arrival + the same timeout, so the queue
+/// is in deadline order; answered entries leave from the front without
+/// waiting for their deadline.
+#[derive(Clone)]
+pub struct Deadlines {
+    inner: Arc<Mutex<VecDeque<(Instant, Arc<dyn Pending>)>>>,
+    timeout: Duration,
+}
+
+impl Deadlines {
+    /// Starts the watchdog thread; it ends when every handle is dropped.
+    pub fn start(timeout: Duration) -> Self {
+        let d = Self { inner: Arc::new(Mutex::new(VecDeque::new())), timeout };
+        let weak = Arc::downgrade(&d.inner);
+        std::thread::Builder::new()
+            .name("autumn-fuse-deadline".into())
+            .spawn(move || Self::watch(weak, timeout))
+            .expect("spawn deadline thread");
+        d
+    }
+
+    fn watch(inner: std::sync::Weak<Mutex<VecDeque<(Instant, Arc<dyn Pending>)>>>, timeout: Duration) {
+        // Wakes this often, so answered entries leave the queue and the
+        // thread notices its handles are gone.
+        let tick = Duration::from_millis(100).min(timeout);
+        loop {
+            let Some(inner) = inner.upgrade() else { return };
+            let now = Instant::now();
+            let mut expired = Vec::new();
+            let wait = {
+                let mut q = inner.lock().unwrap_or_else(|p| p.into_inner());
+                while let Some((deadline, p)) = q.front() {
+                    if p.answered() {
+                        q.pop_front();
+                    } else if *deadline <= now {
+                        expired.push(q.pop_front().expect("front").1);
+                    } else {
+                        break;
+                    }
+                }
+                q.front().map(|(d, _)| d.saturating_duration_since(now)).unwrap_or(tick).min(tick)
+            };
+            // Outside the lock: an answer is a write to /dev/fuse, and the
+            // session thread queues every new request under this lock.
+            for p in expired {
+                p.expire();
+            }
+            drop(inner);
+            std::thread::sleep(wait);
+        }
+    }
+
+    /// A reply answered by `answer`, or with an error once the timeout passes.
+    pub fn reply<T: 'static>(&self, answer: impl FnOnce(Result<T>) + Send + 'static) -> Reply<T> {
+        let r = Reply::new(answer);
+        let pending: Arc<dyn Pending> = r.slot.clone();
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).push_back((Instant::now() + self.timeout, pending));
+        r
+    }
+}
+
+/// A reply read from a std channel: tests drive the dispatcher with these.
+pub fn reply_channel<T: Send + 'static>() -> (Reply<T>, std::sync::mpsc::Receiver<Result<T>>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (Reply::new(move |r| drop(tx.send(r))), rx)
 }
 
 /// All filesystem requests dispatched from fuser threads to the compio thread.
@@ -150,6 +273,45 @@ pub enum FsRequest {
     Statfs {
         reply: Reply<StatfsData>,
     },
+
+    // ── Forwarded between shards (`shard.rs`), never sent by `ops.rs` ──
+    /// The rest of a LOOKUP whose name another shard resolved to `ino`.
+    LookupInode {
+        ino: u64,
+        reply: Reply<(fuser::FileAttr, u64)>,
+    },
+    /// An UNLINK sent to the shard owning the inode the name held, with the
+    /// entry as read.
+    UnlinkOwned {
+        parent: u64,
+        name: OsString,
+        entry: autumn_fs::dir::Entry,
+        reply: Reply<()>,
+    },
+    /// One inode of a mount-wide sweep, sent to the inode's owner so the
+    /// sweep's open check and its reclaim run between that inode's requests.
+    Sweep {
+        ino: u64,
+        what: SweepWhat,
+    },
+    /// A RENAME sent to the shard owning `target`, the inode it replaces.
+    RenameOwned {
+        target: u64,
+        old_parent: u64,
+        old_name: OsString,
+        new_parent: u64,
+        new_name: OsString,
+        reply: Reply<()>,
+    },
+}
+
+/// What a `FsRequest::Sweep` reclaims.
+#[derive(Clone, Copy, Debug)]
+pub enum SweepWhat {
+    /// An unlinked inode's data (`extent::sweep_unlink_tombstone`).
+    UnlinkTombstone,
+    /// Data a segmented file no longer names (`segment::sweep_garbage_of`).
+    SegmentGarbage,
 }
 
 // FsRequest is Send because all its fields are Send
@@ -193,8 +355,8 @@ impl FuseBridge {
     }
 }
 
-/// Helper: send a request and block waiting for the reply.
-/// Used by `ops.rs` fuser callbacks.
+/// Send a request and block for its reply. Only INIT, which fuser answers
+/// from the callback's return value, uses it.
 pub fn call_sync<T>(
     tx: &futures::channel::mpsc::UnboundedSender<FsRequest>,
     req: FsRequest,
@@ -211,4 +373,53 @@ pub fn call_sync<T>(
 /// `--reply-timeout-secs`).
 pub fn reply_timeout() -> Duration {
     Duration::from_secs(crate::params().reply_timeout_secs.get())
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    fn recorded() -> (Arc<Mutex<Vec<String>>>, impl FnOnce(Result<u32>) + Send + 'static) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let l = log.clone();
+        (log, move |r: Result<u32>| l.lock().unwrap().push(match r {
+            Ok(v) => format!("ok {v}"),
+            Err(e) => format!("err {e}"),
+        }))
+    }
+
+    #[test]
+    fn send_answers_once() {
+        let (log, answer) = recorded();
+        assert!(Reply::new(answer).send(Ok(7)));
+        assert_eq!(*log.lock().unwrap(), ["ok 7"]);
+    }
+
+    #[test]
+    fn dropping_an_unanswered_reply_answers_an_error_at_once() {
+        let (log, answer) = recorded();
+        drop(Reply::new(answer));
+        assert_eq!(*log.lock().unwrap(), ["err request dropped unanswered"]);
+    }
+
+    #[test]
+    fn the_deadline_answers_and_a_later_send_does_not() {
+        let d = Deadlines::start(Duration::from_millis(50));
+        let (log, answer) = recorded();
+        let r = d.reply(answer);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*log.lock().unwrap(), ["err fs reply timeout"]);
+        assert!(!r.send(Ok(1)), "a send after the deadline answered again");
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_answered_reply_is_not_answered_by_its_deadline() {
+        let d = Deadlines::start(Duration::from_millis(50));
+        let (log, answer) = recorded();
+        assert!(d.reply(answer).send(Ok(3)));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(*log.lock().unwrap(), ["ok 3"]);
+        assert!(d.inner.lock().unwrap().is_empty(), "an answered entry stayed queued past its deadline");
+    }
 }

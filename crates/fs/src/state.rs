@@ -210,7 +210,14 @@ pub struct FsState {
 
     /// Unreachable inodes this session still had open when their last name
     /// went: their data is reclaimed at the last close, not at the unlink.
-    pub unlinked_open: HashSet<u64>,
+    /// Shared by a mount's shards: the unlink and the last close may run on
+    /// different ones.
+    pub unlinked_open: Rc<RefCell<HashSet<u64>>>,
+
+    /// `Some((shards, me))` when this state is one of a mount's `shards`
+    /// (`FsState::shard`): it owns the inodes `ino_shard` maps to `me`, and
+    /// `meta::alloc_inode` hands out only those.
+    pub shard_of: Option<(u64, u64)>,
 
     /// This session's publishing-session inode (`publish::session_lease`).
     pub session: Option<u64>,
@@ -229,6 +236,11 @@ pub struct FsState {
     /// and the reclaimer — its own state, its own client identity — deletes
     /// the bytes without holding anyone's lock. `None` reclaims inline.
     pub reclaim_later: Option<Box<dyn Fn(Reclaim)>>,
+}
+
+/// The shard of `shards` that owns inode `ino` (`FsState::shard`).
+pub fn ino_shard(ino: u64, shards: u64) -> u64 {
+    ino % shards.max(1)
 }
 
 /// This machine's host name (`gethostname`), the default daemon identity;
@@ -302,15 +314,19 @@ impl FsState {
     /// Wrap an already-connected client (scoped to `fs`). `host` seeds the
     /// lease identity. For tools that connect themselves, like `autumnfs`.
     pub fn from_client(client: ClusterClient, host: String) -> Self {
+        Self::from_parts(Rc::new(client), Rc::new(DaemonClientId::new_fuse(host)))
+    }
+
+    fn from_parts(client: Rc<ClusterClient>, client_id: Rc<DaemonClientId>) -> Self {
         Self {
-            client: Rc::new(client),
+            client,
             inodes: HashMap::new(),
             dirty_inodes: HashSet::new(),
             next_inode: ROOT_INO + 1,
             inode_batch_end: ROOT_INO + 1, // will trigger batch alloc on first use
             lookup_count: HashMap::new(),
             known_dirs: HashSet::new(),
-            client_id: Rc::new(DaemonClientId::new_fuse(host)),
+            client_id,
             held_leases: Rc::new(RefCell::new(HashMap::new())),
             invalidations: Rc::new(RefCell::new(InvalidationMap::new())),
             notify_inval_failed: Rc::new(RefCell::new(HashSet::new())),
@@ -321,11 +337,32 @@ impl FsState {
             pipelined_writes: false,
             segment_pages: crate::segment::PageCache::new(),
             stripe_geom: None,
-            unlinked_open: HashSet::new(),
+            unlinked_open: Rc::new(RefCell::new(HashSet::new())),
+            shard_of: None,
             session: None,
             segment_garbage: HashSet::new(),
             garbage_sweep_from: None,
             reclaim_later: None,
+        }
+    }
+
+    /// Shard `me` of `shards` over this state's session: the same client,
+    /// lease identity and lease bookkeeping (all keyed by inode, and each
+    /// inode is only ever handled by its owner), its own caches.
+    pub fn shard(&self, me: u64, shards: u64) -> Self {
+        Self {
+            client: self.client.clone(),
+            client_id: self.client_id.clone(),
+            held_leases: self.held_leases.clone(),
+            invalidations: self.invalidations.clone(),
+            notify_inval_failed: self.notify_inval_failed.clone(),
+            kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
+            meta_invalidated: self.meta_invalidated.clone(),
+            unlinked_open: self.unlinked_open.clone(),
+            direct_read: self.direct_read,
+            pipelined_writes: self.pipelined_writes,
+            shard_of: Some((shards, me)),
+            ..Self::from_parts(self.client.clone(), self.client_id.clone())
         }
     }
 

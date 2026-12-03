@@ -39,13 +39,39 @@ pub async fn lookup_opt(
 /// (or, pre-M2-behavior-preserving, any error mapped by `ops.rs` to ENOENT)
 /// is `Err("ENOENT")`.
 pub async fn lookup(state: &mut FsState, parent: u64, name: &OsStr) -> Result<(u64, InodeMeta)> {
-    match lookup_opt(state, parent, name).await? {
-        Some((ino, meta)) => {
-            *state.lookup_count.entry(ino).or_insert(0) += 1;
-            Ok((ino, meta))
-        }
+    match child(state, parent, name).await? {
+        Some(ino) => Ok((ino, lookup_inode(state, ino).await?)),
         None => Err(anyhow!("ENOENT")),
     }
+}
+
+/// The inode `parent/name` names, if any.
+pub async fn child(state: &mut FsState, parent: u64, name: &OsStr) -> Result<Option<u64>> {
+    Ok(entry(state, parent, name).await?.map(|e| e.ino))
+}
+
+/// A directory entry as read: its inode, and the stored bytes a change to
+/// it compares against.
+pub struct Entry {
+    pub ino: u64,
+    pub raw: Vec<u8>,
+}
+
+/// The entry `parent/name`, if any.
+pub async fn entry(state: &mut FsState, parent: u64, name: &OsStr) -> Result<Option<Entry>> {
+    let k = key::dirent_key(parent, name.as_encoded_bytes());
+    match state.kv_get_opt(&k).await? {
+        Some(raw) => Ok(Some(Entry { ino: schema::decode_dirent(&raw).map_err(|e| anyhow!("{}", e))?.child_inode, raw })),
+        None => Ok(None),
+    }
+}
+
+/// The second half of a lookup that found `ino`: its attributes, and one
+/// more kernel reference to it.
+pub async fn lookup_inode(state: &mut FsState, ino: u64) -> Result<InodeMeta> {
+    let meta = get_inode(state, ino).await?;
+    *state.lookup_count.entry(ino).or_insert(0) += 1;
+    Ok(meta)
 }
 
 /// Resolve an absolute path to its inode by walking dirents from `ROOT_INO`.
@@ -692,12 +718,20 @@ pub async fn rmdir(state: &mut FsState, parent: u64, name: &OsStr) -> Result<()>
 /// `extent::remove_unreachable_inode` (tombstoned so a crash mid-removal is
 /// replayed at next mount rather than leaking data KVs forever).
 pub async fn unlink(state: &mut FsState, parent: u64, name: &OsStr) -> Result<()> {
+    unlink_read(state, parent, name, None).await
+}
+
+/// `unlink`, starting from the entry the caller just read.
+pub async fn unlink_read(state: &mut FsState, parent: u64, name: &OsStr, mut read: Option<Entry>) -> Result<()> {
     let dk = key::dirent_key(parent, name.as_encoded_bytes());
     // Remove the name as read, then decrement nlink: a name another client
     // replaced meanwhile names an inode this unlink must not count down.
     let mut removed = None;
     for _ in 0..8 {
-        let v = state.kv_get_opt(&dk).await?.ok_or_else(|| anyhow!("ENOENT"))?;
+        let v = match read.take() {
+            Some(e) => e.raw,
+            None => state.kv_get_opt(&dk).await?.ok_or_else(|| anyhow!("ENOENT"))?,
+        };
         let dirent: DirentValue = schema::decode_dirent(&v).map_err(|e| anyhow!("{}", e))?;
         if dirent.file_type == DT_DIR {
             return Err(anyhow!("EISDIR"));

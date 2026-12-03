@@ -70,6 +70,18 @@ batch. A global counter keeps concurrent allocators (two mounts, or a mount + Py
 (the first batch passes the old value to the manager) + a best-effort write-back per batch
 (advisory-only).
 
+**A mount's shards** (`FsState::shard`, the fuse crate's `shard.rs`): a mount runs its
+requests on N states that share the client, the lease identity and every table keyed by
+inode that one shard may write for another (`held_leases`, `invalidations`,
+`meta_invalidated`, `notify_inval_failed`, `unlinked_open` — the unlink and the last close
+of a file can run on different shards); everything else is per shard. Each inode belongs
+to one shard (`state::ino_shard`), so a sharded state's `alloc_inode` hands out only the
+numbers it owns, asking the manager for N batches at a time. For name operations that
+resolve on one shard and finish on the inode's owner, `dir::lookup` is split into
+`dir::child` / `dir::entry` (read the name) and `dir::lookup_inode` (attributes + lookup
+count), and `dir::unlink_read` starts from an entry already read. A state that is not a
+shard (`shard_of: None`: Python, S3, tools) behaves as before.
+
 ## KV key encoding
 
 All file system data lives in one KV namespace; the first key byte distinguishes the type.
@@ -809,7 +821,7 @@ deletes every part body, then runs Complete, and compares all `[0x03]` keys befo
 ### Reclaiming unreachable inodes waits for holders
 
 `remove_unreachable_inode` (unlink / rename over) first writes `rmtomb`, then: if this session still has it
-open → it is recorded in `FsState.unlinked_open` and reclaimed at the last close (FUSE RELEASE); otherwise
+open → it is recorded in `FsState.unlinked_open` (shared by a mount's shards) and reclaimed at the last close (FUSE RELEASE); otherwise
 `reclaim_unreachable` takes an **EXCLUSIVE** lease — if another client still holds any lease (another mount has it open,
 an S3 GET is reading) it is a Conflict and the tombstone is left to the sweep (at mount + `periodic_sync` every 30 s).
 Only once taken is the data deleted, the deletes fenced with that lease's epoch; between delete phases the same client re-acquires

@@ -646,7 +646,7 @@ impl Fs {
                     // The last release of a file unlinked or changed while
                     // held: the same deferred reclaim the FUSE mount runs at
                     // last close. A conflict leaves it to a sweep.
-                    Ok(_) if st.unlinked_open.remove(&ino) => {
+                    Ok(_) if st.unlinked_open.borrow_mut().remove(&ino) => {
                         autumn_fs::extent::reclaim_unreachable(st, ino)
                             .await
                             .map(|_| ())

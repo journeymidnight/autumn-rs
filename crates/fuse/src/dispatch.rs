@@ -13,6 +13,7 @@ use autumn_fs::meta::*;
 use autumn_fs::read;
 use crate::prefetch;
 use crate::read_pool::{PrefetchJob, ReadJob, ReadPool};
+use crate::shard::{self, Peers};
 use autumn_fs::schema::InodeState;
 use autumn_fs::state::{FsState, FuseLease};
 use autumn_fs::write;
@@ -334,6 +335,17 @@ pub async fn handle_request(
     req: FsRequest,
     pool: Option<&ReadPool>,
 ) -> bool {
+    handle_request_in(state, req, pool, None).await
+}
+
+/// `handle_request` on one of a mount's shards: `peers` is where the part of
+/// a name operation that belongs to another shard's inode goes (`shard.rs`).
+pub async fn handle_request_in(
+    state: &mut FsState,
+    req: FsRequest,
+    pool: Option<&ReadPool>,
+    peers: Option<&Peers>,
+) -> bool {
     // One place for the MOUNT, so no handler here can forget. A pipelined
     // append flush leaves the inode's extent map missing its extents and its
     // bytes not yet durable, and only a contiguous write to that same inode may
@@ -354,7 +366,9 @@ pub async fn handle_request(
     // the `BestEffort` callers, truncate among them, fail and leave it standing.
     // RELEASE is deliberately `BestEffort`: fuser drops a release error before
     // it reaches `close()`, so it may report but never consume.
-    if !matches!(req, FsRequest::Write { .. }) {
+    // A sweep touches only an inode this mount does not have open, which has
+    // no pending flush; draining would only stall this shard's writers.
+    if !matches!(req, FsRequest::Write { .. } | FsRequest::Sweep { .. }) {
         if let Err(e) = write::drain_all_pending(state).await {
             tracing::warn!(error = %e, "pending append flush failed (fsync will report it)");
         }
@@ -392,11 +406,24 @@ pub async fn handle_request(
             name,
             reply,
         } => {
-            // M1: core returns (ino, meta); convert to the
-            // fuser reply shape at this boundary.
-            let result = dir::lookup(state, parent, &name)
-                .await
-                .map(|(ino, meta)| (inode_to_attr(ino, &meta), ino));
+            match dir::child(state, parent, &name).await {
+                Ok(Some(ino)) => match peers.and_then(|p| p.owner_of(ino)) {
+                    Some(owner) => shard::forward(owner, FsRequest::LookupInode { ino, reply }),
+                    None => {
+                        let result = dir::lookup_inode(state, ino).await.map(|meta| (inode_to_attr(ino, &meta), ino));
+                        let _ = reply.send(result);
+                    }
+                },
+                Ok(None) => {
+                    let _ = reply.send(Err(anyhow!("ENOENT")));
+                }
+                Err(e) => {
+                    let _ = reply.send(Err(e));
+                }
+            }
+        }
+        FsRequest::LookupInode { ino, reply } => {
+            let result = dir::lookup_inode(state, ino).await.map(|meta| (inode_to_attr(ino, &meta), ino));
             let _ = reply.send(result);
         }
         FsRequest::Forget { ino, nlookup } => {
@@ -547,6 +574,34 @@ pub async fn handle_request(
             new_name,
             reply,
         } => {
+            // A replaced file loses a link: that belongs to its owner.
+            if let Some(peers) = peers {
+                match dir::child(state, new_parent, &new_name).await {
+                    Ok(Some(t)) => {
+                        if let Some(owner) = peers.owner_of(t) {
+                            let req = FsRequest::RenameOwned { target: t, old_parent, old_name, new_parent, new_name, reply };
+                            shard::forward(owner, req);
+                            return true;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return true;
+                    }
+                }
+            }
+            let result = dir::rename(state, old_parent, &old_name, new_parent, &new_name).await;
+            let _ = reply.send(result);
+        }
+        FsRequest::RenameOwned {
+            target: _,
+            old_parent,
+            old_name,
+            new_parent,
+            new_name,
+            reply,
+        } => {
             let result = dir::rename(state, old_parent, &old_name, new_parent, &new_name).await;
             let _ = reply.send(result);
         }
@@ -657,10 +712,39 @@ pub async fn handle_request(
             name,
             reply,
         } => {
+            // The link count, and the data if it was the last name, belong
+            // to the inode's owner.
+            if let Some(peers) = peers {
+                match dir::entry(state, parent, &name).await {
+                    Ok(Some(e)) => {
+                        if let Some(owner) = peers.owner_of(e.ino) {
+                            shard::forward(owner, FsRequest::UnlinkOwned { parent, name, entry: e, reply });
+                        } else {
+                            let _ = reply.send(dir::unlink_read(state, parent, &name, Some(e)).await);
+                        }
+                        return true;
+                    }
+                    Ok(None) => {
+                        let _ = reply.send(Err(anyhow!("ENOENT")));
+                        return true;
+                    }
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return true;
+                    }
+                }
+            }
             // M2: shared core owns the file-unlink KV steps
             // (dirent delete + nlink decrement + tombstoned data reap).
             let result = dir::unlink(state, parent, &name).await;
             let _ = reply.send(result);
+        }
+        FsRequest::UnlinkOwned { parent, name, entry, reply } => {
+            let result = dir::unlink_read(state, parent, &name, Some(entry)).await;
+            let _ = reply.send(result);
+        }
+        FsRequest::Sweep { ino, what } => {
+            shard::sweep_one(state, ino, what).await;
         }
         FsRequest::Open { ino, flags, reply } => {
             let result = async {
@@ -967,12 +1051,10 @@ pub async fn handle_request(
                         };
                         let fuse_reply = job.reply;
                         compio::runtime::spawn(async move {
-                            // BOUNDED. This is the one FUSE op that answers the
-                            // kernel off the dispatcher, so it is also the one
-                            // that can leave the kernel waiting forever: every
-                            // other op goes through `call_sync`, whose
-                            // `--reply-timeout-secs` ends in `reply.error(EIO)` no matter
-                            // what the cluster does.
+                            // BOUNDED. A READ answers the kernel through its own
+                            // `ReplyData`, outside the `bridge::Deadlines` that
+                            // bound every other op, so nothing else ends a
+                            // fetch the cluster never answers.
                             //
                             // FUSE has no timeout of its own. A read that never
                             // answers parks its caller in uninterruptible sleep
@@ -1286,7 +1368,7 @@ pub async fn handle_request(
                     // The last close of a file unlinked while open: its data
                     // can go now, unless another client still holds it — then
                     // the tombstone stays for the periodic sweep.
-                    if state.unlinked_open.remove(&ino) {
+                    if state.unlinked_open.borrow_mut().remove(&ino) {
                         if let Err(e) = autumn_fs::extent::reclaim_unreachable(state, ino).await {
                             tracing::warn!(ino, error = %e, "reclaim at last close failed; the sweep retries");
                         }

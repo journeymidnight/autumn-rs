@@ -293,14 +293,14 @@ fn unlinked_while_open_here_is_reclaimed_at_last_close() {
         let data_key = key::data_extent_key(s0.data_ino, 0, s0.lanes, s0.unit);
 
         autumn_fs::dir::unlink(&mut st, 1, name).await.expect("unlink");
-        assert!(st.unlinked_open.contains(&ino));
+        assert!(st.unlinked_open.borrow().contains(&ino));
         assert!(st.kv_get_opt(&data_key).await.unwrap().is_some(), "open here: data kept");
         assert_eq!(autumn_fs::extent::sweep_unlink_tombstones(&mut st).await.unwrap(), 0, "the sweep leaves it too");
         assert_eq!(read_all(&mut st, ino, model.len()).await, model, "still readable through the open handle");
 
         // The last close.
         drop_write(&mut st, ino).await;
-        assert!(st.unlinked_open.remove(&ino));
+        assert!(st.unlinked_open.borrow_mut().remove(&ino));
         assert!(autumn_fs::extent::reclaim_unreachable(&mut st, ino).await.unwrap());
         assert_eq!(st.kv_get_opt(&data_key).await.unwrap(), None);
         assert_eq!(st.kv_get_opt(&key::inode_key(ino)).await.unwrap(), None);

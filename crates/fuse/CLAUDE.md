@@ -14,9 +14,10 @@
 
 | 文件 | 职责 |
 |------|------|
-| `main.rs` | 二进制入口 + 30s 周期脏 inode sync + CLI |
+| `main.rs` | 二进制入口 + CLI；compio 线程把请求路由到分片 |
 | `attr.rs` | **唯一的 core→fuser 转换点**：`inode_to_attr` / `dt_to_filetype` |
-| `bridge.rs` | `FsRequest` enum、FUSE↔compio channel 桥接 |
+| `bridge.rs` | `FsRequest` enum、FUSE↔compio channel 桥接、`Reply`（一次性回复）与 `Deadlines`（超时线程）|
+| `shard.rs` | 请求分片：路由、每片一个 `FsState` 的串行循环、按名字操作的转发、周期 sync |
 | `ops.rs` | `fuser::Filesystem` trait 实现（readdir 在 reply 边界做 DT_*→FileType）|
 | `dispatch.rs` | compio 侧派发循环（lookup/mkdir 在此转 FileAttr；lease 三方法 `pub use` 自 `autumn_fs::lease_tasks`）|
 | `read_pool.rs` | 读 I/O 线程池（N 个独立 compio runtime + 各自的 ClusterClient；`ReadJob` 载 `fuser::ReplyData` 跨线程）|
@@ -41,10 +42,10 @@
                      │ /dev/fuse
 ┌────────────────────▼────────────────────────────┐
 │           autumn-fuse daemon                      │
-│  ┌─────────┐   crossbeam     ┌───────────────┐   │
-│  │ fuser   │──channel──────>│ compio thread  │   │
-│  │ threads │<─oneshot───────│ + ClusterClient│   │
-│  └─────────┘                └───────────────┘   │
+│  ┌─────────┐   futures mpsc  ┌───────────────┐   │
+│  │ fuser   │──req + Reply──>│ compio thread  │   │
+│  │ session │                │ N shards       │   │
+│  └─────────┘   Reply 直接答内核 └───────────────┘   │
 │  写缓冲 (64MiB/inode) | inode 缓存 | 周期 sync    │
 └────────────────────┬────────────────────────────┘
                      │ autumn-rpc (binary RPC)
@@ -54,12 +55,95 @@
 └──────────────────────────────────────────────────┘
 ```
 
-### FUSE 线程 ↔ compio 桥接
+### FUSE 线程 ↔ compio 桥接：回调不等回复
 
-`fuser` 在自己的线程中调用回调，`ClusterClient`（`Rc<RpcClient>`）是 `!Send`。
-桥接：fuser 回调线程 → `crossbeam::channel::send(FsRequest)` → compio 线程 recv +
-处理 → `oneshot` 回复。`FsRequest` 是 typed enum（Lookup / GetAttr / Read / Write /
-…），参考 `crates/rpc/src/server.rs` 的 Dispatcher 模式。
+`fuser` 0.15 的 `Session::run` 只有一个线程读 `/dev/fuse`、调回调。`ClusterClient`
+（`Rc<RpcClient>`）是 `!Send`，所以请求经 futures mpsc 送到 compio 线程。**回调不等
+回复**：每个 `FsRequest` 带一个 `bridge::Reply`，里面是把结果转成内核应答的闭包（fuser 的
+`Reply*` 都是 `Send`），谁拿到结果谁答，回调发完就回去读下一个请求。以前除 READ 外
+每个回调都阻塞在 `call_sync` 上等回复，读 `/dev/fuse` 的那个线程因此一次只有一个请求在
+途——就算派发并发了，内核也送不进第二个请求。只剩 INIT 还走 `call_sync`（fuser 用回调
+的返回值答它）。
+
+`Reply` 是一次性的：`send`、超时、被丢弃三者谁先到谁答，后来的什么也不做。
+- **超时仍然有界**（`--reply-timeout-secs`）：`Deadlines` 在独立线程 `autumn-fuse-deadline`
+  上（每 100 ms 看一次队头，答 EIO 在锁外，不挡会话线程入队），到点答 EIO——compio 线程卡死也挡不住它（FUSE 没有超时，没人答的请求让调用方永远 D）。
+  所有请求超时相同，队列天然按截止时间排序；已答的从队头直接出队，不等到点，所以队列长度
+  ≈ 在途请求数 + 最老一个慢请求之后到达的那些。超时只答内核，不取消处理：请求照旧执行完
+  （与以前 `call_sync` 超时后派发线程继续执行同一语义）。
+- **被丢弃 = 立即 EIO**：分片已停、channel 关闭时请求被丢，`Drop` 答 EIO，不等 30 s——
+  与以前 std channel 断开时 `call_sync` 立即报错相同。
+- READ 仍是原来的 `ReplyData` 直传路径（读池执行、自带超时），不经 `Deadlines`；排队与
+  `read::prepare` 不在超时内（与改动前相同）。
+- 超时只答内核：一个超时后才完成的 CREATE / OPEN 仍会留下租约和 `open_count`，内核却没有对应
+  的 fd（与改动前 `call_sync` 超时相同）。
+- **信号屏蔽必须在建任何线程之前**（`main.rs`，在 `AutumnFs::new` 启动超时线程之前）：漏屏蔽的
+  线程会以 SIGTERM 的默认动作杀掉进程，不走 `shutdown_on_signal`，碰上在途的失效通知就留僵尸。
+  第一版就这样漏了，`scripts/fuse_inval_deadlock.sh` 第 5 轮抓到；脚本现在每轮还检查日志里有
+  处理线程那一行，漏屏蔽的构建第 1 轮必红。
+
+### 请求分片（`shard.rs`，`--meta-shards`，默认 16）
+
+**为什么**：以前 compio 线程对每个请求 await 到底再取下一个（只有读的 execute 派出去），
+整个挂载点一次一个请求。小文件每个要串十几次后端往返（`cp -a` 一个文件约 6 次 PS 写、
+7 次 PS 读、2 次 etcd 写），所以单挂载 files/s = 1 / 这条链的总延迟，加进程数没用；读请求还
+排在别人的 flush 后面。现场报告 600 个 260 KB 文件 17 files/s、32 并发读也是 17 files/s。
+
+**形状**：N 个分片，每片一个完整 `FsState`（`FsState::shard`）+ 一个串行循环，全在
+compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 CPU 约 20%）。分片内仍一次一个
+请求，所以 `autumn-fs` 的所有 `&mut FsState` 代码、drain 漏斗、lease 簿记一个字没改。
+- **每个 inode 只属于一个分片**（`autumn_fs::state::ino_shard` = `ino % N`），按 ino 的请求
+  只去它的归属分片，于是同一 inode 的请求保持到达顺序，它的缓存、写缓冲、open/lookup 计数只在
+  一处。跨分片共享的只有按 inode 键的表（`held_leases`、`invalidations`、`meta_invalidated`、
+  `notify_inval_failed`、`unlinked_open`）和 client / lease 身份——每个 inode 只被它的归属分片
+  碰，所以共享无竞争；lease 后台任务只起一份。其余都是集群里的、只靠 CAS 改的状态：分片之间
+  就像同一棵树上的两个挂载（目录 inode 无 lease，缓存不可信，每次读 KV）。
+- **按名字的请求**（LOOKUP / CREATE / MKDIR / SYMLINK / UNLINK / RMDIR / RENAME）去
+  `name_shard(父, 名)`（FNV-1a，同一目录的名字摊开）。CREATE 在那里分配**本片拥有的** ino
+  （`meta::alloc_inode` 跳过别片的号，每次向 manager 要 N 倍批量），所以本挂载建的文件，之后
+  按名字的请求直接落在归属分片上。否则解析名字后把属于 inode 的那部分**只入队**转给归属分片：
+  LOOKUP 的后半（`LookupInode`：属性 + lookup 计数）、UNLINK（链接数与数据回收属于 inode）、
+  RENAME 覆盖已有文件（被替换者少一个链接）。没有分片会等另一个分片，所以没有死锁。UNLINK
+  把解析时读到的目录项一起带过去（`dir::unlink_read`），不多读一次；RENAME 在 `dir::rename`
+  里会再读目标，所以分片模式下每个 RENAME 多一次读。RMDIR 不转发（目录没有分片私有状态要维护）。
+  已知边界：名字在解析和 CAS 之间被**另一个挂载**改掉时，重试循环会在当前分片上处理新的 inode
+  （与两个挂载并发改同一名字的结果同类；本挂载的内核对同一目录的改动是串行的，碰不到）。
+- Init、Statfs 去分片 0；Destroy 发给所有分片，各自 flush 脏 inode 后退出，`Shards::join` 等齐
+  （分片互相持有对方的队列，只有 Destroy 能让它们停；bridge 通道关闭时 main 也补发 Destroy）。
+  周期 sync 每片 flush 自己的脏 inode。
+- **全挂载清扫（墓碑、segment 垃圾）由分片 0 扫，每个 inode 转给它的归属分片回收**
+  （`FsRequest::Sweep`）。清扫先看本挂载没打开它，再拿 EXCLUSIVE 租约回收；而 manager 不把同一
+  客户端当冲突，本挂载的 Open 照样批、清扫最后的 release 还会放掉 Open 刚拿到的写租约。单派发线程
+  时整段清扫与该 inode 的请求天然互斥；分片后若在分片 0 上内联执行，归属分片上的 Open/写/flush 可以
+  插进中间（评审发现：segment 垃圾回收删掉新写的对象、墓碑回收删掉经缓存 dentry 重开的文件）。
+  转发后两件事都回到原样，回收清的缓存也落在正确的分片上。挂载 Init 时的那次清扫仍在分片 0 内联：
+  INIT 应答之前内核不发别的请求。
+- 一个分片任务 panic：它的队列关闭，发往它的请求被丢弃、即刻 EIO，其余分片照常；它的脏数据丢失
+  （以前整个派发线程一起死）。
+- **代价**：同一分片内仍串行（N 越大碰撞越少）；每个分片第一次在某目录下建文件要读一次父 inode
+  （`known_dirs` 每片一份），每秒每片最多一次目录 mtime CAS；`segment_pages` 缓存每片一份。
+
+**实测**（本机 loopback TCP、3 EN、260 KB 文件；HEAD = 改动前）：
+| 负载 | HEAD | 分片 |
+|---|---|---|
+| 16 写者 / 1 挂载 | 289 / 349 files/s | 689 / 776 |
+| 16 写者 / 4 挂载 | 551 / 520 | 724 / 725 |
+| 8 写者 / 1 挂载 | 379 | 566 |
+| 32 并发冷读 600 文件，单独 | 327 ms | 314 ms |
+| 同上，旁边 8 写者（同一挂载） | 2391 / 2832 / 2125 ms | 694 / 1411 / 1116 ms |
+| 8 进程并发删 1200 文件 | 548 files/s | 1070 |
+| 单进程 `cp -a` 600（交替三轮） | 252 / 233 / 307 | 268 / 350 / 302 |
+
+一个挂载 = 四个挂载 ⇒ 守护进程不再是瓶颈，本机后端上限约 720 files/s；单进程不受影响（链
+没变短；缩短它是另一项改动）。读旁边有写者时仍比单独慢：读写分到两个
+挂载（守护进程完全不参与）也是 355 / 943 ms，剩下的是后端排队；分片数 16 / 64 / 256 三轮
+中位 1383 / 997 / 881 ms，波动（同配置 388–1402）盖过了差别，默认留 16。
+
+守卫：`crates/manager/tests/fuse_shard_concurrency.rs`（`test_stall` 失败点卡住 A 的 GETATTR，
+另一分片上 B 的必须答；同一测试里单分片为对照，B 必须等——证明失败点真卡住了 A）；
+`fuse_shard_forwarding.rs`：卡住 X 的归属分片时，分片 0 两轮清扫后 X 的墓碑必须还在、放开后由
+归属分片回收（消融：在分片 0 内联回收 → 红）；改名后按名字 LOOKUP、打开状态下 UNLINK（最后一次
+close 回收）、RENAME 覆盖别片拥有的文件。`bridge.rs::reply_tests` 钉 `Reply` 的一次性语义。
 
 ## 挂载侧的操作路径
 
@@ -491,7 +575,8 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 `--prefetch-block-bytes` / `-window-bytes` / `-front-tolerance-bytes` / `-min-run-bytes` /
 `-max-fronts` / `-idle-secs`（4 MiB / 64 MiB / 2 MiB / 3 MiB / 16 / 5 s）、`--attr-ttl-secs`
 （内核 `attr_timeout` / `entry_timeout`，30 s；`negative_timeout` 5 s 不可调）、
-`--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（bridge 应答超时 30 s）、
+`--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
+到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、
 `--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。

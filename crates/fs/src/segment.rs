@@ -797,29 +797,44 @@ pub async fn reclaim_live(state: &mut FsState, ino: u64) -> Result<bool> {
 /// Reclaim every marked live file no other client holds. Cheap when there
 /// are none: one empty range scan.
 pub async fn sweep_garbage(state: &mut FsState) -> Result<usize> {
+    let mut n = 0;
+    for ino in garbage_page(state).await? {
+        if sweep_garbage_of(state, ino).await {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The next page of inodes marked as having segment garbage. One page per
+/// call; the next resumes after it, and the one after the last page starts
+/// over.
+pub async fn garbage_page(state: &mut FsState) -> Result<Vec<u64>> {
     let prefix = key::segment_garbage_prefix();
     let from = state.garbage_sweep_from.take().unwrap_or_else(|| prefix.clone());
     let (keys, has_more) = state.kv_range_page(&prefix, &from, 1024).await?;
-    // One page per tick; the next resumes after it, and the one after the
-    // last page starts over.
     state.garbage_sweep_from = match (has_more, keys.last()) {
         (true, Some(last)) => Some(crate::dir::name_successor(last)),
         _ => None,
     };
-    let mut n = 0;
-    for k in keys {
-        let Some(ino) = key::parse_segment_garbage_key(&k) else { continue };
-        // Open here: this session's last close reclaims it.
-        if state.held_leases.borrow().contains_key(&ino) {
-            continue;
-        }
-        match reclaim_live(state, ino).await {
-            Ok(true) => n += 1,
-            Ok(false) => {}
-            Err(e) => tracing::warn!(ino, error = %e, "segment reclaim failed; retried next sweep"),
+    Ok(keys.iter().filter_map(|k| key::parse_segment_garbage_key(k)).collect())
+}
+
+/// Reclaim one inode's segment garbage unless this session has it open (its
+/// last close does it then). Whether it was reclaimed; a failure is logged
+/// and the next sweep retries. On a mount's shards it runs on the inode's
+/// owner, like `extent::sweep_unlink_tombstone`.
+pub async fn sweep_garbage_of(state: &mut FsState, ino: u64) -> bool {
+    if state.held_leases.borrow().contains_key(&ino) {
+        return false;
+    }
+    match reclaim_live(state, ino).await {
+        Ok(reclaimed) => reclaimed,
+        Err(e) => {
+            tracing::warn!(ino, error = %e, "segment reclaim failed; retried next sweep");
+            false
         }
     }
-    Ok(n)
 }
 
 /// Delete everything `file_ino` has created that `current` (its map now, or

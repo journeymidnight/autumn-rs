@@ -1,9 +1,10 @@
 //! autumn-fuse: Mount autumn-rs KV store as a POSIX filesystem.
 //!
 //! Architecture:
-//! - fuser threads handle FUSE callbacks and unbounded_send FsRequests on a futures mpsc channel
-//! - A single compio thread owns ClusterClient and awaits rx.next() on the event loop
-//! - A timeout on rx.next (`--dirty-sync-secs`) drives the periodic dirty-inode flush without busy-polling
+//! - fuser's session thread sends each request, with the reply that answers
+//!   it, over a futures mpsc channel and goes back to reading `/dev/fuse`
+//! - the compio thread routes each one to the shard owning it (`shard.rs`);
+//!   each shard flushes its own dirty inodes every `--dirty-sync-secs`
 
 use std::time::Duration;
 
@@ -15,7 +16,6 @@ use autumn_fuse::bridge::{FsRequest, FuseBridge};
 use autumn_fuse::dispatch;
 use autumn_fuse::ops::AutumnFs;
 use autumn_fs::state::FsState;
-use autumn_fs::write;
 use autumn_params::{Positional, Section};
 
 const USAGE: &str = "usage: autumn-fuse --mountpoint <DIR> [options]\nMount autumn-rs KV store as a POSIX filesystem.";
@@ -124,15 +124,17 @@ fn main() -> Result<()> {
         options.push(fuser::MountOption::AllowOther);
     }
 
+    // Before any thread exists (`AutumnFs::new` starts the deadline thread):
+    // every thread inherits the mask, so only `shutdown_on_signal`'s `sigwait`
+    // ever takes SIGTERM / SIGINT. One thread without it takes the signal's
+    // default action and kills the process mid-notify. (The mount creates no
+    // thread; its fusermount3 helper blocks every signal on its own.)
+    let term_signals = block_term_signals().context("block SIGTERM/SIGINT")?;
     let shutdown_tx = tx.clone();
     let fs = AutumnFs::new(tx);
     tracing::info!(mountpoint = %mountpoint.display(), "mounting filesystem");
     let mut session = fuser::Session::new(fs, &mountpoint, &options)?;
     let notifier = session.notifier();
-    // Before any thread exists: every thread inherits the mask, so only
-    // `shutdown_on_signal`'s `sigwait` ever takes SIGTERM / SIGINT. (The mount
-    // creates none; its fusermount3 helper blocks every signal on its own.)
-    let term_signals = block_term_signals().context("block SIGTERM/SIGINT")?;
     // Never on the compio thread: the notify blocks on pages whose reads
     // only that thread can answer (see `inval.rs`).
     let (inval_tx, inval_results, inval_gate) =
@@ -232,7 +234,7 @@ fn main() -> Result<()> {
                     fuse_params.prefetch_mem_mb.get() << 20,
                 )
                 .await;
-                let read_pool = (!read_pool.is_empty()).then_some(read_pool);
+                let read_pool = (!read_pool.is_empty()).then(|| std::rc::Rc::new(read_pool));
 
                 // The invalidator the poll loop calls per
                 // WriterClosed/LeaseRevoked event queues the ino for the
@@ -256,36 +258,31 @@ fn main() -> Result<()> {
 
                 let sync_interval =
                     Duration::from_secs(autumn_fuse::params().dirty_sync_secs.get());
-                let mut last_sync = std::time::Instant::now();
-
+                let shards = autumn_fuse::shard::Shards::spawn(
+                    &state,
+                    autumn_fuse::params().meta_shards.get(),
+                    read_pool,
+                    sync_interval,
+                );
                 loop {
-                    let remaining = (last_sync + sync_interval)
-                        .saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
-                        periodic_sync(&mut state).await;
-                        last_sync = std::time::Instant::now();
-                        continue;
-                    }
-
-                    match compio::time::timeout(remaining, rx.next()).await {
-                        Ok(Some(req)) => {
-                            if !dispatch::handle_request(&mut state, req, read_pool.as_ref())
-                                .await
-                            {
-                                tracing::info!("received Destroy, shutting down");
-                                break;
-                            }
+                    match rx.next().await {
+                        Some(FsRequest::Destroy) => {
+                            tracing::info!("received Destroy, shutting down");
+                            break;
                         }
-                        Ok(None) => {
+                        Some(req) => shards.send(req),
+                        None => {
                             tracing::info!("bridge channel closed, shutting down");
                             break;
                         }
-                        Err(_) => {
-                            periodic_sync(&mut state).await;
-                            last_sync = std::time::Instant::now();
-                        }
                     }
                 }
+                // Each shard flushes its dirty inodes and stops. They hold
+                // each other's queues, so only a Destroy stops them. Requests
+                // still arriving are answered EIO at once.
+                shards.send(FsRequest::Destroy);
+                drop(rx);
+                shards.join().await;
             });
         })
         .context("spawn compio thread")?;
@@ -373,27 +370,4 @@ fn shutdown_on_signal(
         tracing::error!(error = %e, "unmount failed");
     }
     std::process::exit(0);
-}
-
-async fn periodic_sync(state: &mut FsState) {
-    // Unreachable inodes whose data waited for another client to let go.
-    // Cheap when there are none: one empty range scan.
-    if let Err(e) = autumn_fs::extent::sweep_unlink_tombstones(state).await {
-        tracing::warn!(error = %e, "periodic sync: tombstone sweep failed");
-    }
-    if let Err(e) = autumn_fs::segment::sweep_garbage(state).await {
-        tracing::warn!(error = %e, "periodic sync: segment garbage sweep failed");
-    }
-    let dirty: Vec<u64> = state.dirty_inodes.iter().copied().collect();
-    if dirty.is_empty() {
-        return;
-    }
-    tracing::debug!(count = dirty.len(), "periodic sync: flushing dirty inodes");
-    for ino in &dirty {
-        // Best-effort: this only logs. Consuming the sticky record here would
-        // let the application's next fsync answer success over a hole.
-        if let Err(e) = write::flush_inode(state, *ino, write::FlushReport::BestEffort).await {
-            tracing::warn!(ino, error = %e, "periodic sync: flush failed");
-        }
-    }
 }

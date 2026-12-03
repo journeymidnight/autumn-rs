@@ -1,7 +1,8 @@
 //! fuser::Filesystem trait implementation.
 //!
-//! Each callback runs on a fuser thread, sends an FsRequest over the bridge
-//! channel, and blocks waiting for the reply from the compio thread.
+//! Each callback runs on fuser's session thread, sends an FsRequest over the
+//! bridge channel carrying a `Reply` that answers the kernel, and returns at
+//! once (INIT alone waits: fuser answers it from the return value).
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
@@ -29,17 +30,25 @@ fn max_background() -> u16 {
 /// Sends all requests to the compio thread via the bridge channel.
 pub struct AutumnFs {
     tx: futures::channel::mpsc::UnboundedSender<FsRequest>,
+    deadlines: Deadlines,
 }
 
 impl AutumnFs {
     pub fn new(tx: futures::channel::mpsc::UnboundedSender<FsRequest>) -> Self {
-        Self { tx }
+        Self { tx, deadlines: Deadlines::start(reply_timeout()) }
     }
 
-    fn send<T>(&self, make_req: impl FnOnce(Reply<T>) -> FsRequest) -> anyhow::Result<T> {
-        let (reply_tx, reply_rx) = reply_channel();
-        let req = make_req(reply_tx);
-        call_sync(&self.tx, req, reply_rx)
+    /// A reply that `answer` turns into the kernel's answer.
+    fn reply<T: 'static>(&self, answer: impl FnOnce(anyhow::Result<T>) + Send + 'static) -> Reply<T> {
+        self.deadlines.reply(answer)
+    }
+
+    /// Hand `req` to the compio side. A closed channel hands it back, and
+    /// dropping it answers its reply with EIO.
+    fn submit(&self, req: FsRequest) {
+        if self.tx.unbounded_send(req).is_err() {
+            tracing::error!("fs bridge channel closed — replying EIO");
+        }
     }
 }
 
@@ -89,7 +98,8 @@ impl Filesystem for AutumnFs {
         if let Err(e) = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS) {
             tracing::warn!(unsupported = e, "kernel refused FUSE_CACHE_SYMLINKS");
         }
-        match self.send(|reply| FsRequest::Init { reply }) {
+        let (reply, rx) = reply_channel();
+        match call_sync(&self.tx, FsRequest::Init { reply }, rx) {
             Ok(()) => Ok(()),
             Err(e) => {
                 tracing::error!(error = %e, "init failed");
@@ -103,14 +113,14 @@ impl Filesystem for AutumnFs {
     }
 
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match self.send(|r| FsRequest::Lookup {
+        self.submit(FsRequest::Lookup {
             parent,
             name: name.to_owned(),
-            reply: r,
-        }) {
-            Ok((attr, _ino)) => reply.entry(&ttl(), &attr, 0),
-            Err(_) => reply.error(libc::ENOENT),
-        }
+            reply: self.reply(move |res| match res {
+                Ok((attr, _ino)) => reply.entry(&ttl(), &attr, 0),
+                Err(_) => reply.error(libc::ENOENT),
+            }),
+        });
     }
 
     fn forget(&mut self, _req: &Request<'_>, ino: u64, nlookup: u64) {
@@ -118,10 +128,10 @@ impl Filesystem for AutumnFs {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
-        match self.send(|r| FsRequest::GetAttr { ino, reply: r }) {
+        self.submit(FsRequest::GetAttr { ino, reply: self.reply(move |res| match res {
             Ok(attr) => reply.attr(&ttl(), &attr),
             Err(_) => reply.error(libc::ENOENT),
-        }
+        }) });
     }
 
     fn setattr(
@@ -142,7 +152,7 @@ impl Filesystem for AutumnFs {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
-        match self.send(|r| FsRequest::SetAttr {
+        self.submit(FsRequest::SetAttr {
             ino,
             mode,
             uid,
@@ -150,11 +160,11 @@ impl Filesystem for AutumnFs {
             size,
             atime,
             mtime,
-            reply: r,
-        }) {
-            Ok(attr) => reply.attr(&ttl(), &attr),
-            Err(_) => reply.error(libc::EIO),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(attr) => reply.attr(&ttl(), &attr),
+                Err(_) => reply.error(libc::EIO),
+            }),
+        });
     }
 
     fn mkdir(
@@ -166,40 +176,40 @@ impl Filesystem for AutumnFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
-        match self.send(|r| FsRequest::Mkdir {
+        self.submit(FsRequest::Mkdir {
             parent,
             name: name.to_owned(),
             mode,
-            reply: r,
-        }) {
-            Ok(attr) => reply.entry(&ttl(), &attr, 0),
-            Err(e) => {
-                let code = err_to_errno(&e);
-                reply.error(code);
-            }
-        }
+            reply: self.reply(move |res| match res {
+                Ok(attr) => reply.entry(&ttl(), &attr, 0),
+                Err(e) => {
+                    let code = err_to_errno(&e);
+                    reply.error(code);
+                }
+            }),
+        });
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self.send(|r| FsRequest::Rmdir {
+        self.submit(FsRequest::Rmdir {
             parent,
             name: name.to_owned(),
-            reply: r,
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
-        match self.send(|r| FsRequest::Unlink {
+        self.submit(FsRequest::Unlink {
             parent,
             name: name.to_owned(),
-            reply: r,
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn rename(
@@ -232,47 +242,47 @@ impl Filesystem for AutumnFs {
             reply.error(libc::EINVAL);
             return;
         }
-        match self.send(|r| FsRequest::Rename {
+        self.submit(FsRequest::Rename {
             old_parent,
             old_name: old_name.to_owned(),
             new_parent,
             new_name: new_name.to_owned(),
-            reply: r,
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn link(&mut self, _req: &Request<'_>, ino: u64, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        match self.send(|r| FsRequest::Link {
+        self.submit(FsRequest::Link {
             ino,
             parent,
             name: name.to_owned(),
-            reply: r,
-        }) {
-            Ok(attr) => reply.entry(&ttl(), &attr, 0),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(attr) => reply.entry(&ttl(), &attr, 0),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn symlink(&mut self, _req: &Request<'_>, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
-        match self.send(|r| FsRequest::Symlink {
+        self.submit(FsRequest::Symlink {
             parent,
             name: link_name.to_owned(),
             target: target.as_os_str().as_bytes().to_vec(),
-            reply: r,
-        }) {
-            Ok(attr) => reply.entry(&ttl(), &attr, 0),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(attr) => reply.entry(&ttl(), &attr, 0),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn readlink(&mut self, _req: &Request<'_>, ino: u64, reply: ReplyData) {
-        match self.send(|r| FsRequest::Readlink { ino, reply: r }) {
+        self.submit(FsRequest::Readlink { ino, reply: self.reply(move |res: anyhow::Result<Vec<u8>>| match res {
             Ok(target) => reply.data(&target),
             Err(e) => reply.error(err_to_errno(&e)),
-        }
+        }) });
     }
 
     fn create(
@@ -285,30 +295,30 @@ impl Filesystem for AutumnFs {
         flags: i32,
         reply: ReplyCreate,
     ) {
-        match self.send(|r| FsRequest::Create {
+        self.submit(FsRequest::Create {
             parent,
             name: name.to_owned(),
             mode,
             flags,
-            reply: r,
-        }) {
-            Ok((attr, fh)) => reply.created(&ttl(), &attr, 0, fh, 0),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok((attr, fh)) => reply.created(&ttl(), &attr, 0, fh, 0),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        match self.send(|r| FsRequest::Open {
+        self.submit(FsRequest::Open {
             ino,
             flags,
-            reply: r,
-        }) {
-            // Every open goes through the kernel page cache; whether the
-            // cached pages survive this open is the dispatcher's call
-            // (`open_keeps_page_cache`).
-            Ok((fh, open_flags)) => reply.opened(fh, open_flags),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                // Every open goes through the kernel page cache; whether the
+                // cached pages survive this open is the dispatcher's call
+                // (`open_keeps_page_cache`).
+                Ok((fh, open_flags)) => reply.opened(fh, open_flags),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn read(
@@ -365,15 +375,15 @@ impl Filesystem for AutumnFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        match self.send(|r| FsRequest::Write {
+        self.submit(FsRequest::Write {
             ino,
             offset,
             data: data.to_vec(),
-            reply: r,
-        }) {
-            Ok(written) => reply.written(written),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(written) => reply.written(written),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn flush(
@@ -384,10 +394,10 @@ impl Filesystem for AutumnFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        match self.send(|r| FsRequest::Flush { ino, reply: r }) {
+        self.submit(FsRequest::Flush { ino, reply: self.reply(move |res| match res {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(err_to_errno(&e)),
-        }
+        }) });
     }
 
     fn release(
@@ -400,26 +410,26 @@ impl Filesystem for AutumnFs {
         flush: bool,
         reply: ReplyEmpty,
     ) {
-        match self.send(|r| FsRequest::Release {
+        self.submit(FsRequest::Release {
             ino,
             flags,
             flush,
-            reply: r,
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn fsync(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, datasync: bool, reply: ReplyEmpty) {
-        match self.send(|r| FsRequest::Fsync {
+        self.submit(FsRequest::Fsync {
             ino,
             datasync,
-            reply: r,
-        }) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn opendir(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
@@ -434,28 +444,28 @@ impl Filesystem for AutumnFs {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
-        match self.send(|r| FsRequest::Readdir {
+        self.submit(FsRequest::Readdir {
             ino,
             offset,
-            reply: r,
-        }) {
-            Ok(entries) => {
-                for e in entries {
-                    // M1: core entries carry a DT_* byte;
-                    // convert to fuser::FileType at the reply boundary.
-                    if reply.add(
-                        e.ino,
-                        e.offset,
-                        crate::attr::dt_to_filetype(e.kind),
-                        &e.name,
-                    ) {
-                        break; // buffer full
+            reply: self.reply(move |res: anyhow::Result<Vec<ReaddirEntry>>| match res {
+                Ok(entries) => {
+                    for e in entries {
+                        // M1: core entries carry a DT_* byte;
+                        // convert to fuser::FileType at the reply boundary.
+                        if reply.add(
+                            e.ino,
+                            e.offset,
+                            crate::attr::dt_to_filetype(e.kind),
+                            &e.name,
+                        ) {
+                            break; // buffer full
+                        }
                     }
+                    reply.ok();
                 }
-                reply.ok();
-            }
-            Err(e) => reply.error(err_to_errno(&e)),
-        }
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
     }
 
     fn releasedir(
@@ -470,7 +480,7 @@ impl Filesystem for AutumnFs {
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
-        match self.send(|r| FsRequest::Statfs { reply: r }) {
+        self.submit(FsRequest::Statfs { reply: self.reply(move |res: anyhow::Result<StatfsData>| match res {
             Ok(s) => reply.statfs(
                 s.blocks, s.bfree, s.bavail, s.files, s.ffree, s.bsize, s.namelen, 0,
             ),
@@ -487,7 +497,7 @@ impl Filesystem for AutumnFs {
                     0,       // frsize
                 );
             }
-        }
+        }) });
     }
 }
 

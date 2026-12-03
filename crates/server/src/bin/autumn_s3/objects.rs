@@ -335,7 +335,7 @@ async fn release_if_idle(st: &mut FsState, ino: u64) {
     if let Err(e) = lease::release(&client, &id, ino).await {
         tracing::warn!(ino, error = %e, "releasing a GET pin failed; its TTL ends it");
     }
-    if st.unlinked_open.remove(&ino) {
+    if st.unlinked_open.borrow_mut().remove(&ino) {
         // Released above, so this client no longer stops the reclaimer.
         autumn_fs::extent::reclaim_now_or_later(st, ino).await;
     }
