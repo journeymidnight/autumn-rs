@@ -24,7 +24,7 @@ The lack of discard accounting for old-format inline WAL is a separate historica
 
 1. **Coverage**: every WAL record before the checkpoint cursor C that recovery needs is covered by the SSTs referenced by that checkpoint, or has been superseded by a persisted newer version or delete record. Live payloads pointed to by a VP remain protected by GC's liveness check.
 2. **Advance after ACK**: the new table set is published and `durable_ckpt_vp` updated only after the checkpoint has been persisted successfully; on failure or an uncertain outcome, nothing advances and GC is not relaxed.
-3. **Single snapshot**: the table set, the cursor and the fence floors form one consistent checkpoint under `publish_lock`; an old SST set must not be stitched together with the cursor of a flush that finished later.
+3. **Single snapshot**: the table set, the cursor and the lease table form one consistent checkpoint under `publish_lock`; an old SST set must not be stitched together with the cursor of a flush that finished later.
 4. **No regression**: within a log stream, old and new boundaries are compared by actual member position and offset, not by numeric extent ID; an existing durable cursor must not be pulled back by an old SST header.
 5. **Write isolation**: writes after boundary C do not have to be included in this compact, but must not be mistaken for data that landed in an SST before C.
 6. **Topology isolation**: when split/merge, owner fencing, tail rotation, GC and similar operations change log membership, an old proof must be re-validated or discarded; cursor comparisons must not be applied across streams or owner epochs.
@@ -68,7 +68,7 @@ Scope: `background.rs::do_compact`, `checkpoint_and_truncate_row_prefix`, `compa
 - A minor compact does not force a full drain; it keeps using the latest safe durable boundary unless a valid new coverage proof already exists.
 - Under `publish_lock`, re-read the latest durable cursor and the current SST set; replace the inputs with the compact output, and keep any new flush SSTs that were published successfully in the meantime.
 - Compare the proven boundary and the current durable boundary only within the same valid log member order, and choose the safe value that does not regress. If a concurrent flush has already moved ahead, this compact's older C must not overwrite it.
-- Pass the table set, the boundary and the fence floors to `save_table_locs_raw` together.
+- Pass the table set, the boundary and the lease table to `save_table_locs_raw` together.
 - After the checkpoint succeeds, update the SST set and `durable_ckpt_vp` in the same publish critical section; a successful no-op publish also updates that cell.
 - The `(0,0)` fallback keeps the conservative recovery path; if the fallback produces a valid new checkpoint, the runtime cell should match it.
 - Do not rewrite every SST header to advance the global checkpoint; old SST headers may keep their original content boundary.

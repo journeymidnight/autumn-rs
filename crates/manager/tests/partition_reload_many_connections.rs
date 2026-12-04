@@ -84,7 +84,7 @@ fn a_reload_with_many_open_connections_keeps_the_ps_alive() {
                 key: b"y/after-reload".to_vec(),
                 expires_at: 0,
                 region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             };

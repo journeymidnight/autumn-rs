@@ -114,7 +114,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         let page = 300 << 10;
         for (burst, seed) in [("A", 1u8), ("B", 2), ("C", 3)] {
             for i in 0..5 {
-                c.put(format!("kvc/{burst}{i}").as_bytes(), val(page, seed), none).await.unwrap();
+                c.put(format!("kvc/{burst}{i}").as_bytes(), val(page, seed), none.clone()).await.unwrap();
                 settle(&m).await;
             }
         }
@@ -149,36 +149,42 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         assert_eq!(dest, vec![2; page], "read on its own");
 
         let big = 100 << 10; // a bulk put: what the tier holds
-        let fenced = WriteOptions::fenced(WriteLease { inode_hint: 5, lease_epoch: 1 });
+        let holder = autumn_client::lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "test");
+        let want = autumn_client::lease::Want::new(b"kvc/lease".to_vec(), autumn_rpc::lease_rpc::MODE_WRITE);
+        let v = match c.lease_acquire_waiting(&holder, &[want], Duration::from_secs(20)).await.pop().unwrap() {
+            Ok(autumn_client::lease::Grant::Granted { version, .. }) => version,
+            other => panic!("writer slot: {other:?}"),
+        };
+        let fenced = WriteOptions::fenced(WriteLease::new(&b"kvc/lease"[..], v));
 
         // A durable write of a held key replaces it (a fenced put takes the
         // durable path).
-        c.put(b"kvc/m", val(big, 11), none).await.unwrap();
-        c.put(b"kvc/m", val(big, 12), fenced).await.unwrap();
+        c.put(b"kvc/m", val(big, 11), none.clone()).await.unwrap();
+        c.put(b"kvc/m", val(big, 12), fenced.clone()).await.unwrap();
         assert_eq!(get(&c, b"kvc/m").await, Some(vec![12; big]), "the durable write is newer than the held value");
 
         // A held put behind an older durable write of its key, not yet
         // applied, is written durably too: the older write landing later must
         // not drop it (checked after the restart below).
-        let (older, newer) = futures::join!(c.put(b"kvc/r", val(8 << 20, 21), fenced), c.put(b"kvc/r", val(1 << 20, 22), none));
+        let (older, newer) = futures::join!(c.put(b"kvc/r", val(8 << 20, 21), fenced.clone()), c.put(b"kvc/r", val(1 << 20, 22), none.clone()));
         older.unwrap();
         newer.unwrap();
         assert_eq!(get(&c, b"kvc/r").await, Some(vec![22; 1 << 20]));
 
         // Conditional writes compare against the held value.
         let x = val(big, 13);
-        c.put(b"kvc/c", x.clone(), none).await.unwrap();
-        assert!(!c.compare_put(b"kvc/c", None, Some(Bytes::from_static(b"y")), none).await.unwrap(), "present in memory");
-        assert!(c.compare_put(b"kvc/c", Some(&x[..64]), Some(Bytes::from_static(b"no")), none).await.is_ok());
+        c.put(b"kvc/c", x.clone(), none.clone()).await.unwrap();
+        assert!(!c.compare_put(b"kvc/c", None, Some(Bytes::from_static(b"y")), none.clone()).await.unwrap(), "present in memory");
+        assert!(c.compare_put(b"kvc/c", Some(&x[..64]), Some(Bytes::from_static(b"no")), none.clone()).await.is_ok());
         assert_eq!(get(&c, b"kvc/c").await, Some(x.to_vec()), "a mismatching expectation leaves it");
 
         // A delete removes a held key.
-        c.put(b"kvc/d", val(big, 14), none).await.unwrap();
-        c.delete(b"kvc/d", none).await.unwrap();
+        c.put(b"kvc/d", val(big, 14), none.clone()).await.unwrap();
+        c.delete(b"kvc/d", none.clone()).await.unwrap();
         assert_eq!(get(&c, b"kvc/d").await, None);
 
         // A TTL holds in memory too.
-        c.put(b"kvc/t", val(big, 15), none.with_ttl(Duration::from_secs(2))).await.unwrap();
+        c.put(b"kvc/t", val(big, 15), none.clone().with_ttl(Duration::from_secs(2))).await.unwrap();
         assert!(get(&c, b"kvc/t").await.is_some());
         compio::time::sleep(Duration::from_secs(4)).await;
         assert_eq!(get(&c, b"kvc/t").await, None, "expired in memory");
@@ -186,7 +192,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         // Held: a batch of covered keys (MSG_BATCH_PUT), small or adding up
         // past the bulk cut.
         let n = held_by(&m, async {
-            for r in c.put_many(&[(&b"kvc/b1"[..], val(100, 4)), (&b"kvc/b2"[..], val(100, 5))], none).await {
+            for r in c.put_many(&[(&b"kvc/b1"[..], val(100, 4)), (&b"kvc/b2"[..], val(100, 5))], none.clone()).await {
                 r.unwrap();
             }
         })
@@ -195,7 +201,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         let part = 30 << 10;
         let n = held_by(&m, async {
             for r in c
-                .put_many(&[(&b"kvc/bb1"[..], val(part, 6)), (&b"kvc/bb2"[..], val(part, 7)), (&b"kvc/bb3"[..], val(part, 8))], none)
+                .put_many(&[(&b"kvc/bb1"[..], val(part, 6)), (&b"kvc/bb2"[..], val(part, 7)), (&b"kvc/bb3"[..], val(part, 8))], none.clone())
                 .await
             {
                 r.unwrap();
@@ -208,7 +214,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         // A batch behind an older durable write of one of its keys, not yet
         // applied, is written durably as a whole.
         let rb = [(&b"kvc/rb"[..], val(100, 24))];
-        let (older, newer) = futures::join!(c.put(b"kvc/rb", val(8 << 20, 23), fenced), c.put_many(&rb, none));
+        let (older, newer) = futures::join!(c.put(b"kvc/rb", val(8 << 20, 23), fenced.clone()), c.put_many(&rb, none.clone()));
         older.unwrap();
         for r in newer {
             r.unwrap();
@@ -219,7 +225,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         // later value wins.
         let dup = [(&b"kvc/dup"[..], val(100, 27)), (&b"kvc/dup"[..], val(100, 28))];
         let n = held_by(&m, async {
-            for r in c.put_many(&dup, none).await {
+            for r in c.put_many(&dup, none.clone()).await {
                 r.unwrap();
             }
         })
@@ -231,47 +237,47 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         // back what it had put in and is written durably.
         let over_keys: Vec<Vec<u8>> = (0..80).map(|i| format!("kvc/over{i:02}").into_bytes()).collect();
         let over: Vec<(&[u8], Bytes)> = over_keys.iter().map(|k| (&k[..], val(60 << 10, 30))).collect();
-        for r in c.put_many(&over, none).await {
+        for r in c.put_many(&over, none.clone()).await {
             r.unwrap();
         }
         assert_eq!(get(&c, b"kvc/over79").await, Some(vec![30; 60 << 10]));
 
         // Held: a small single put (MSG_PUT); a fenced one is not.
-        assert_eq!(held_by(&m, async { c.put(b"kvc/small", b"inline", none).await.unwrap() }).await, 1);
-        assert_eq!(held_by(&m, async { c.put(b"kvc/sfenced", b"fenced", fenced).await.unwrap() }).await, 0);
+        assert_eq!(held_by(&m, async { c.put(b"kvc/small", b"inline", none.clone()).await.unwrap() }).await, 1);
+        assert_eq!(held_by(&m, async { c.put(b"kvc/sfenced", b"fenced", fenced.clone()).await.unwrap() }).await, 0);
         assert_eq!(get(&c, b"kvc/small").await.as_deref(), Some(&b"inline"[..]));
 
         // Not held: a value larger than the whole budget, a batch with an
         // uncovered key, an uncovered key.
         let n = held_by(&m, async {
-            c.put(b"kvc/huge", val(5 << 20, 9), none).await.unwrap();
-            for r in c.put_many(&[(&b"kvc/mix"[..], val(100, 25)), (&b"fs/mix"[..], val(100, 26))], none).await {
+            c.put(b"kvc/huge", val(5 << 20, 9), none.clone()).await.unwrap();
+            for r in c.put_many(&[(&b"kvc/mix"[..], val(100, 25)), (&b"fs/mix"[..], val(100, 26))], none.clone()).await {
                 r.unwrap();
             }
-            c.put(b"fs/x", b"durable", none).await.unwrap();
+            c.put(b"fs/x", b"durable", none.clone()).await.unwrap();
         })
         .await;
         assert_eq!(n, 0);
-        assert_eq!(held_by(&m, async { c.put(b"kvc/held", val(big, 16), none).await.unwrap() }).await, 1);
+        assert_eq!(held_by(&m, async { c.put(b"kvc/held", val(big, 16), none.clone()).await.unwrap() }).await, 1);
 
         // The rank reaches the tier on both writes. With the tier filled (and
         // landed), a value 1M tokens deep is worth 250 s less than anything
         // written or read in this test, so it may evict none of it: it is not
         // held. The same at rank 0 is.
         for i in 0..14 {
-            c.put(format!("kvc/fill{i}").as_bytes(), val(page, 39), none).await.unwrap();
+            c.put(format!("kvc/fill{i}").as_bytes(), val(page, 39), none.clone()).await.unwrap();
             settle(&m).await;
         }
-        let deep = none.with_evict_rank(1_000_000);
+        let deep = none.clone().with_evict_rank(1_000_000);
         assert_eq!(held_by(&m, async { c.put(b"kvc/deep", val(page, 40), deep).await.unwrap() }).await, 0, "ranked below everything held");
-        assert_eq!(held_by(&m, async { c.put(b"kvc/shallow", val(page, 41), none).await.unwrap() }).await, 1, "the same at rank 0");
+        assert_eq!(held_by(&m, async { c.put(b"kvc/shallow", val(page, 41), none.clone()).await.unwrap() }).await, 1, "the same at rank 0");
         settle(&m).await;
         // Eight small values make a batch larger than any room left, so it
         // has to evict.
         let small: Vec<Vec<u8>> = (0..8).map(|i| format!("kvc/bdeep{i}").into_bytes()).collect();
         let items: Vec<(&[u8], Bytes)> = small.iter().map(|k| (k.as_slice(), val(60 << 10, 42))).collect();
         let n = held_by(&m, async {
-            for r in c.put_many_ranked(&items, &[1_000_000; 8], none).await {
+            for r in c.put_many_ranked(&items, &[1_000_000; 8], none.clone()).await {
                 r.unwrap();
             }
         })
@@ -279,7 +285,7 @@ fn memory_tier_holds_covered_puts_and_writes_them_behind() {
         assert_eq!(n, 0, "a batch ranked below everything held");
         let items: Vec<(&[u8], Bytes)> = (0..4).map(|i| (&b"kvc/bshallow"[..], val(60 << 10, 43 + i))).collect();
         let n = held_by(&m, async {
-            for r in c.put_many_ranked(&items[..1], &[0], none).await {
+            for r in c.put_many_ranked(&items[..1], &[0], none.clone()).await {
                 r.unwrap();
             }
         })

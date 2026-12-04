@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
-use autumn_client::mgr_lease::{self as lease, AcquireResult};
+use autumn_fs::ino_lease::{self as lease, AcquireResult};
 use autumn_client::ClusterClient;
 use autumn_fs::dir::DirChild;
 use autumn_fs::read::{self, ReadPlan};
 use autumn_fs::schema::{self, InodeMeta, DT_DIR};
 use autumn_fs::state::{FsState, FuseLease};
 use autumn_fs::{dir, key, publish};
-use autumn_rpc::manager_rpc::LEASE_MODE_STABLE;
+use autumn_rpc::lease_rpc::MODE_STABLE as LEASE_MODE_STABLE;
 
 use crate::listing::{list_page, DirSource, Item};
 use crate::s3::ObjectRow;
@@ -216,7 +216,7 @@ pub async fn stat(fs: &Fs, bucket: &str, key: &str) -> Result<Option<Stat>> {
 
 /// How long an unused STABLE pin is kept before it is handed back. Ranged
 /// GETs of one file arrive one after another (the weight streamer, a Lance
-/// scan); without the linger each would pay a manager acquire and release.
+/// scan); without the linger each would pay a lease acquire and release.
 /// While it lingers a mount's writer on the file gets EBUSY, so it is short
 /// (`--pin-linger-ms`).
 fn pin_linger() -> Duration {
@@ -249,7 +249,7 @@ pub struct Pin {
 
 impl Pin {
     /// Whether the lease is still held. A heartbeat that finds it gone (a
-    /// manager failover forgets STABLE) or a lost invalidation stream drops
+    /// partition reopen forgets STABLE) or a lost invalidation stream drops
     /// it; a GET then stops rather than risk streaming a changed file.
     pub fn alive(&self) -> bool {
         self.held.borrow().get(&self.ino).is_some_and(|l| l.mode == LEASE_MODE_STABLE)
@@ -291,9 +291,9 @@ async fn pin_locked(st: &mut FsState, ino: u64) -> Result<(), OpenError> {
             );
             Ok(())
         }
-        AcquireResult::Conflict { manager_message } | AcquireResult::RevokePending { manager_message, .. } => {
-            Err(OpenError::Busy(manager_message))
-        }
+        AcquireResult::Conflict { message } => Err(OpenError::Busy(message)),
+        AcquireResult::RevokePending { eta } => Err(OpenError::Busy(format!("a revoke is pending for {eta:?}"))),
+        AcquireResult::NotFound => Err(OpenError::Busy("no inode".to_string())),
     }
 }
 

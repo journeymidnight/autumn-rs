@@ -604,7 +604,7 @@ pub(crate) async fn get_value(
     get_value_inner(read, part).await
 }
 
-/// A decoded `MSG_COMPARE_WRITE`: a tail value or a delete, TTL, fence.
+/// A decoded `MSG_COMPARE_WRITE`: a tail value or a delete, TTL, lease.
 pub(crate) struct Conditional {
     pub(crate) region_epoch: u64,
     pub(crate) key: Vec<u8>,
@@ -612,7 +612,7 @@ pub(crate) struct Conditional {
     /// Some writes this value; None deletes the key.
     pub(crate) value: Option<autumn_transport::RegBytes>,
     pub(crate) expires_at: u64,
-    pub(crate) inode_hint: u64,
+    pub(crate) lease_name: Vec<u8>,
     pub(crate) lease_epoch: u64,
 }
 
@@ -631,22 +631,39 @@ pub(crate) fn decode_conditional(
         expected: req.expected,
         value: (!req.delete).then(|| bulk_value.unwrap_or_default()),
         expires_at: req.expires_at,
-        inode_hint: req.inode_hint,
+        lease_name: req.lease_name,
         lease_epoch: req.lease_epoch,
     })
 }
 
-/// A conditional write, run by the partition write actor in arrival order.
-/// The comparison reads committed state, so the caller has first committed
-/// any write to `req.key` still queued or in flight. A guarded write that
-/// holds joins `pending` and commits with the next group-commit batch,
-/// answering `outer` from there like any put; a failed comparison is
-/// answered at once, or once a floor it raised is durable.
+/// The region, range and freeze checks of a conditional write, made before
+/// anything else: before its lease is asked about, and again after the
+/// comparison's reads.
+pub(crate) fn conditional_admissible(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result<(), (StatusCode, String)> {
+    let p = part.borrow();
+    check_region_epoch(p.part_id, p.region_epoch, req.region_epoch)?;
+    if !in_range(&p.rg, &req.key) {
+        return Err((StatusCode::InvalidArgument, "key is out of range".into()));
+    }
+    if p.merge_freeze.is_halted() || p.frozen_for_split.get().is_some() {
+        return Err((StatusCode::Unavailable, "partition frozen; refresh routing".into()));
+    }
+    Ok(())
+}
+
+/// A conditional write, run by the partition write actor in arrival order,
+/// its lease already admitted (`admit`: another partition's word it rests
+/// on). The comparison reads committed state, so the caller has first
+/// committed any write to `req.key` still queued or in flight. A guarded
+/// write that holds joins `pending` and commits with the next group-commit
+/// batch, answering `outer` from there like any put; a failed comparison is
+/// answered at once.
 pub(crate) async fn compare_write_admit(
     req: Conditional,
     part: &Rc<RefCell<PartitionData>>,
     pending: &mut crate::PendingWrites,
     outer: futures::channel::oneshot::Sender<HandlerResult>,
+    admit: Option<crate::lease::validate::AdmitGuard>,
 ) {
     let key = req.key.clone();
     // In the body, as `enqueue_put` does: a frame-level error reads as a
@@ -656,9 +673,8 @@ pub(crate) async fn compare_write_admit(
         let _ = outer.send(Ok(rkyv_encode(&PutResp { code: CODE_VALUE_TOO_LARGE, message, key })));
         return;
     }
-    let conflict = |key: Vec<u8>| PutResp { code: CODE_PRECONDITION, message: "compare_put conflict".into(), key };
-    let (raised, matches) = match compare(&req, part).await {
-        Ok(Compared::Decided { raised, matches }) => (raised, matches),
+    let matches = match compare(&req, part).await {
+        Ok(Compared::Decided(matches)) => matches,
         Ok(Compared::Fenced(message)) => {
             let _ = outer.send(Ok(rkyv_encode(&PutResp { code: CODE_FENCED, message, key })));
             return;
@@ -668,62 +684,28 @@ pub(crate) async fn compare_write_admit(
             return;
         }
     };
-    if !matches && !raised {
+    if !matches {
         // Body-level conflict is terminal, unlike stale-region frame errors.
-        let _ = outer.send(Ok(rkyv_encode(&conflict(key))));
+        let conflict = PutResp { code: CODE_PRECONDITION, message: "compare_put conflict".into(), key };
+        let _ = outer.send(Ok(rkyv_encode(&conflict)));
         return;
     }
-    // The reply rides the last record queued: the guarded write when the
-    // comparison holds, else the floor bump, so a failed comparison is
-    // reported only once a raised floor is durable.
-    let mut replier = Some(if matches {
-        WriteResponder::Put { outer, key: key.clone() }
-    } else {
-        WriteResponder::Conflict { outer, key: key.clone() }
+    let resp = WriteResponder::Put { outer, key: key.clone(), _admit: admit };
+    pending.push(match req.value {
+        Some(value) => WriteRequest {
+            op: WriteOp::Put { user_key: Bytes::from(key), value, expires_at: req.expires_at },
+            resp,
+        },
+        None => WriteRequest { op: WriteOp::Delete { user_key: key }, resp },
     });
-    if raised {
-        pending.push(WriteRequest {
-            op: WriteOp::FenceBump { ino: req.inode_hint, epoch: req.lease_epoch },
-            resp: if matches { WriteResponder::Fence } else { replier.take().expect("unused") },
-        });
-    }
-    if matches {
-        let resp = replier.take().expect("unused");
-        pending.push(match req.value {
-            Some(value) => WriteRequest {
-                op: WriteOp::Put { user_key: Bytes::from(key), value, expires_at: req.expires_at },
-                resp,
-            },
-            None => WriteRequest { op: WriteOp::Delete { user_key: key }, resp },
-        });
-    }
 }
 
 enum Compared {
-    Decided { raised: bool, matches: bool },
+    Decided(bool),
     Fenced(String),
 }
 
 async fn compare(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result<Compared, (StatusCode, String)> {
-    let check = || {
-        let p = part.borrow();
-        check_region_epoch(p.part_id, p.region_epoch, req.region_epoch)?;
-        if !in_range(&p.rg, &req.key) {
-            return Err((StatusCode::InvalidArgument, "key is out of range".into()));
-        }
-        if p.merge_freeze.is_halted() || p.frozen_for_split.get().is_some() {
-            return Err((StatusCode::Unavailable, "partition frozen; refresh routing".into()));
-        }
-        Ok(())
-    };
-    check()?;
-    // Fence before comparing, and only after the range check so a misrouted
-    // request can never raise a floor. A raised floor is made durable
-    // whether or not the comparison holds.
-    let raised = match part.borrow().fence_floors.check_and_bump(req.inode_hint, req.lease_epoch) {
-        Ok(raised) => raised,
-        Err(message) => return Ok(Compared::Fenced(message)),
-    };
     let matches = match &req.expected {
         // Absence needs no value read: a large value would otherwise be
         // fetched from the log just to learn that it is there.
@@ -740,9 +722,14 @@ async fn compare(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result
             }
         }
     };
-    // A paged lookup can yield while maintenance freezes or splits the range.
-    check()?;
-    Ok(Compared::Decided { raised, matches })
+    // A paged lookup can yield while maintenance freezes or splits the range,
+    // and the drain before it may have changed a writer slot issued here.
+    conditional_admissible(req, part)?;
+    let p = part.borrow();
+    if !req.lease_name.is_empty() && in_range(&p.rg, &req.lease_name) && !p.leases.writer_is(&req.lease_name, req.lease_epoch) {
+        return Ok(Compared::Fenced(format!("lease epoch {} is not the writer slot of its name", req.lease_epoch)));
+    }
+    Ok(Compared::Decided(matches))
 }
 
 #[allow(clippy::await_holding_refcell_ref)]

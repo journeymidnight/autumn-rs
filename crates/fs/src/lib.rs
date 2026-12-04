@@ -15,6 +15,7 @@ pub mod convert_v7;
 pub mod dir;
 pub mod extent;
 pub mod geom;
+pub mod ino_lease;
 pub mod key;
 pub mod lease_tasks;
 pub mod meta;

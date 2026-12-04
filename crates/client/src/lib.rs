@@ -14,8 +14,7 @@ use bytes::Bytes;
 
 /// Leases issued by partition servers, named like keys.
 pub mod lease;
-/// The manager's inode leases, which the fs layer uses until it moves to
-/// `lease`.
+/// The manager's inode leases (only their own tests use them).
 pub mod mgr_lease;
 
 // ── Re-exports for SDK consumers ────────────────────────────────────────────
@@ -72,10 +71,9 @@ pub enum AutumnError {
         size: u64,
         cap: u64,
     },
-    /// Lease write fencing: the PS fence floor rejected this write — a HIGHER
-    /// lease epoch has been seen for this inode, i.e. this writer's
-    /// lease was revoked. The caller must stop writing under this lease
-    /// and re-acquire.
+    /// The write's lease epoch is not the writer slot of its lease name (the
+    /// writer was deposed, or its lease expired or was released). The caller
+    /// must stop writing under this lease and acquire it again.
     Fenced(String),
     /// the PS refused this request — the connection is not
     /// authorized for the key range (no valid capability token, key outside the
@@ -272,6 +270,7 @@ impl NamespaceScope<'_> {
         opts: WriteOptions,
     ) -> std::result::Result<(), AutumnError> {
         let bound = self.binding.bind_key(key)?;
+        let opts = WriteOptions { lease: opts.lease.bound(&self.binding)?, ..opts };
         self.client.put_bound(&bound, value.into_value(), opts).await
     }
 
@@ -282,7 +281,7 @@ impl NamespaceScope<'_> {
 
     pub async fn delete(&self, key: &[u8], opts: WriteOptions) -> std::result::Result<(), AutumnError> {
         let bound = self.binding.bind_key(key)?;
-        self.client.delete_opts(&bound, opts.lease).await
+        self.client.delete_opts(&bound, opts.lease.bound(&self.binding)?).await
     }
 
     pub async fn head(&self, key: &[u8]) -> std::result::Result<KeyMeta, AutumnError> {
@@ -316,22 +315,34 @@ impl NamespaceScope<'_> {
     }
 }
 
-/// Write-fencing identity stamped on lease-covered
-/// puts. `ANON` (all-zero) = anonymous write, PS skips fencing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The lease a write is made under: a lease name, relative to the binding
+/// and bound like a key, and the epoch of the writer slot held on it (the
+/// grant's `version`). The partition accepts the write only while that is
+/// the name's writer slot. `ANON` (empty name) = no check.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteLease {
-    /// Inode this write belongs to (fuse ino). 0 = anonymous.
-    pub inode_hint: u64,
-    /// Manager lease version (`MgrInodeLeaseRecord.version`) the writer
-    /// holds for that inode.
+    pub name: Bytes,
     pub lease_epoch: u64,
 }
 
 impl WriteLease {
-    pub const ANON: WriteLease = WriteLease {
-        inode_hint: 0,
-        lease_epoch: 0,
-    };
+    pub const ANON: WriteLease = WriteLease { name: Bytes::new(), lease_epoch: 0 };
+
+    pub fn new(name: impl Into<Bytes>, lease_epoch: u64) -> Self {
+        WriteLease { name: name.into(), lease_epoch }
+    }
+
+    pub fn is_anon(&self) -> bool {
+        self.name.is_empty()
+    }
+
+    /// The lease as the wire carries it: the name bound by `binding`.
+    fn bound(&self, binding: &NamespaceBinding) -> std::result::Result<WriteLease, AutumnError> {
+        match self.is_anon() {
+            true => Ok(WriteLease::ANON),
+            false => Ok(WriteLease { name: Bytes::from(binding.bind_key(&self.name)?), lease_epoch: self.lease_epoch }),
+        }
+    }
 }
 
 /// A value `put` takes: `Bytes` and `Vec<u8>` move in without a copy (a large
@@ -398,7 +409,7 @@ impl IntoValue for &Vec<u8> {
 
 /// Options of every write: `put`, `put_many`, `delete`, `delete_many`,
 /// `compare_put`. The default is no TTL and no lease fence.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WriteOptions {
     /// Time to live, rounded up to whole seconds (a zero one is one second);
     /// `None` = never expires. Deletes ignore it.
@@ -415,16 +426,16 @@ pub struct WriteOptions {
 
 impl WriteOptions {
     /// No TTL, fenced on `lease`.
-    pub fn fenced(lease: WriteLease) -> Self {
-        WriteOptions { ttl: None, lease, evict_rank: 0 }
+    pub fn fenced(lease: impl Into<WriteLease>) -> Self {
+        WriteOptions { ttl: None, lease: lease.into(), evict_rank: 0 }
     }
 
     pub fn with_ttl(self, ttl: Duration) -> Self {
         WriteOptions { ttl: Some(ttl), ..self }
     }
 
-    pub fn with_lease(self, lease: WriteLease) -> Self {
-        WriteOptions { lease, ..self }
+    pub fn with_lease(self, lease: impl Into<WriteLease>) -> Self {
+        WriteOptions { lease: lease.into(), ..self }
     }
 
     pub fn with_evict_rank(self, evict_rank: u32) -> Self {
@@ -3559,18 +3570,20 @@ impl ClusterClient {
         opts: WriteOptions,
     ) -> std::result::Result<(), AutumnError> {
         let bound = self.binding.bind_key(key)?;
+        let opts = WriteOptions { lease: opts.lease.bound(&self.binding)?, ..opts };
         self.put_bound(&bound, value.into_value(), opts).await
     }
 
-    /// `put` over an ALREADY-bound wire key; `raw()` / `rescope` views call
-    /// it with their own key transform. D7.
+    /// `put` over an ALREADY-bound wire key and lease; `raw()` / `rescope`
+    /// views call it with their own key transform. D7.
     async fn put_bound(
         &self,
         key: &[u8],
         value: RegBytes,
         opts: WriteOptions,
     ) -> std::result::Result<(), AutumnError> {
-        self.put_opts(key, value, opts.expires_at(), opts.lease, opts.evict_rank).await
+        let expires_at = opts.expires_at();
+        self.put_opts(key, value, expires_at, opts.lease, opts.evict_rank).await
     }
 
     /// Conditional write, decided on the PS in arrival order: when the key's
@@ -3605,7 +3618,7 @@ impl ClusterClient {
             return Err(AutumnError::ValueTooLarge { size, cap: CLIENT_PUT_HARD_CAP });
         }
         let key = self.binding.bind_key(key)?;
-        let (expires_at, lease) = (opts.expires_at(), opts.lease);
+        let (expires_at, lease) = (opts.expires_at(), opts.lease.bound(&self.binding)?);
         let response = self
             .call_ps_for_key_bulk(
                 CallKind::Conditional,
@@ -3619,7 +3632,7 @@ impl ClusterClient {
                         expected: expected.map(<[u8]>::to_vec),
                         delete: value.is_none(),
                         expires_at,
-                        inode_hint: lease.inode_hint,
+                        lease_name: lease.name.to_vec(),
                         lease_epoch: lease.lease_epoch,
                     })
                 },
@@ -3701,7 +3714,7 @@ impl ClusterClient {
                 key: key.clone(),
                 expires_at,
                 region_epoch,
-                inode_hint: lease.inode_hint,
+                lease_name: lease.name.to_vec(),
                 lease_epoch: lease.lease_epoch,
                 evict_rank,
             });
@@ -4894,8 +4907,9 @@ impl ClusterClient {
             return items.iter().map(|_| Err(AutumnError::InvalidArgument(why.clone()))).collect();
         }
         let items: Vec<(&[u8], RegBytes)> = items.iter().map(|(k, v)| (*k, v.clone().into())).collect();
+        let expires_at = opts.expires_at();
         let leases = vec![opts.lease; items.len()];
-        self.batch_put(&items, ranks, opts.expires_at(), &leases).await
+        self.batch_put(&items, ranks, expires_at, &leases).await
     }
 
     /// `put_many` with item `i` fenced on `leases[i]`: one batch for the data
@@ -5053,17 +5067,26 @@ impl ClusterClient {
         let mut groups: std::collections::HashMap<u64, Vec<(usize, Vec<u8>, RegBytes)>> =
             std::collections::HashMap::new();
         let mut bulk_only: Vec<(usize, Vec<u8>, RegBytes)> = Vec::new();
+        let mut bound_leases = Vec::with_capacity(items.len());
         let bound: Vec<Option<Vec<u8>>> = items
             .iter()
             .enumerate()
-            .map(|(i, (k, _))| match self.binding.bind_key(k) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    results[i] = Err(e);
-                    None
+            .map(|(i, (k, _))| {
+                let lease = leases[i].bound(&self.binding);
+                match self.binding.bind_key(k).and_then(|b| lease.map(|l| (b, l))) {
+                    Ok((b, l)) => {
+                        bound_leases.push(l);
+                        Some(b)
+                    }
+                    Err(e) => {
+                        bound_leases.push(WriteLease::ANON);
+                        results[i] = Err(e);
+                        None
+                    }
                 }
             })
             .collect();
+        let leases = bound_leases.as_slice();
         // The small groups are written before the bulk-only values, so a key
         // with a value in each class would commit out of input order. Such a
         // key takes the per-key serial path (below) for ALL its values.
@@ -5109,7 +5132,7 @@ impl ClusterClient {
             let ops: Vec<partition_rpc::BatchPutOp> = group
                 .iter()
                 .map(|(i, k, v)| partition_rpc::BatchPutOp {
-                    inode_hint: leases[*i].inode_hint,
+                    lease_name: leases[*i].name.to_vec(),
                     lease_epoch: leases[*i].lease_epoch,
                     key: k.clone(),
                     value_len: v.len() as u32,
@@ -5144,7 +5167,7 @@ impl ClusterClient {
                     // `part_id` after the topology change).
                     let _ = self.refresh_regions().await;
                     for (idx, k, v) in group.iter() {
-                        results[*idx] = self.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await;
+                        results[*idx] = self.put_opts(k, v.clone(), expires_at, leases[*idx].clone(), ranks[*idx]).await;
                     }
                     continue;
                 }
@@ -5184,12 +5207,12 @@ impl ClusterClient {
                 group.iter().zip(resp.statuses.iter()).zip(plan)
             {
                 if resend {
-                    let resend = self.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await;
+                    let resend = self.put_opts(k, v.clone(), expires_at, leases[*idx].clone(), ranks[*idx]).await;
                     results[*idx] = resent_batch_op(*status, resend);
                 } else if *status == partition_rpc::CODE_FENCED {
                     results[*idx] = Err(AutumnError::Fenced(format!(
-                        "batch_put op fenced (ino={}, epoch={})",
-                        leases[*idx].inode_hint, leases[*idx].lease_epoch
+                        "batch_put op fenced (lease={:?}, epoch={})",
+                        leases[*idx].name, leases[*idx].lease_epoch
                     )));
                 } else if *status != 0 {
                     results[*idx] = Err(AutumnError::ServerError(format!(
@@ -5238,7 +5261,7 @@ impl ClusterClient {
             let mut out = Vec::with_capacity(positions.len());
             for pos in positions {
                 let (idx, k, v) = &bulk[pos];
-                out.push((*idx, this.put_opts(k, v.clone(), expires_at, leases[*idx], ranks[*idx]).await));
+                out.push((*idx, this.put_opts(k, v.clone(), expires_at, leases[*idx].clone(), ranks[*idx]).await));
             }
             out
         });
@@ -5283,6 +5306,13 @@ impl ClusterClient {
         keys: &[&[u8]],
         lease: WriteLease,
     ) -> Vec<std::result::Result<(), AutumnError>> {
+        let lease = match lease.bound(&self.binding) {
+            Ok(l) => l,
+            Err(e) => {
+                let each = batch_frame_error(e);
+                return keys.iter().map(|_| Err(each())).collect();
+            }
+        };
         let mut results: Vec<std::result::Result<(), AutumnError>> =
             (0..keys.len()).map(|_| Ok(())).collect();
         // (idx, bound key). Bound exactly once, as `batch_put` does — routing
@@ -5314,7 +5344,7 @@ impl ClusterClient {
                 .iter()
                 .map(|(_, k)| partition_rpc::BatchDeleteOp {
                     key: k.clone(),
-                    inode_hint: lease.inode_hint,
+                    lease_name: lease.name.to_vec(),
                     lease_epoch: lease.lease_epoch,
                 })
                 .collect();
@@ -5345,7 +5375,7 @@ impl ClusterClient {
                     // caller stays fenced across a split.
                     let _ = self.refresh_regions().await;
                     for (idx, k) in group.iter() {
-                        results[*idx] = self.delete_opts(k, lease).await;
+                        results[*idx] = self.delete_opts(k, lease.clone()).await;
                     }
                     continue;
                 }
@@ -5385,12 +5415,12 @@ impl ClusterClient {
             let plan = batch_resend_plan(group.iter().map(|g| g.1.as_slice()), &resp.statuses);
             for (((idx, k), status), resend) in group.iter().zip(resp.statuses.iter()).zip(plan) {
                 if resend {
-                    let resend = self.delete_opts(k, lease).await;
+                    let resend = self.delete_opts(k, lease.clone()).await;
                     results[*idx] = resent_batch_op(*status, resend);
                 } else if *status == partition_rpc::CODE_FENCED {
                     results[*idx] = Err(AutumnError::Fenced(format!(
-                        "batch_delete op fenced (ino={}, epoch={})",
-                        lease.inode_hint, lease.lease_epoch
+                        "batch_delete op fenced (lease={:?}, epoch={})",
+                        lease.name, lease.lease_epoch
                     )));
                 } else if *status != 0 {
                     results[*idx] = Err(AutumnError::ServerError(format!(
@@ -5422,7 +5452,7 @@ impl ClusterClient {
     /// must not remove the new writer's data).
     pub async fn delete(&self, key: &[u8], opts: WriteOptions) -> std::result::Result<(), AutumnError> {
         let bound = self.binding.bind_key(key)?;
-        self.delete_opts(&bound, opts.lease).await
+        self.delete_opts(&bound, opts.lease.bound(&self.binding)?).await
     }
 
     /// `delete` over an ALREADY-bound wire key. D7: Layer-A does NOT gate
@@ -5440,7 +5470,7 @@ impl ClusterClient {
                     part_id,
                     key: key.clone(),
                     region_epoch,
-                    inode_hint: lease.inode_hint,
+                    lease_name: lease.name.to_vec(),
                     lease_epoch: lease.lease_epoch,
                 })
             })

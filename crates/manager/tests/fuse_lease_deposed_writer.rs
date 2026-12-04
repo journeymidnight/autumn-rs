@@ -1,21 +1,21 @@
-//! A mount that held a file open for reading and then for writing is still in
-//! the manager's reader set as the writer. When a forced acquire deposes it and
-//! the `LeaseRevoked` push is lost (its inbox overflowed while it was cut off),
-//! its heartbeat is renewed as a reader and answers the NEW writer's version.
-//! A write slot's epoch comes only from a write grant: the heartbeat must not
-//! copy that version into it, or the deposed writer's writes pass the storage
-//! fence and replace the new writer's acknowledged bytes. Spawns
-//! `toxiproxy-server` from `$PATH`.
+//! A mount that held a file open for reading and then for writing is a reader
+//! of the file's lease as well as its writer. When a forced acquire deposes
+//! it and the `LeaseRevoked` push is lost (its inbox overflowed while it was
+//! not polling), its heartbeat is renewed as a reader and answers the NEW
+//! writer's version. A write slot's epoch comes only from a write grant: the
+//! heartbeat must not copy that version into it, or the deposed writer's
+//! writes pass the partition's check and replace the new writer's
+//! acknowledged bytes.
 
 mod support;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use autumn_fs::schema::{self, DirentValue, DT_REG, ROOT_INO};
 use autumn_fs::state::FsState;
 use autumn_fs::write::{flush_inode, FlushReport};
 use autumn_fs::{key, meta};
 use autumn_fuse::{bridge, dispatch};
 use autumn_rpc::client::RpcClient;
-use autumn_client::mgr_lease::{self as lease, AcquireResult};
+use autumn_fs::ino_lease::{self as lease, AcquireResult};
 use support::*;
 const INO: u64 = 80;
 const O_RDONLY: i32 = 0;
@@ -40,12 +40,12 @@ async fn try_write(state: &mut FsState, ino: u64, data: Vec<u8>) -> anyhow::Resu
 #[test]
 fn a_deposed_writer_keeps_its_epoch() {
     let _ = tracing_subscriber::fmt().with_env_filter("autumn_fs=warn").try_init();
-    let params = autumn_params::manager::ManagerParams::default();
-    params.inode_lease_ttl_secs.set(60);
-    params.inode_revoke_grace_ms.set(0);
+    autumn_partition_server::params().lease_ttl_secs.set(60);
+    autumn_partition_server::params().lease_revoke_grace_ms.set(0);
+    autumn_partition_server::params().lease_grace_ms.set(0);
     autumn_fs::params().lease_heartbeat_secs.set(2);
     let mgr_addr = pick_addr();
-    start_manager_with(mgr_addr, params);
+    start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
     let n2_dir = tempfile::tempdir().expect("n2");
     let (n1_addr, n2_addr) = (pick_addr(), pick_addr());
@@ -60,60 +60,46 @@ fn a_deposed_writer_keeps_its_epoch() {
         start_partition_server(129, mgr_addr, ps_addr);
         compio::time::sleep(Duration::from_millis(1500)).await;
         create_namespaces(mgr_addr, &["fs"]).await;
-        let (_toxi_guard, toxi_admin) = start_toxiproxy().await;
-        let toxi = ToxiproxyCli::new(toxi_admin);
-        let proxy_addr = pick_addr().to_string();
-        toxi.create("mgr", &proxy_addr, &mgr_addr.to_string()).expect("create proxy");
-        let mut a = FsState::new(&proxy_addr).await.expect("mount a");
-        dispatch::spawn_lease_background_tasks(&a, None);
+        // A's heartbeat and polls start only once its inbox has overflowed.
+        let mut a = FsState::new(&mgr_addr.to_string()).await.expect("mount a");
         let mut b = FsState::new(&mgr_addr.to_string()).await.expect("mount b");
         seed_file(&mut a, b"deposed.bin", INO).await;
-        // A also reads 1100 other inodes (manager-side READ leases only).
+        // A also holds READ leases on 1100 other inodes.
         for i in 0..1100u64 {
-            let r = lease::acquire(&a.client, &a.client_id, 100_000 + i, autumn_rpc::manager_rpc::LEASE_MODE_READ).await.expect("a read lease");
+            let r = lease::acquire(&a.client, &a.client_id, 100_000 + i, autumn_rpc::lease_rpc::MODE_READ).await.expect("a read lease");
             assert!(matches!(r, AcquireResult::Granted(_)));
         }
-        // A: read fd first (reader entry at the manager), then the write upgrade.
+        // A: read fd first (reader entry at the partition), then the write upgrade.
         try_open(&mut a, INO, O_RDONLY).await.expect("a open r");
         try_open(&mut a, INO, O_WRONLY).await.expect("a open w");
         assert_eq!(try_write(&mut a, INO, vec![0xAAu8; 4096]).await.expect("a write"), 4096);
         flush_inode(&mut a, INO, FlushReport::ToApplication).await.expect("a fsync");
         let va = a.held_leases.borrow().get(&INO).unwrap().lease_epoch;
-        a.meta_invalidated.borrow_mut().clear();
-        toxi.set_enabled("mgr", false).expect("cut");
-        let deadline = Instant::now() + Duration::from_secs(40);
-        while !a.meta_invalidated.borrow().contains(&INO) {
-            assert!(Instant::now() < deadline, "the poll never failed");
-            compio::time::sleep(Duration::from_millis(100)).await;
-        }
-        // B force-preempts while A is cut off; the LeaseRevoked push is lost.
+        // B force-preempts; A is not polling, so the LeaseRevoked waits in its
+        // inbox.
         let (cl, id) = (b.client.clone(), b.client_id.clone());
-        let r1 = lease::acquire_force(&cl, &id, INO, autumn_rpc::manager_rpc::LEASE_MODE_WRITE).await.expect("force 1");
-        eprintln!("force 1: {r1:?}");
-        compio::time::sleep(Duration::from_millis(50)).await;
-        let vb = match lease::acquire_force(&cl, &id, INO, autumn_rpc::manager_rpc::LEASE_MODE_WRITE).await.expect("force 2") {
+        let vb = match lease::acquire_force(&cl, &id, INO, autumn_rpc::lease_rpc::MODE_WRITE).await.expect("force") {
             AcquireResult::Granted(info) => info.version,
-            o => panic!("force 2: {o:?}"),
+            o => panic!("force: {o:?}"),
         };
         eprintln!("A epoch {va}, B epoch {vb}");
-        // While A is cut, a writer closes those 1100 inodes: A's inbox
-        // overflows (cap 1024) and the LeaseRevoked queued first is dropped.
+        // A writer closes those 1100 inodes: A's inbox overflows (cap 1024)
+        // and the LeaseRevoked queued first is dropped.
         let d = FsState::new(&mgr_addr.to_string()).await.expect("mount d");
         for i in 0..1100u64 {
             let ino = 100_000 + i;
-            let r = lease::acquire(&d.client, &d.client_id, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE).await.expect("d write lease");
+            let r = lease::acquire(&d.client, &d.client_id, ino, autumn_rpc::lease_rpc::MODE_WRITE).await.expect("d write lease");
             assert!(matches!(r, AcquireResult::Granted(_)), "{r:?}");
             lease::release(&d.client, &d.client_id, ino).await.expect("d release");
         }
-        compio::time::sleep(Duration::from_millis(500)).await;
-        toxi.set_enabled("mgr", true).expect("restore");
+        dispatch::spawn_lease_background_tasks(&a, None);
         compio::time::sleep(Duration::from_secs(6)).await;
         let a_slot = a.held_leases.borrow().get(&INO).map(|l| (l.mode, l.lease_epoch, l.revoked));
         eprintln!("A slot after heartbeats: {a_slot:?}");
         // The push was lost and the heartbeats renewed A as a reader: its write
         // slot is live and must still carry its own epoch, not B's.
         assert!(vb > va);
-        assert_eq!(a_slot, Some((autumn_rpc::manager_rpc::LEASE_MODE_WRITE, va, false)));
+        assert_eq!(a_slot, Some((autumn_rpc::lease_rpc::MODE_WRITE, va, false)));
         // B writes and syncs under its lease.
         try_open(&mut b, INO, O_WRONLY).await.expect("b open");
         assert_eq!(try_write(&mut b, INO, vec![0xBBu8; 4096]).await.expect("b write"), 4096);

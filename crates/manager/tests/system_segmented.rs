@@ -45,8 +45,8 @@ async fn boot_cluster(mgr_addr: std::net::SocketAddr, n1: std::net::SocketAddr, 
 
 /// Take the WRITE lease a FUSE open would, and record it as held.
 async fn hold_write(st: &mut FsState, ino: u64) -> u64 {
-    use autumn_client::mgr_lease::{self as lease, AcquireResult};
-    let epoch = match lease::acquire(&st.client, &st.client_id, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
+    use autumn_fs::ino_lease::{self as lease, AcquireResult};
+    let epoch = match lease::acquire(&st.client, &st.client_id, ino, autumn_rpc::lease_rpc::MODE_WRITE)
         .await
         .unwrap()
     {
@@ -58,7 +58,7 @@ async fn hold_write(st: &mut FsState, ino: u64) -> u64 {
         autumn_fs::state::FuseLease {
             writer_refs: 1,
             reader_refs: 0,
-            mode: autumn_rpc::manager_rpc::LEASE_MODE_WRITE,
+            mode: autumn_rpc::lease_rpc::MODE_WRITE,
             lease_epoch: epoch,
             revoked: false,
         },
@@ -69,7 +69,7 @@ async fn hold_write(st: &mut FsState, ino: u64) -> u64 {
 /// Drop the lease `hold_write` took, as the last close would.
 async fn drop_write(st: &mut FsState, ino: u64) {
     st.held_leases.borrow_mut().remove(&ino);
-    autumn_client::mgr_lease::release(&st.client, &st.client_id, ino).await.unwrap();
+    autumn_fs::ino_lease::release(&st.client, &st.client_id, ino).await.unwrap();
 }
 
 async fn write_at(st: &mut FsState, ino: u64, off: usize, data: &[u8], model: &mut Vec<u8>) {
@@ -178,11 +178,11 @@ fn segmented_files_splice_read_page_and_reclaim() {
         assert!(st.kv_get_opt(&first).await.unwrap().is_some(), "garbage waits while the writer holds the file");
         assert!(st.kv_get_opt(&key::segment_garbage_key(ino)).await.unwrap().is_some(), "marked");
         // Another client holding the file keeps the sweep off it too.
-        let other = autumn_client::mgr_lease::DaemonClientId::new("reader");
+        let other = autumn_fs::ino_lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "reader");
         drop_write(&mut st, ino).await;
-        autumn_client::mgr_lease::acquire(&st.client, &other, ino, autumn_rpc::manager_rpc::LEASE_MODE_READ).await.unwrap();
+        autumn_fs::ino_lease::acquire(&st.client, &other, ino, autumn_rpc::lease_rpc::MODE_READ).await.unwrap();
         assert_eq!(segment::sweep_garbage(&mut st).await.unwrap(), 0);
-        autumn_client::mgr_lease::release(&st.client, &other, ino).await.unwrap();
+        autumn_fs::ino_lease::release(&st.client, &other, ino).await.unwrap();
         // Last holder gone: the sweep reclaims against the map in KV.
         assert_eq!(segment::sweep_garbage(&mut st).await.unwrap(), 1);
         assert_eq!(st.kv_get_opt(&key::segment_garbage_key(ino)).await.unwrap(), None, "unmarked");
@@ -193,7 +193,7 @@ fn segmented_files_splice_read_page_and_reclaim() {
         }
         assert_eq!(read_all(&mut st, ino, model.len()).await, model, "reclaim kept the live map");
         // A second pass finds nothing more.
-        assert_eq!(segment::reclaim(&mut st, ino, m.segments.as_ref(), autumn_client::WriteLease::ANON).await.unwrap(), 0);
+        assert_eq!(segment::reclaim(&mut st, ino, m.segments.as_ref(), autumn_fs::ino_lease::InoLease::ANON).await.unwrap(), 0);
 
         // Lost data is an error, not zeros.
         let s0 = m.segments.as_ref().unwrap().inline[0].clone();
@@ -210,7 +210,7 @@ fn segmented_files_splice_read_page_and_reclaim() {
 /// reclaims every data object, the inode and the tombstone.
 #[test]
 fn reclaim_waits_for_other_holders() {
-    use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+    use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
     let mgr_addr = pick_addr();
     start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
@@ -244,9 +244,9 @@ fn reclaim_waits_for_other_holders() {
         let data_key = key::data_extent_key(s0.data_ino, 0, s0.lanes, s0.unit);
         let tomb = key::unlink_tombstone_key(ino);
 
-        let reader = DaemonClientId::new("other-mount");
+        let reader = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "other-mount");
         assert!(matches!(
-            lease::acquire(&st.client, &reader, ino, autumn_rpc::manager_rpc::LEASE_MODE_READ).await.unwrap(),
+            lease::acquire(&st.client, &reader, ino, autumn_rpc::lease_rpc::MODE_READ).await.unwrap(),
             AcquireResult::Granted(_)
         ));
         autumn_fs::dir::unlink(&mut st, 1, name).await.expect("unlink");
@@ -314,7 +314,7 @@ fn unlinked_while_open_here_is_reclaimed_at_last_close() {
 /// published is still found.
 #[test]
 fn a_path_truncate_takes_its_own_lease() {
-    use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+    use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
     let mgr_addr = pick_addr();
     start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
@@ -343,9 +343,9 @@ fn a_path_truncate_takes_its_own_lease() {
         assert_eq!(st.kv_get_opt(&key::segment_garbage_key(ino)).await.unwrap(), None);
 
         // Held elsewhere: EBUSY, nothing changed.
-        let other = DaemonClientId::new("other-writer");
+        let other = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "other-writer");
         assert!(matches!(
-            lease::acquire(&st.client, &other, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE).await.unwrap(),
+            lease::acquire(&st.client, &other, ino, autumn_rpc::lease_rpc::MODE_WRITE).await.unwrap(),
             AcquireResult::Granted(_)
         ));
         let err = write::truncate(&mut st, ino, 1 << 20).await.unwrap_err();
@@ -360,7 +360,7 @@ fn a_path_truncate_takes_its_own_lease() {
         model.clear();
         assert!(!st.held_leases.borrow().contains_key(&ino), "transient lease returned");
         assert!(matches!(
-            lease::acquire(&st.client, &other, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE).await.unwrap(),
+            lease::acquire(&st.client, &other, ino, autumn_rpc::lease_rpc::MODE_WRITE).await.unwrap(),
             AcquireResult::Granted(_)
         ), "and released at the manager");
         lease::release(&st.client, &other, ino).await.unwrap();

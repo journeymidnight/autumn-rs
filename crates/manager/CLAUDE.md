@@ -2647,8 +2647,13 @@ size plus committed open extent size. (Overview double-counts CoW-shared extents
 
 ## Inode leases (fuse close-to-open coherence)
 
+No frontend uses these any more: the fs layer holds leases issued by the
+partition holding each inode key (partition-server CLAUDE.md, "Leases issued by
+this partition"), and writes are checked against those. What follows describes
+the registry still served here until it is removed.
+
 `inode_lease.rs::LeaseRegistry` — a JuiceFS-style inode-level lease served by the
-manager (same etcd backing as owner locks; serves autumn-fuse). Single writer XOR many
+manager (same etcd backing as owner locks). Single writer XOR many
 readers per inode; a reader and the writer may coexist (reads through an open file stay
 legal). 4 RPCs (`0x46`–`0x49`). Clients are `MgrClientId {kind, uuid, host}` — identity
 is `(kind, uuid)`; `host` is diagnostic only.
@@ -2689,10 +2694,7 @@ Invariants (enforced by code structure):
   restart or failover too: before it serves, each leader reserves a range of 2^40 versions
   (`reserve_lease_versions`: a fenced counter grant on `autumn-rs/fs/lease_version_floor`,
   above every version handed out before) and starts every fresh inode at its bottom
-  (`set_version_base`); a replayed writer keeps its recorded epoch. The PS's per-inode
-  fence floor is durable, so versions starting over at 1 got every later writer of a file
-  written at a higher epoch fenced and its unpublished data dropped
-  (`fuse_lease_restart.rs::a_writer_after_a_manager_restart_is_not_fenced_by_an_older_epoch`).
+  (`set_version_base`); a replayed writer keeps its recorded epoch.
   Replay replaces the registry with the persisted writers (`replace_with_persisted`): a
   demoted leader keeps its registry and runs no expiry, and an entry from its earlier term
   would otherwise resume below the new base. A re-promoted process therefore loses its

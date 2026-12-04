@@ -10,6 +10,7 @@
 pub(crate) mod peer;
 pub(crate) mod registry;
 pub(crate) mod service;
+pub(crate) mod validate;
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
@@ -126,17 +127,19 @@ pub(crate) fn frozen(p: &PartitionData) -> bool {
 
 /// Once a second, on the partition thread: writer slots past their TTL are
 /// dropped (a record each; one that fails is found again next second), readers
-/// past theirs go. Nothing runs while the partition is frozen. Ends with the
-/// partition.
+/// past theirs go, and so do lapsed words of other partitions. No lease
+/// expires while the partition is frozen. Ends with the partition.
 pub(crate) async fn expiry_loop(part: Weak<RefCell<PartitionData>>) {
     loop {
         compio::time::sleep(Duration::from_secs(1)).await;
         let Some(part) = part.upgrade() else { return };
         let p = &mut *part.borrow_mut();
+        let now = Instant::now();
+        p.validations.tick(now);
         if frozen(p) {
             continue;
         }
-        for r in p.leases.tick(Instant::now()) {
+        for r in p.leases.tick(now) {
             // Applied by Phase 3 whoever listens; a failure is logged there.
             drop(queue(p, r));
         }

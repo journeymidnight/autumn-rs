@@ -71,8 +71,8 @@ fn reads_land(direct: bool, part: u64, ps_id: u16) {
 
         let big = 4 << 20;
         let (a, b) = (pattern(big, 1), pattern(300 << 10, 2));
-        c.put(b"raw/a", Bytes::from(a.clone()), none).await.unwrap();
-        c.put(b"raw/b", Bytes::from(b.clone()), none).await.unwrap();
+        c.put(b"raw/a", Bytes::from(a.clone()), none.clone()).await.unwrap();
+        c.put(b"raw/b", Bytes::from(b.clone()), none.clone()).await.unwrap();
 
         // Exact fit, a missing key, a value longer than its memory.
         let keys: [&[u8]; 3] = [b"raw/a", b"raw/missing", b"raw/b"];
@@ -86,7 +86,7 @@ fn reads_land(direct: bool, part: u64, ps_id: u16) {
         let small: Vec<Vec<u8>> = (0..8).map(|i| pattern(1000 + i, i as u8)).collect();
         let skeys: Vec<Vec<u8>> = (0..8).map(|i| format!("raw/s{i}").into_bytes()).collect();
         for (k, v) in skeys.iter().zip(&small) {
-            c.put(k, Bytes::from(v.clone()), none).await.unwrap();
+            c.put(k, Bytes::from(v.clone()), none.clone()).await.unwrap();
         }
         let srefs: Vec<&[u8]> = skeys.iter().map(|k| k.as_slice()).collect();
         let (got, bufs) = read(&c, direct, &srefs, &vec![4096; 8]).await;
@@ -99,7 +99,7 @@ fn reads_land(direct: bool, part: u64, ps_id: u16) {
         let many: Vec<Vec<u8>> = (0..32).map(|i| pattern(1 << 20, 100 + i as u8)).collect();
         let mkeys: Vec<Vec<u8>> = (0..32).map(|i| format!("raw/m{i:02}").into_bytes()).collect();
         for (k, v) in mkeys.iter().zip(&many) {
-            c.put(k, Bytes::from(v.clone()), none).await.unwrap();
+            c.put(k, Bytes::from(v.clone()), none.clone()).await.unwrap();
         }
         let mrefs: Vec<&[u8]> = mkeys.iter().map(|k| k.as_slice()).collect();
         for round in ["memtable", "sst"] {

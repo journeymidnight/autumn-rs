@@ -192,6 +192,10 @@ crate::params! {
         /// asked); also how long a new writer may wait for a data partition
         /// that cannot be told to forget. Below half the lease TTL.
         lease_validate_ttl_ms: u64 = 5000, [100, 600_000];
+        /// How long a data partition waits for the partition issuing a lease
+        /// to confirm a writer's epoch (its owner probe included) before it
+        /// answers the waiting writes Unavailable. Below the validation TTL.
+        lease_validate_timeout_ms: u64 = 3000, [100, 600_000];
 
         // ── Stream client (the PS's appends and reads to extent nodes) ───
         /// A replica that failed an append is avoided for this long.
@@ -241,6 +245,13 @@ impl crate::CrossCheck for PsParams {
                 "compact-max-files {} is below compact-min-files {}",
                 self.compact_max_files.get(),
                 self.compact_min_files.get()
+            ));
+        }
+        if self.lease_validate_timeout_ms.get() >= self.lease_validate_ttl_ms.get() {
+            return Err(format!(
+                "lease-validate-timeout-ms {} must be below lease-validate-ttl-ms {}",
+                self.lease_validate_timeout_ms.get(),
+                self.lease_validate_ttl_ms.get()
             ));
         }
         if self.lease_validate_ttl_ms.get().saturating_mul(2) >= self.lease_ttl_secs.get().saturating_mul(1000) {

@@ -155,6 +155,27 @@ pub fn set_compaction_hold(held: bool) {
     COMPACTION_HOLD.store(held, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Test sync point: while set, a write batch holding a key that starts with
+/// the prefix waits before its append (Phase 2), the rest of the partition
+/// running on. Only tests set it.
+static WRITE_HOLD_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITE_HOLD: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+/// Hold the appends of batches writing keys under `prefix` (None: release).
+/// Only tests call this.
+pub fn set_write_hold(prefix: Option<Vec<u8>>) {
+    let on = prefix.is_some();
+    *WRITE_HOLD.lock().expect("write hold") = prefix.unwrap_or_default();
+    WRITE_HOLD_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn write_held(valid: &[ValidatedEntry]) -> bool {
+    if !WRITE_HOLD_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let prefix = WRITE_HOLD.lock().expect("write hold");
+    valid.iter().any(|e| e.user_key.starts_with(&prefix))
+}
+
 /// Test failpoint: when armed, the next compaction fails its checkpoint as an
 /// append that never landed, after its outputs are in the row stream.
 /// One-shot; only ever set by tests.
@@ -2138,16 +2159,6 @@ pub(crate) async fn start_write_batch(
                     Default::default(),
                     0u64,
                 ),
-                // Lease write fencing: fence-floor bump record. key = raw
-                // ino bytes (NOT a user key — skips in_range below), value
-                // = epoch. Never inserted into the memtable (Phase 3 skips
-                // OP_FENCE_BUMP); replay max-merges it into fence_floors.
-                WriteOp::FenceBump { ino, epoch } => (
-                    Bytes::copy_from_slice(&ino.to_be_bytes()),
-                    crate::OP_FENCE_BUMP,
-                    Bytes::copy_from_slice(&epoch.to_le_bytes()).into(),
-                    0u64,
-                ),
                 WriteOp::Lease { name, value } => (name, crate::OP_LEASE, value.into(), 0u64),
                 WriteOp::Relocate(r) => match relocation_verdict(&p, &r.user_key, &r.scanned, &r.readers) {
                     None => (r.user_key, 1u8, r.value, r.expires_at),
@@ -2297,8 +2308,13 @@ pub(crate) async fn start_write_batch(
 
     // Launch Phase 2 as a future (not awaited yet).
     let phase2_started_at = Instant::now();
-    let phase2_fut =
-        Box::pin(async move { part_sc.append_segments_with_crc(log_stream_id, segments, batch_crc).await });
+    let held = write_held(&valid);
+    let phase2_fut = Box::pin(async move {
+        while held && WRITE_HOLD_ON.load(std::sync::atomic::Ordering::Relaxed) {
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        part_sc.append_segments_with_crc(log_stream_id, segments, batch_crc).await
+    });
 
     Ok(Some(InFlightBatch {
         data: BatchData {
@@ -2473,8 +2489,6 @@ pub(crate) async fn finish_write_batch(
         let mut cumulative: u64 = 0;
         let mut idx: usize = 0;
         let responders_ref = &mut responders;
-        let mut durable_bumps: Vec<(u64, u64)> = Vec::new();
-        let durable_bumps_ref = &mut durable_bumps;
         let mut lease_records: Vec<(Bytes, autumn_transport::RegBytes, crate::WriteResponder)> = Vec::new();
         let lease_records_ref = &mut lease_records;
         let mut deletes: u64 = 0;
@@ -2493,20 +2507,9 @@ pub(crate) async fn finish_write_batch(
             cumulative += record_sizes[idx] as u64;
             idx += 1;
 
-            // Lease write fencing: fence-bump records are WAL-only — the
-            // floor was already raised in fence_floors at enqueue time;
-            // nothing enters the memtable. (Offset accounting above must
-            // still advance: record_sizes is aligned over ALL entries.)
-            if entry.op == crate::OP_FENCE_BUMP {
-                if let (Ok(ino), Ok(epoch)) = (
-                    <[u8; 8]>::try_from(entry.user_key.as_ref()),
-                    <[u8; 8]>::try_from(entry.value.as_ref()),
-                ) {
-                    durable_bumps_ref.push((u64::from_be_bytes(ino), u64::from_le_bytes(epoch)));
-                }
-                responders_ref.push(entry.resp);
-                return None;
-            }
+            // A lease record is log-only: nothing enters the memtable.
+            // (Offset accounting above must still advance: record_sizes is
+            // aligned over ALL entries.)
             if entry.op == crate::OP_LEASE {
                 lease_records_ref.push((entry.user_key, entry.value, entry.resp));
                 return None;
@@ -2577,11 +2580,6 @@ pub(crate) async fn finish_write_batch(
             p.metrics
                 .unsettled_deletes
                 .fetch_add(deletes, std::sync::atomic::Ordering::Relaxed);
-        }
-        // The fence records in this batch are committed: their floors are
-        // durable now.
-        for (ino, epoch) in durable_bumps {
-            p.fence_floors.mark_durable(ino, epoch);
         }
         // The lease records in this batch are committed: apply them, in
         // record order, from the bytes the log holds.

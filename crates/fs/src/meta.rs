@@ -219,7 +219,7 @@ pub(crate) fn cache_trusted(state: &FsState, ino: u64) -> bool {
     };
     let held = state.held_leases.borrow().get(&ino).filter(|l| !l.revoked).map(|l| l.mode);
     is.dirty
-        || held == Some(autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
+        || held == Some(autumn_rpc::lease_rpc::MODE_WRITE)
         || (held.is_some() && !state.meta_invalidated.borrow().contains(&ino))
 }
 
@@ -432,7 +432,7 @@ impl AttrChange {
 /// write the file meanwhile. Otherwise it is written now.
 pub async fn set_attr(state: &mut FsState, ino: u64, change: &AttrChange, may_defer: bool) -> Result<InodeMeta> {
     let writing = state.held_leases.borrow().get(&ino).is_some_and(|l| {
-        !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE
+        !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::lease_rpc::MODE_WRITE
     });
     if may_defer && writing && state.inodes.contains_key(&ino) {
         let epoch = state.write_lease_for(ino).lease_epoch;
@@ -723,9 +723,7 @@ async fn refill_inodes(state: &mut FsState) -> Result<u64> {
         _ => ROOT_INO + 1,
     };
     // Pass an EMPTY volume so the manager grants from its single GLOBAL inode
-    // counter — inodes stay cluster-unique. The lease/fence plane (manager
-    // `inode_leases/<ino>`, PS `fence_floors`, `WriteLease.inode_hint`) keys by
-    // BARE ino, so a global counter is the right granularity. The
+    // counter — inodes stay cluster-unique. The
     // `floor` above is this tree's own `[0x04]next_inode` cursor — harmless
     // with a global grant since `max(cur,floor)` only ever RAISES the shared
     // counter, never rewinds it.

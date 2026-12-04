@@ -76,8 +76,7 @@ pub fn first_unit_key(ino: u64) -> Vec<u8> {
     key
 }
 
-/// Decode inode number from an inode key.
-#[cfg(test)]
+/// Decode inode number from an inode key (a lease event's name).
 pub fn parse_inode_key(key: &[u8]) -> Option<u64> {
     if key.len() == 11 && key[0] == PREFIX_META && key[2] == META_INODE {
         let ino = u64::from_be_bytes(key[3..11].try_into().unwrap());

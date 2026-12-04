@@ -4,10 +4,7 @@
 //! told (`Registry::validate`), and before a new writer is granted they must
 //! forget (`send_invalidation`) or their word must have lapsed. When M opens it
 //! tells every partition of its namespace to forget what earlier instances of
-//! M told them (`broadcast_open`).
-//!
-//! P does not cache confirmations yet (writes are not checked against these
-//! leases): its handlers here only judge the instance and ack.
+//! M told them (`broadcast_open`). P's side is `validate.rs`.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -110,6 +107,13 @@ impl PeerRoutes {
                 Some(PeerRoute { addr: Some(a), .. }) => Route::At(a.clone()),
             },
         }
+    }
+
+    /// The partition whose range holds `name`, and its address.
+    pub(crate) fn holding(&self, name: &[u8]) -> Option<(u64, Option<String>)> {
+        let table = self.table.read();
+        let r = table.as_ref()?.routes.iter().find(|r| r.start.as_slice() <= name && (r.end.is_empty() || name < r.end.as_slice()))?;
+        Some((r.part_id, r.addr.clone()))
     }
 
     /// The partitions whose range meets `[start, end)` (empty end = no end);
@@ -316,35 +320,6 @@ pub(crate) async fn validate(payload: Bytes, part: &Rc<RefCell<PartitionData>>) 
         m_owner_epoch: p.stream_client.owner_epoch(),
         items,
     }))
-}
-
-/// `MSG_LEASE_INVALIDATE` (P): an instance older than the one that was given
-/// the confirmations is not it.
-pub(crate) fn invalidate(payload: Bytes, part: &Rc<RefCell<PartitionData>>) -> HandlerResult {
-    let req: LeaseInvalidateReq = partition_rpc::rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
-    let p = part.borrow();
-    let mine = p.stream_client.owner_epoch();
-    if mine < req.target_owner_epoch {
-        return Err((
-            StatusCode::FailedPrecondition,
-            format!(
-                "partition {} here is an older instance (owner epoch {mine} < {})",
-                p.part_id, req.target_owner_epoch
-            ),
-        ));
-    }
-    Ok(ack())
-}
-
-/// `MSG_LEASE_INVALIDATE_RANGE` (P).
-pub(crate) fn invalidate_range(payload: Bytes) -> HandlerResult {
-    let _req: LeaseInvalidateRangeReq =
-        partition_rpc::rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
-    Ok(ack())
-}
-
-fn ack() -> Bytes {
-    partition_rpc::rkyv_encode(&LeaseInvalidateResp { code: CODE_OK, message: String::new() })
 }
 
 fn validate_ttl() -> Duration {

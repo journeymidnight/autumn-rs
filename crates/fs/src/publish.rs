@@ -13,20 +13,22 @@
 //! Before it writes anything an operation records itself under the session
 //! (`key::pending_key`), and deletes the record once done or undone. When a
 //! session's owner dies its lease expires; a sweeper then takes that lease —
-//! which raises the epoch — raises every `fs/` partition's fence floor for the
-//! session to it, so no late write of the dead owner can land anywhere, and
-//! finishes or undoes each recorded operation by looking at what the dirent
-//! names. Without the fence, a paused owner could publish a name after the
-//! sweeper had judged it dead and deleted the inode's data.
+//! a new epoch, after which the partitions refuse the dead owner's (the
+//! session's partition compares, every other one took back its word before
+//! the grant), so no late write of it lands anywhere — and finishes or undoes
+//! each recorded operation by looking at what the dirent names. Without that,
+//! a paused owner could publish a name after the sweeper had judged it dead
+//! and deleted the inode's data.
 
 
 use autumn_client::WriteOptions;
 use anyhow::{anyhow, Result};
 use bytes::BytesMut;
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult};
-use autumn_client::{ClusterClient, WriteLease};
-use autumn_rpc::manager_rpc::{LEASE_MODE_REPLACE, LEASE_MODE_WRITE};
+use crate::ino_lease::{self as lease, AcquireResult};
+use autumn_client::ClusterClient;
+use crate::ino_lease::InoLease;
+use autumn_rpc::lease_rpc::{MODE_REPLACE as LEASE_MODE_REPLACE, MODE_WRITE as LEASE_MODE_WRITE};
 
 use crate::key;
 use crate::meta::{self, S_IFMT, S_IFREG};
@@ -98,11 +100,11 @@ pub fn parse_etag(s: &str) -> Option<(u64, u64)> {
 
 /// This session's fence, creating the session on first use or after the
 /// previous one was lost (its heartbeat found the lease gone).
-pub async fn session_lease(state: &mut FsState) -> Result<WriteLease> {
+pub async fn session_lease(state: &mut FsState) -> Result<InoLease> {
     if let Some(s) = state.session {
         if let Some(l) = state.held_leases.borrow().get(&s) {
             if !l.revoked {
-                return Ok(WriteLease { inode_hint: s, lease_epoch: l.lease_epoch });
+                return Ok(InoLease { ino: s, lease_epoch: l.lease_epoch });
             }
         }
         tracing::warn!(session = s, "publishing session lost its lease; starting a new one");
@@ -118,8 +120,8 @@ pub async fn session_lease(state: &mut FsState) -> Result<WriteLease> {
         AcquireResult::Granted(info) => info.version,
         other => return Err(anyhow!("session lease on a fresh inode not granted: {other:?}")),
     };
-    let lease = WriteLease { inode_hint: s, lease_epoch: epoch };
-    let host = state.client_id.as_wire().host.clone();
+    let lease = InoLease { ino: s, lease_epoch: epoch };
+    let host = state.client_id.id().host.clone();
     // The session key first: a session nobody can find is one nobody would
     // recover. A failure hands the lease straight back.
     if let Err(e) = state.kv_put_fenced(&key::session_key(s), host.as_bytes(), lease).await {
@@ -141,7 +143,7 @@ pub struct NewFile {
     pub ino: u64,
     pub parent: u64,
     pub name: Vec<u8>,
-    lease: WriteLease,
+    lease: InoLease,
     /// Bytes held while the file may still be small enough to inline.
     small: BytesMut,
     /// The single data object, created on the first byte past the inline
@@ -157,7 +159,7 @@ impl NewFile {
         let ino = meta::alloc_inode(state).await?;
         let op = PendingOp::Publish { parent, name: name.to_vec(), new_ino: ino };
         state
-            .kv_put_fenced(&key::pending_key(lease.inode_hint, ino), &schema::encode_pending(&op), lease)
+            .kv_put_fenced(&key::pending_key(lease.ino, ino), &schema::encode_pending(&op), lease)
             .await?;
         Ok(NewFile { ino, parent, name: name.to_vec(), lease, small: BytesMut::new(), object: None })
     }
@@ -248,7 +250,7 @@ impl NewFile {
         let r = publish_inode(state, self.parent, &self.name, self.ino, DT_REG, cond, self.lease).await;
         match r {
             Ok(()) => {
-                state.kv_delete_fenced(&key::pending_key(self.lease.inode_hint, self.ino), self.lease).await?;
+                state.kv_delete_fenced(&key::pending_key(self.lease.ino, self.ino), self.lease).await?;
                 Ok(())
             }
             // Whether the swap landed is unknown: the pending record stays,
@@ -273,11 +275,11 @@ impl NewFile {
 }
 
 /// Delete an unpublished inode, its data and its pending record.
-async fn undo_new_file(client: &ClusterClient, ino: u64, lease: WriteLease) -> Result<()> {
+async fn undo_new_file(client: &ClusterClient, ino: u64, lease: InoLease) -> Result<()> {
     segment::reclaim_except(client, ino, &Default::default(), 0, lease).await?;
     client.delete(&key::inode_key(ino), WriteOptions::fenced(lease)).await.map_err(|e| anyhow!("KV delete: {e}"))?;
     client
-        .delete(&key::pending_key(lease.inode_hint, ino), WriteOptions::fenced(lease))
+        .delete(&key::pending_key(lease.ino, ino), WriteOptions::fenced(lease))
         .await
         .map_err(|e| anyhow!("KV delete: {e}"))?;
     Ok(())
@@ -303,7 +305,7 @@ pub(crate) async fn publish_inode(
     ino: u64,
     kind: u8,
     cond: Condition,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> std::result::Result<(), PublishError> {
     let dk = key::dirent_key(parent, name);
     let new = dirent_bytes(ino, kind);
@@ -373,7 +375,7 @@ async fn hold_for_swap(
     o: u64,
     successor: Option<u64>,
     cond: Condition,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> std::result::Result<bool, PublishError> {
     // The manager lets a client replace over its own WRITE; this session's
     // own open writer is just as much a conflict. Only a WRITER: a reader or
@@ -403,7 +405,7 @@ async fn hold_for_swap(
         let op = PendingOp::Retire { parent, name: name.to_vec(), ino: o, successor };
         let created = state
             .client
-            .compare_put(&key::pending_key(lease.inode_hint, o), None, Some(schema::encode_pending(&op).into()), WriteOptions::fenced(lease))
+            .compare_put(&key::pending_key(lease.ino, o), None, Some(schema::encode_pending(&op).into()), WriteOptions::fenced(lease))
             .await
             .map_err(|e| anyhow!("retire record of {o}: {e}"))?;
         Ok(created)
@@ -417,10 +419,10 @@ async fn hold_for_swap(
 
 /// A swap away from `o` did not land: drop the hold, and the retire record
 /// if this swap created it.
-async fn end_swap(state: &mut FsState, replacing: Option<u64>, recorded: bool, lease: WriteLease) {
+async fn end_swap(state: &mut FsState, replacing: Option<u64>, recorded: bool, lease: InoLease) {
     if let Some(o) = replacing {
         if recorded {
-            if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.inode_hint, o), lease).await {
+            if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.ino, o), lease).await {
                 tracing::warn!(ino = o, error = %e, "dropping a retire record failed; recovery re-checks the name");
             }
         }
@@ -436,7 +438,7 @@ async fn end_swap(state: &mut FsState, replacing: Option<u64>, recorded: bool, l
 #[doc(hidden)]
 pub static RETIRE_TEST_HOLD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-async fn retire(state: &mut FsState, parent: u64, name: &[u8], o: u64, lease: WriteLease) {
+async fn retire(state: &mut FsState, parent: u64, name: &[u8], o: u64, lease: InoLease) {
     {
         use std::sync::atomic::Ordering::Relaxed;
         if RETIRE_TEST_HOLD.compare_exchange(1, 2, Relaxed, Relaxed).is_ok() {
@@ -456,10 +458,10 @@ async fn retire(state: &mut FsState, parent: u64, name: &[u8], o: u64, lease: Wr
             }
             // The record first: a base without one is ignored, a record
             // without its base would count the link down again.
-            if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.inode_hint, o), lease).await {
+            if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.ino, o), lease).await {
                 tracing::warn!(ino = o, error = %e, "dropping a retire record failed");
             } else if dropped.wrote_base() {
-                if let Err(e) = state.kv_delete_fenced(&key::retire_base_key(lease.inode_hint, o), lease).await {
+                if let Err(e) = state.kv_delete_fenced(&key::retire_base_key(lease.ino, o), lease).await {
                     tracing::warn!(ino = o, error = %e, "dropping a retire base failed; the session's recovery removes it");
                 }
             }
@@ -542,13 +544,13 @@ impl Dropped {
     }
 }
 
-/// A name of inode `ino`, retired by session `lease.inode_hint`, is gone:
+/// A name of inode `ino`, retired by session `lease.ino`, is gone:
 /// count it down, and once none remain tombstone the inode. The count-down
 /// is a compare-and-set from bytes recorded first, so a recovery can tell
 /// whether it landed (`finish_drop`). Both writes carry the session's lease:
 /// once another session has recovered this one, a late write of it is
 /// refused instead of counting the link down a second time.
-async fn drop_name_of(state: &mut FsState, ino: u64, lease: WriteLease) -> Result<Dropped> {
+async fn drop_name_of(state: &mut FsState, ino: u64, lease: InoLease) -> Result<Dropped> {
     let k = key::inode_key(ino);
     let mut wrote_base = false;
     for _ in 0..16 {
@@ -575,7 +577,7 @@ async fn drop_name_of(state: &mut FsState, ino: u64, lease: WriteLease) -> Resul
             let reclaim = crate::extent::tombstone_unreachable(state, ino, lease).await?;
             return Ok(Dropped::LastName { reclaim, wrote_base });
         }
-        state.kv_put_fenced(&key::retire_base_key(lease.inode_hint, ino), &before, lease).await?;
+        state.kv_put_fenced(&key::retire_base_key(lease.ino, ino), &before, lease).await?;
         wrote_base = true;
         m.nlink -= 1;
         let counted = state
@@ -601,7 +603,7 @@ async fn drop_name_of(state: &mut FsState, ino: u64, lease: WriteLease) -> Resul
 /// Anything else means another client changed the inode since the session
 /// died, and whether this count-down is in it cannot be told: the count is
 /// left as it is, a leak rather than a link another name still needs.
-async fn finish_drop(state: &mut FsState, ino: u64, before: &[u8], lease: WriteLease) -> Result<bool> {
+async fn finish_drop(state: &mut FsState, ino: u64, before: &[u8], lease: InoLease) -> Result<bool> {
     let k = key::inode_key(ino);
     let mut m = schema::decode_inode_meta(before).map_err(|e| anyhow!("retire base of {ino}: {e}"))?;
     m.nlink = m.nlink.saturating_sub(1);
@@ -633,9 +635,9 @@ async fn hold_replace(state: &mut FsState, ino: u64) -> std::result::Result<(), 
         .map_err(|e| anyhow!("replace lease {ino}: {e}"))?
     {
         AcquireResult::Granted(_) => Ok(()),
-        AcquireResult::Conflict { manager_message } | AcquireResult::RevokePending { manager_message, .. } => {
-            Err(PublishError::Busy(manager_message))
-        }
+        AcquireResult::Conflict { message } => Err(PublishError::Busy(message)),
+        AcquireResult::RevokePending { eta } => Err(PublishError::Busy(format!("a revoke is pending for {eta:?}"))),
+        AcquireResult::NotFound => Err(PublishError::Busy("no inode".to_string())),
     }
 }
 
@@ -697,45 +699,6 @@ pub fn is_file(m: &InodeMeta) -> bool {
 
 // ── recovery ─────────────────────────────────────────────────────────────────
 
-/// Probe value no stored value equals: a `compare_put` expecting it never
-/// writes, and so is a pure fence-floor raise.
-const FENCE_PROBE: &[u8] = b"\x00autumn-fence-probe\x00never-a-stored-value\x00";
-
-/// Raise every `fs/` partition's fence floor for `lease.inode_hint` to
-/// `lease.lease_epoch`: after this, no write stamped with an older epoch of
-/// that session lands anywhere in the tree.
-///
-/// Regions are re-read first (a long-lived client's cache can predate a
-/// split, and a floor raised on the parent after the split is not in the
-/// child), and the pass repeats until no split moved the set under it.
-pub async fn fence_all(state: &mut FsState, lease: WriteLease) -> Result<()> {
-    const NS: &[u8] = b"fs/";
-    const NS_END: &[u8] = b"fs0";
-    let mut fenced = std::collections::HashSet::new();
-    loop {
-        state.client.refresh_regions().await?;
-        let mut fresh = false;
-        for (part, _, start, end) in state.client.all_partitions_with_range().await? {
-            if start.as_slice() >= NS_END || (!end.is_empty() && end.as_slice() <= NS) || fenced.contains(&part) {
-                continue;
-            }
-            let probe = if start.as_slice() > NS { &start[NS.len()..] } else { &[][..] };
-            state
-                .client
-                .compare_put(probe, Some(FENCE_PROBE), None, WriteOptions::fenced(lease))
-                .await
-                .map_err(|e| anyhow!("fence partition at {:?}: {e}", String::from_utf8_lossy(&start)))?;
-            fenced.insert(part);
-            fresh = true;
-        }
-        // A pass that found nothing new saw every partition that exists
-        // after the last floor was raised.
-        if !fresh {
-            return Ok(());
-        }
-    }
-}
-
 /// Take over every publishing session whose owner is gone, finish or undo
 /// what it left, and remove it. Returns the sessions recovered. A live
 /// session's lease refuses the takeover, so running this anywhere, any time,
@@ -774,7 +737,7 @@ async fn recover_page(state: &mut FsState, keys: &[Vec<u8>]) -> usize {
                 continue;
             }
         };
-        let lease = WriteLease { inode_hint: s, lease_epoch: epoch };
+        let lease = InoLease { ino: s, lease_epoch: epoch };
         let r = recover_session(state, s, lease).await;
         let _ = lease::release(&cluster, &id, s).await;
         match r {
@@ -786,9 +749,10 @@ async fn recover_page(state: &mut FsState, keys: &[Vec<u8>]) -> usize {
 }
 
 /// Finish or undo every operation session `s` left, then remove the session.
-/// The caller holds `s`'s lease (`lease`), taken over from its dead owner.
-pub(crate) async fn recover_session(state: &mut FsState, s: u64, lease: WriteLease) -> Result<()> {
-    fence_all(state, lease).await?;
+/// The caller holds `s`'s lease (`lease`), taken over from its dead owner:
+/// every write the dead session made under its own epoch and has not landed
+/// is refused from now on, wherever it goes.
+pub(crate) async fn recover_session(state: &mut FsState, s: u64, lease: InoLease) -> Result<()> {
     let prefix = key::pending_prefix(s);
     loop {
         let (keys, has_more) = state.kv_range_page(&prefix, &prefix, 256).await?;

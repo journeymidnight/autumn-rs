@@ -307,7 +307,7 @@ async fn trim_striped(
     stripe: &FileStripe,
     from: u64,
     to: u64,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
 ) -> Result<()> {
     const BATCH: usize = 1024;
     let (_, unit) = stripe.checked().map_err(|e| anyhow!(e))?;
@@ -368,7 +368,7 @@ pub struct AppendPlan {
     keys: Vec<Vec<u8>>,
     values: Vec<Bytes>,
     upserts: Vec<(u64, u32)>,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
 }
 
 impl AppendPlan {
@@ -618,7 +618,7 @@ async fn flush_appends(
     values: &mut Vec<Bytes>,
     upserts: &mut Vec<(u64, u32)>,
     ext: &mut Vec<(u64, u32)>,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
 ) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
@@ -654,7 +654,7 @@ async fn flush_appends(
 /// (`FsState::reclaim_later`): the name is gone and the tombstone written,
 /// so the caller is done; the removal is a dozen round trips nobody waits for.
 pub async fn remove_unreachable_inode(state: &mut FsState, ino: u64) -> Result<()> {
-    if tombstone_unreachable(state, ino, autumn_client::WriteLease::ANON).await?
+    if tombstone_unreachable(state, ino, crate::ino_lease::InoLease::ANON).await?
         && !state.defer_reclaim(crate::state::Reclaim::Inode(ino))
     {
         reclaim_unreachable(state, ino).await?;
@@ -667,7 +667,7 @@ pub async fn remove_unreachable_inode(state: &mut FsState, ino: u64) -> Result<(
 /// — POSIX keeps an unlinked file's data until its last close, and that
 /// close reclaims it (`FsState::unlinked_open`). `lease` fences the write:
 /// a publishing session's, so a session recovered by another is refused.
-pub async fn tombstone_unreachable(state: &mut FsState, ino: u64, lease: autumn_client::WriteLease) -> Result<bool> {
+pub async fn tombstone_unreachable(state: &mut FsState, ino: u64, lease: crate::ino_lease::InoLease) -> Result<bool> {
     state.kv_put_fenced(&crate::key::unlink_tombstone_key(ino), b"1", lease).await?;
     if state.held_leases.borrow().contains_key(&ino) {
         state.unlinked_open.borrow_mut().insert(ino);
@@ -693,28 +693,22 @@ pub async fn reclaim_now_or_later(state: &mut FsState, ino: u64) {
 /// other client holds any lease on it. Returns `false`, leaving the
 /// tombstone for a later sweep, while one does: another mount with the file
 /// open, or an S3 GET in progress, must not have the data pulled from under
-/// it. The removal is stamped with the EXCLUSIVE lease's epoch.
+/// it. Each phase that deletes asks for the EXCLUSIVE lease again (another
+/// client may have been granted one meanwhile) and deletes under the epoch
+/// that grant returns. The tombstone goes only after the inode did.
 pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> {
-    use autumn_client::mgr_lease::{self as lease, AcquireResult};
+    use crate::ino_lease::{self as lease, AcquireResult, InoLease};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
-    let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE)
-        .await
-        .map_err(|e| anyhow!("reclaim {ino}: {e}"))?
-    {
-        AcquireResult::Granted(info) => info.version,
-        AcquireResult::Conflict { .. } | AcquireResult::RevokePending { .. } => return Ok(false),
+    let exclusive = || async {
+        match lease::acquire(&cluster, &id, ino, autumn_rpc::lease_rpc::MODE_EXCLUSIVE).await {
+            Ok(AcquireResult::Granted(g)) => Ok(Some(InoLease { ino, lease_epoch: g.version })),
+            Ok(_) => Ok(None),
+            Err(e) => Err(e),
+        }
     };
-    let lease = autumn_client::WriteLease { inode_hint: ino, lease_epoch: epoch };
-    // Re-acquiring as the same client re-checks every other holder. EXCLUSIVE
-    // is not persisted, so a manager failover forgets it (or replays it as a
-    // plain WRITE, if this client held one) and other clients can then be
-    // granted; exclusivity is confirmed again before each phase that deletes.
-    let still_exclusive = || async {
-        matches!(
-            lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE).await,
-            Ok(AcquireResult::Granted(_))
-        )
+    let Some(first) = exclusive().await.map_err(|e| anyhow!("reclaim {ino}: {e}"))? else {
+        return Ok(false);
     };
     let res = async {
         // A segmented file's data is whatever its reclaim records name; with
@@ -729,17 +723,13 @@ pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> 
         };
         let plain = stored.as_ref().is_some_and(|m| m.segments.is_none());
         if !plain {
-            crate::segment::reclaim(state, ino, None, lease).await?;
-            let _ = state.kv_delete_fenced(&crate::key::segment_garbage_key(ino), lease).await;
+            crate::segment::reclaim(state, ino, None, first).await?;
+            let _ = state.kv_delete_fenced(&crate::key::segment_garbage_key(ino), first).await;
         }
-        if !still_exclusive().await {
-            return anyhow::Ok(false);
-        }
+        let Ok(Some(lease)) = exclusive().await else { return anyhow::Ok(false) };
         delete_extents_named(state, ino, lease, stored.as_ref()).await?;
-        if !still_exclusive().await {
-            return anyhow::Ok(false);
-        }
-        let _ = state.kv_delete_fenced(&crate::key::inode_key(ino), lease).await;
+        let Ok(Some(lease)) = exclusive().await else { return anyhow::Ok(false) };
+        state.kv_delete_fenced(&crate::key::inode_key(ino), lease).await?;
         state.kv_delete(&crate::key::unlink_tombstone_key(ino)).await?;
         state.inodes.remove(&ino);
         state.dirty_inodes.remove(&ino);
@@ -747,7 +737,7 @@ pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> 
     }
     .await;
     if let Err(e) = lease::release(&cluster, &id, ino).await {
-        tracing::warn!(ino, error = %e, "reclaim: releasing the exclusive lease failed; TTL revoke is the backstop");
+        tracing::warn!(ino, error = %e, "reclaim: releasing the exclusive lease failed; it lapses after its TTL");
     }
     res
 }
@@ -820,7 +810,7 @@ pub async fn delete_all_extents(state: &mut FsState, ino: u64) -> Result<()> {
 pub async fn delete_all_extents_with(
     state: &mut FsState,
     ino: u64,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
 ) -> Result<()> {
     // A striped inode's extents (the first unit beside the inode, the rest under
     // `[0x03][lane][ino][off]`) are found by no scan of `[0x03][ino]`: their keys
@@ -840,7 +830,7 @@ pub async fn delete_all_extents_with(
 async fn delete_extents_named(
     state: &mut FsState,
     ino: u64,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
     stored: Option<&crate::schema::InodeMeta>,
 ) -> Result<()> {
     let cached = state.inodes.get(&ino).map(|is| &is.meta);

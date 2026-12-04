@@ -2,7 +2,7 @@
 //!
 //! A SYNCHRONOUS, blocking façade over `autumn-fs`: meta/dir/extent/read/
 //! write ops on the shared inode layout (inode and dirent under `0x06`, extents
-//! under `0x03`), plus the reusable `autumn_client::mgr_lease` primitives. This is the
+//! under `0x03`), plus the inode lease primitives (`autumn_fs::ino_lease`). This is the
 //! SAME Rust code the `autumn-fuse` kernel mount runs on — the logic is NOT reimplemented
 //! in Python, so a file created through `Fs` is byte-identical through the mount
 //! (and vice versa), with no drift.
@@ -20,7 +20,7 @@
 //! `Fs` whose cache holds an inode can serve a stale size / extent plan after
 //! ANOTHER client (a second `Fs` or a fuse mount) modifies + flushes that
 //! inode. The design's answer is write-only leases, with reads made coherent
-//! via `poll_invalidations`/`cache_is_stale` (the per-session lease tasks) and
+//! via the per-session lease tasks (heartbeat + invalidation poll) and
 //! `forget` after a write lease is released. Without those, coherence holds
 //! for: a client reading its OWN writes, and any FRESH `Fs` (empty cache →
 //! reads authoritative KV) — which is what the headless e2e's cross-instance
@@ -28,11 +28,11 @@
 
 use std::sync::Mutex;
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult, HeartbeatResult};
+use autumn_fs::ino_lease::{self as lease, AcquireResult};
 use autumn_fs::meta::{S_IFDIR, S_IFLNK, S_IFMT};
 use autumn_fs::schema::{DT_DIR, DT_LNK, DT_REG};
 use autumn_fs::state::{FsState, FuseLease};
-use autumn_rpc::manager_rpc::{LEASE_MODE_READ, LEASE_MODE_WRITE};
+use autumn_rpc::lease_rpc::{MODE_READ as LEASE_MODE_READ, MODE_WRITE as LEASE_MODE_WRITE};
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::future::LocalBoxFuture;
 use futures::StreamExt;
@@ -120,8 +120,8 @@ macro_rules! fs_blocking {
 #[pymethods]
 impl Fs {
     /// Connect an `Fs` against `manager`. Blocks until the worker has connected
-    /// (or raises). `host` seeds the daemon lease identity
-    /// (`DaemonClientId::new_fuse`); defaults to a stable label.
+    /// (or raises). `host` names the lease holder (`LeaseHolder`); defaults
+    /// to a stable label.
     ///
     /// `direct_read=True` makes whole-value reads (≥ 64 KiB)
     /// bypass the PS and read straight from an extent node (`get_many_direct`) —
@@ -572,35 +572,30 @@ impl Fs {
                         e.revoked = false;
                         Ok(info.version)
                     }
-                    Ok(AcquireResult::Conflict { manager_message }) => {
-                        Err(format!("lease conflict on ino {ino}: {manager_message}"))
+                    Ok(AcquireResult::Conflict { message }) => {
+                        Err(format!("lease conflict on ino {ino}: {message}"))
                     }
-                    Ok(AcquireResult::RevokePending { .. }) => {
-                        Err(format!("lease revoke pending on ino {ino}"))
+                    Ok(AcquireResult::RevokePending { eta }) => {
+                        Err(format!("lease revoke pending on ino {ino} ({eta:?})"))
                     }
+                    Ok(AcquireResult::NotFound) => unreachable!("asked without the value"),
                     Err(e) => Err(format!("acquire ino {ino}: {e}")),
                 }
             }
         })
     }
 
-    /// Renew `ino`'s lease. Returns `True` if renewed, `False` if the manager
-    /// has revoked/expired it (`NotHeld`).
+    /// Renew `ino`'s lease. Returns `True` if renewed, `False` if its
+    /// partition no longer holds it for this session.
     fn heartbeat(&self, py: Python<'_>, ino: u64) -> PyResult<bool> {
         fs_blocking!(self, py, bool, |st| {
             let cluster = st.client.clone();
             let id = st.client_id.clone();
-            match lease::heartbeat(&cluster, &id, ino).await {
-                Ok(HeartbeatResult::Renewed(_)) => Ok(true),
-                Ok(HeartbeatResult::NotHeld) => {
+            match cluster.lease_heartbeat(&id, &[lease::name(ino)]).await.pop().expect("one answer per name") {
+                Ok((true, _)) => Ok(true),
+                Ok((false, _)) => {
                     let invalidator = st.kernel_invalidator.borrow().clone();
-                    autumn_fs::lease_tasks::lease_not_held(
-                        &st.held_leases,
-                        &st.invalidations,
-                        &st.meta_invalidated,
-                        invalidator.as_ref(),
-                        ino,
-                    );
+                    autumn_fs::lease_tasks::lease_not_held(&st.held_leases, &st.meta_invalidated, invalidator.as_ref(), ino);
                     Ok(false)
                 }
                 Err(e) => Err(format!("heartbeat ino {ino}: {e}")),
@@ -609,8 +604,8 @@ impl Fs {
     }
 
     /// Release one `acquire` on `ino`. Refcount-aware (mirrors the FUSE dispatch
-    /// release): only the final release of the LAST role fires the manager
-    /// `ReleaseLease` + drops the local entry, so balanced acquire/release
+    /// release): only the final release of the LAST role releases the lease
+    /// at its partition + drops the local entry, so balanced acquire/release
     /// nesting keeps the write fence intact instead of dropping it on the
     /// first release. `mode` names which `acquire` this undoes — a file may be
     /// held in both roles at once, as the FUSE mount's writer+reader case is.
@@ -634,7 +629,7 @@ impl Fs {
                         held.remove(&ino);
                         true
                     }
-                    // No local record — still release at the manager (idempotent).
+                    // No local record — still release at the partition (idempotent).
                     None => true,
                 }
             };

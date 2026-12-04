@@ -1,8 +1,8 @@
-//! A mount whose lease the manager forgot (TTL ran out while its heartbeats
-//! were late) must stop trusting what it cached: the heartbeat's `NotHeld`
+//! A mount whose lease its partition forgot (TTL ran out while its heartbeats
+//! were late) must stop trusting what it cached: the heartbeat's "not held"
 //! has to invalidate the inode like a lost poll does, or the mount answers
 //! GETATTR from meta no writer-close can refresh any more (it is no longer a
-//! reader the manager pushes to). A WRITER whose lease was forgotten must not
+//! reader the partition pushes to). A WRITER whose lease was forgotten must not
 //! flush its dirty data unfenced over the writer that took the lease after it.
 //! Drives `dispatch::handle_request` on two `FsState`s (two mounts), no kernel.
 
@@ -64,17 +64,16 @@ fn recording_invalidator() -> (InodeInvalidator, Arc<Mutex<Vec<u64>>>) {
 }
 
 #[test]
-fn a_lease_the_manager_forgot_invalidates_the_cached_inode() {
+fn a_lease_its_partition_forgot_invalidates_the_cached_inode() {
     let _ = tracing_subscriber::fmt().with_env_filter("autumn_fs=warn").try_init();
-    // The manager forgets a lease 15 s after its last heartbeat (swept once a
-    // second); this mount heartbeats every 25 s, so its first heartbeat finds
-    // the lease gone.
-    let params = autumn_params::manager::ManagerParams::default();
-    params.inode_lease_ttl_secs.set(15);
+    // The partition forgets a lease 15 s after its last heartbeat (swept once
+    // a second); this mount heartbeats every 25 s, so its first heartbeat
+    // finds the lease gone.
+    autumn_partition_server::params().lease_ttl_secs.set(15);
     autumn_fs::params().lease_heartbeat_secs.set(25);
 
     let mgr_addr = pick_addr();
-    start_manager_with(mgr_addr, params);
+    start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
     let n2_dir = tempfile::tempdir().expect("n2");
     let n1_addr = pick_addr();
@@ -105,7 +104,7 @@ fn a_lease_the_manager_forgot_invalidates_the_cached_inode() {
         assert!(a.held_leases.borrow().contains_key(&INO));
         let t0 = Instant::now();
 
-        // The manager's TTL runs out and its sweep drops A; A has not
+        // The partition's TTL runs out and its sweep drops A; A has not
         // heartbeated yet.
         compio::time::sleep(Duration::from_secs(18)).await;
         // B writes and closes. A is no longer a reader, so nothing is pushed
@@ -160,11 +159,10 @@ async fn try_release(state: &mut FsState, ino: u64, flags: i32) -> anyhow::Resul
 
 /// Boots the cluster for one test; returns the manager address.
 fn boot(base: u16, part_id: u64) -> std::net::SocketAddr {
-    let params = autumn_params::manager::ManagerParams::default();
-    params.inode_lease_ttl_secs.set(15);
+    autumn_partition_server::params().lease_ttl_secs.set(15);
     autumn_fs::params().lease_heartbeat_secs.set(25);
     let mgr_addr = pick_addr();
-    start_manager_with(mgr_addr, params);
+    start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
     let n2_dir = tempfile::tempdir().expect("n2");
     let n1_addr = pick_addr();
@@ -200,7 +198,7 @@ fn a_writer_whose_lease_was_forgotten_does_not_flush_over_the_next_writer() {
         open(&mut a, INO, O_WRONLY).await;
         write(&mut a, INO, vec![0xAAu8; 4096]).await;
 
-        // The manager forgets A's lease; B takes it, writes 100 bytes, closes.
+        // The partition forgets A's lease; B takes it, writes 100 bytes, closes.
         compio::time::sleep(Duration::from_secs(18)).await;
         // B keeps its lease open: its bytes land with an fsync.
         open(&mut b, INO, O_WRONLY).await;

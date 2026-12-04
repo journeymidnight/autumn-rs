@@ -89,7 +89,7 @@ async fn put_at(c: &RpcClient, part_id: u64, key: &[u8], region_epoch: u64) -> b
         key: key.to_vec(),
         expires_at: 0,
         region_epoch,
-        inode_hint: 0,
+        lease_name: Vec::new(),
         lease_epoch: 0,
         evict_rank: 0,
     };

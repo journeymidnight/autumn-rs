@@ -9,9 +9,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use autumn_client::mgr_lease as lease;
-use autumn_client::{AutumnError, ClusterClient, WriteLease, WriteOptions};
-use autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
+use autumn_fs::ino_lease as lease;
+use autumn_client::{AutumnError, ClusterClient};
+use autumn_rpc::lease_rpc::MODE_WRITE as LEASE_MODE_WRITE;
 use autumn_fs::schema::{self, ROOT_INO};
 use autumn_fs::state::FsState;
 use autumn_fs::key;
@@ -147,7 +147,7 @@ fn closes_answer_first_and_the_batch_lands_after() {
         shards.join().await;
         assert_eq!(stored_size(&mut probe, last).await, 3000, "Destroy left a closed file unwritten");
         let other = ClusterClient::connect(&mgr_addr.to_string(), "fs").await.expect("connect");
-        let id = lease::DaemonClientId::new_fuse("other");
+        let id = lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_FUSE, "other");
         let got = lease::acquire(&other, &id, last, LEASE_MODE_WRITE).await.expect("acquire");
         assert!(matches!(got, lease::AcquireResult::Granted(_)), "Destroy left the waiting RELEASE unrun: {got:?}");
     });
@@ -159,14 +159,17 @@ fn each_file_in_a_batch_is_fenced_on_its_own_lease() {
         let (mgr_addr, _dirs) = boot(206).await;
         let client = ClusterClient::connect(&mgr_addr.to_string(), "fs").await.expect("connect");
         let (x, y) = (900_001u64, 900_002u64);
-        // A newer writer of X has written: X's floor is 10.
-        client
-            .put(b"x-now", b"new", WriteOptions::fenced(WriteLease { inode_hint: x, lease_epoch: 10 }))
-            .await
-            .expect("newer writer");
+        // X's writer slot is someone else's epoch now; Y's is the batch's.
+        let holder = lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "writer");
+        let epoch = |r| match r {
+            lease::AcquireResult::Granted(g) => g.version,
+            other => panic!("writer slot: {other:?}"),
+        };
+        let vx = epoch(lease::acquire(&client, &holder, x, LEASE_MODE_WRITE).await.expect("acquire x"));
+        let vy = epoch(lease::acquire(&client, &holder, y, LEASE_MODE_WRITE).await.expect("acquire y"));
         let items: Vec<(&[u8], bytes::Bytes)> =
             vec![(b"x-late", bytes::Bytes::from_static(b"old")), (b"y", bytes::Bytes::from_static(b"fine"))];
-        let leases = [WriteLease { inode_hint: x, lease_epoch: 5 }, WriteLease { inode_hint: y, lease_epoch: 1 }];
+        let leases = [lease::write_lease(x, vx + 1), lease::write_lease(y, vy)];
         let r = client.put_many_leased(&items, &leases).await;
         assert!(matches!(r[0], Err(AutumnError::Fenced(_))), "the stale writer's item landed: {:?}", r[0]);
         assert!(r[1].is_ok(), "the other file's item was refused: {:?}", r[1]);

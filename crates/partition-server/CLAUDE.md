@@ -288,7 +288,8 @@ partition_loop (per partition):
       each writer gets `OutcomeUnknown` ("may or may not have been applied"), set
       `poisoned`, DROP the inflight batches (no await: a connection task could
       serve a read from the memtable the reopen may contradict), answer queued
-      never-sent writes `Unavailable` ("not applied"), return; region_sync
+      never-sent writes and writes held for a lease's word `Unavailable` ("not
+      applied"), return; region_sync
       reopens the partition, whose tail seal settles the batch.
     A failed append that is not applied (sent nothing, or sealed out by the
       worker's roll) → `Unavailable` ("not applied"), keep serving.
@@ -356,9 +357,9 @@ guaranteed to reach once every refill has landed. The window holds only while
 `pending` is below that target (`held + answered`, accumulating across
 completions inside one window, reset by every launch). It counts FRAMES
 answered (`WriteResponder::send_ok` says whether it answered one), not ops: a
-batch-put frame's N ops are one slot and get one reply on the last op, a fence
-record answers nobody — counting ops made a batch-put writer's next, smaller
-frame wait, and a fenced writer's first op after each lease wait. The first version used `MIN_PIPELINED_BATCH` as the target, and a
+batch-put frame's N ops are one slot and get one reply on the last op, a lease
+record or a write-behind append answers no frame — counting ops made a
+batch-put writer's next, smaller frame wait. The first version used `MIN_PIPELINED_BATCH` as the target, and a
 lone writer — one connection, one op at a time, which is autumnfs writing one
 file — paid the whole window on every op: at depth 1, p50 0.30 → 0.43 ms and
 15.4K → 12.3K ops/s. With the sized target its refill (target 1) launches the
@@ -484,50 +485,109 @@ no in-thread fallback.
 **No local WAL file**: logStream is the sole write-ahead log. Recovery replays
 logStream from the VP head recorded in the last metaStream checkpoint.
 
-### Per-ino fence floors (write leases)
+### Writes under a lease (`lease/validate.rs`)
 
-Write requests stamped with `(inode_hint != 0, lease_epoch)` are checked against
-`PartitionData.fence_floors` (per-partition `HashMap<ino, max epoch seen>`):
-`stamped < floor` ⇒ `CODE_FENCED` (a revoked writer's late RPC), else admit +
-raise the floor. Every write entry point runs it — `enqueue_put` (the `PutReq`
-ctrl carries the two fields), `enqueue_batch_put` (per-op; a
-fenced op gets CODE_FENCED in its statuses slot without failing the batch), the
-conditional write. DELETE is fenced too (`enqueue_delete`).
+A write may name a lease: `lease_name` + `lease_epoch` on `PutReq`,
+`DeleteReq`, `CompareWriteReq` and every `BatchPutOp` / `BatchDeleteOp`
+(empty name = anonymous, no check). After the region, range and size checks,
+each op's lease is judged (`admit_ops` → `lease::validate::admit`):
 
-INVARIANT (admission ordering): `region_epoch → in_range → value-too-large →
-fence` — a rejected request must NEVER raise or persist the floor (else a rejected
-oversized write could poison the floor).
+- **The name is in this partition's range** (this partition issues it, M):
+  admitted iff the name's writer slot holds that epoch
+  (`Registry::writer_is`), else `CODE_FENCED`. Nothing is asked. A
+  conditional write checks again after its comparison's reads, since its
+  drain may have applied a lease record meanwhile.
+- **Elsewhere** (a data partition, P): admitted on M's word for that epoch,
+  kept `--lease-validate-ttl-ms` (5 s) from when it was asked
+  (`Validations.cache`). With no word, the whole request is held and M is
+  asked (`MSG_LEASE_VALIDATE`; one question per name in flight; asked again
+  every 100 ms with the routes as they are, up to
+  `--lease-validate-timeout-ms`, 3 s, which must stay below the TTL). On
+  "valid" the word is kept and the request admitted again from the top
+  (`readmit_released`, at the top of the write loop: region, range, freeze and
+  the cache are all checked again); "invalid" refuses that epoch's ops
+  `CODE_FENCED` and is not kept; an answer from below a word M took back
+  meanwhile (`min_epoch`) or from an older M instance (`min_m_owner`) is
+  dropped and asked again; no answer before the timeout answers the held
+  requests Unavailable as a frame error (nothing applied, the SDK retries).
+- **A lease name in another namespace than its key** is refused
+  `CODE_INVALID_ARGUMENT`: M's open broadcast reaches only its own namespace.
+- **Order.** A later request writing a key of a held request (leased or not,
+  the memory tier's fast path included) is held behind it (`held_keys`), and
+  released requests keep their arrival order (`release`: one goes once no
+  earlier request still held shares a key with it).
+- **Taking a word back.** Each op admitted on M's word carries an
+  `AdmitGuard` in its responder (`_admit` on `Put` / `Delete` / `BatchPut`)
+  until it is answered. `MSG_LEASE_INVALIDATE` (M changed the writer slot)
+  drops the word below the new version, raises the question in flight, and
+  acks once the writes admitted on the name are answered (waiting up to 1 s;
+  then Unavailable, and M asks again). `MSG_LEASE_INVALIDATE_RANGE` (a new M
+  instance opened) does the same for every word an older instance gave on a
+  name in its range. A frozen P answers both Unavailable: M asks again until P
+  thaws, or waits out its word.
+- **Readmission.** A released request leaves `ready` one at a time, oldest
+  first, its keys given back as it leaves (`next_ready`), so whatever refuses
+  it on the way (frozen, region moved, range) leaves no key held. `ready` is
+  ordered by arrival because a request held again can be released again while
+  a younger one still waits there (the loop awaits inside a compare-write). Admitted again it misses
+  a word it was let in on (lapsed meanwhile, or taken back) and is held
+  again under its first number; a request it was holding back is held again
+  too while an earlier one shares a key (`held_before`), so the two keep
+  their order. A request held when P freezes stays held until M answers or
+  the timeout, then is refused like any write to a frozen partition. When the
+  write loop stops (close, graceful drain, poison) every request still held
+  or released is answered Unavailable, not applied (`Validations::abandon`,
+  first thing in `drain_and_shutdown`; dropped, it read as an unknown
+  outcome); a poisoned readmission stops taking requests in.
+- **Cost.** An anonymous write, or one on M, pays a scan of its ops; a batch
+  builds its op list only when an op names a lease or a request is held, and
+  a write admitted on a word allocates the name only when it has no entry
+  (`tick` drops an entry once no admitted write is in flight). A readmitted request checks for an older held request
+  first (one map lookup), then its keys (a hash each), and scans the older
+  held requests only when one of its keys is held. A write on P asks once per name per TTL; the question costs M an
+  owner probe (see "Between partitions"). The words kept are those asked in
+  the last TTL (no count cap; `tick` drops the lapsed once a second).
 
-Persistence — floors survive restart / reschedule:
-- **WAL**: when `check_and_bump_fence` returns `Ok(true)` (the stamped epoch is
-  above the DURABLE floor — see `FenceFloors` below), the dispatcher
-  queues `WriteOp::FenceBump { ino, epoch }` (`WriteResponder::Fence`, no client
-  reply) BEFORE the admitted write — same group-commit BATCH ⇒ the floor is
-  durable no later than the write's ACK. `take_byte_bounded_batch` never ends a
-  batch on a fence record whose write it leaves behind: split apart, a failed
-  append of the record's batch and a successful one of the write's would ACK the
-  write with no durable floor. WAL record op `OP_FENCE_BUMP` (0x08),
-  key = ino BE8 (skips in_range), value = epoch LE8. It NEVER enters the memtable
-  (Phase 3 filter) or SSTs; GC's VP scan skips it (no VP bit).
-- **Checkpoint**: `TableLocations.fence_floors` snapshot, captured under the SAME
-  borrow as the tables snapshot at all three publish sites (metadata-publish
-  ordering invariant intact).
-- **Recovery**: seeds floors by max-merge over the records it loads, then replay
-  max-merges every OP_FENCE_BUMP (idempotent — deliberately bypasses ts-dedup;
-  re-applying a checkpoint-covered bump is a no-op).
+Tests: `crates/manager/tests/system_ps_lease_writes.rs` (compared on M, asked
+once and kept on P, eight concurrent writes one question, a name in another
+namespace refused; a new writer closes P to the old one; an invalidation waits
+for a write let in and held before its append (`background::set_write_hold`);
+a frozen P answers once it thaws; a write held for its lease keeps its key's
+order and is refused Unavailable when M cannot answer). Ablations red, each
+on its own assertion: no direct compare, no cache, a question per write, the
+word not dropped, no wait for admitted writes, a frozen P acking, no hold
+behind a held key, a failed question answered other than Unavailable, no
+namespace rule, a request refused on readmission leaving its keys held
+(`a_held_write_refused_on_its_second_admission_leaves_its_key_free`), a
+request held again overtaken by the one it held back
+(`a_write_held_again_keeps_the_later_write_of_its_key_behind_it`), released
+requests admitted in release order rather than arrival order, and a closing
+partition's answer to what it holds (`lease::validate::tests`; the two call
+sites — `abandon` in `drain_and_shutdown`, the poisoned stop in
+`readmit_released` — are not covered by a test). Not
+covered by a test: an answer that crosses an invalidation (the stale-answer
+drop) and the range invalidation's drop of a word (`system_ps_lease_peers.rs`
+covers its ack).
+
+Residual: a write admitted on a word and then stuck in its append (an extent
+node hung, a roll after a replica timeout) past the word's lapse still
+lands. Each invalidation waits 1 s for it and answers Unavailable; M grants
+once the word has certainly lapsed, and the late append lands after the new
+writer's grant. The same window as a stopped P, which the design accepts; the
+guard holds only while the append finishes before the lapse.
 
 Client surface: `WriteOptions { lease }` on `put` / `put_many` / `delete` /
-`delete_many` / `compare_put` (`AutumnError::Fenced`); fuse stamps from `held_leases[ino].version`, the ioring
-daemon from `OpenedExtents.lease_version`. `MSG_STREAM_PUT` is REMOVED (0x46
-reserved).
+`delete_many` / `compare_put` (`AutumnError::Fenced`); the fs layer stamps
+`ino_lease::write_lease(ino, epoch)` from `held_leases[ino]`.
+`MSG_STREAM_PUT` is REMOVED (0x46 reserved).
 
 ### `MSG_BATCH_DELETE` (0x5C) — server-batched Delete
 
-`BatchDeleteReq { part_id, region_epoch, ops: Vec<BatchDeleteOp{key, inode_hint,
+`BatchDeleteReq { part_id, region_epoch, ops: Vec<BatchDeleteOp{key, lease_name,
 lease_epoch}> }`, answered by `BatchDeleteResp` (same shape as `BatchPutResp`:
 one status byte per op). `enqueue_batch_delete` mirrors `enqueue_batch_put`
 exactly — batch-level epoch admission, then per-op `in_range` recording status
-2, then per-op fencing recording `CODE_FENCED`, then `WriteOp::Delete` sharing
+2, then per-op lease admission recording `CODE_FENCED`, then `WriteOp::Delete` sharing
 one `BatchPutAccumulator` (its `BatchKind` decides which reply type the last op
 encodes). No oversize check: a delete has no value.
 
@@ -549,7 +609,7 @@ Both now have arms and a regression test that goes red without them.
 ### `MSG_BATCH_PUT` (0x5A) — server-batched Put
 
 One frame carries `BatchPutReq { part_id, region_epoch,
-ops: Vec<BatchPutOp{key, value_len, expires_at, inode_hint, lease_epoch}> }` in
+ops: Vec<BatchPutOp{key, value_len, expires_at, lease_name, lease_epoch}> }` in
 ctrl and the values back to back in the frame's raw tail; `enqueue_batch_put`
 hands each op a `Bytes` SLICE of that tail straight to `WriteOp::Put`. The form
 whose rkyv ops carried the values inline is gone (wire 81): it copied every
@@ -648,9 +708,9 @@ client `get_many_into` (per-key `MSG_GET` into caller-owned dests, fan-out via
 A partition issues the leases whose names fall in its range (`lease_rpc.rs`:
 `MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`), and answers other
 partitions about them (`MSG_LEASE_VALIDATE` / `INVALIDATE` /
-`INVALIDATE_RANGE`, below). The client SDK speaks them
-(`autumn_client::lease`), but no frontend uses them yet, and writes are not
-yet checked against them (the fence floors still are).
+`INVALIDATE_RANGE`, below). The fs layer holds them
+(`autumn_fs::ino_lease`), and writes are checked against them ("Writes under
+a lease").
 
 - `registry.rs` is the table, pure: modes READ, WRITE, STABLE, REPLACE,
   EXCLUSIVE and the conflict table `CONFLICTS[requested][held]`; only WRITE
@@ -662,8 +722,8 @@ yet checked against them (the fence floors still are).
   moves into the pending writes with GC's relocations. The items of one
   request run together, so their records ride one group commit.
 - The record is `OP_LEASE` (0x09): key = the lease name, value = the change,
-  encoded once when queued. Phase 1 writes it like a fence bump (no range
-  check, no in-flight key, never in the memtable); Phase 3 decodes the same
+  encoded once when queued. Phase 1 writes it with no range check and no
+  in-flight key, and it never enters the memtable (`wal_only`); Phase 3 decodes the same
   bytes with `lease::decode`, applies them and answers the waiting request
   with the name's version. The replay uses the same `decode`.
 - A grant's version is its record number (`rec = ++seq`); a mode change of
@@ -746,7 +806,7 @@ landed.
 M issues a lease; P holds data written under it. P will ask M whether a
 writer's epoch is the writer's (`MSG_LEASE_VALIDATE`, Peer only) and accept
 that writer's writes for `--lease-validate-ttl-ms` (5 s, below half the
-lease TTL) on the answer; the asking side comes with the write check. M:
+lease TTL) on the answer (the asking side: "Writes under a lease"). M:
 
 - **Proves it still owns its log before it answers** (`confirm_owner`): a
   `MSG_COMMIT_LENGTH` at its owner epoch to every replica of the extent its
@@ -797,9 +857,10 @@ lease TTL) on the answer; the asking side comes with the write check. M:
 - **Routes** come from the PS's region sync (`PeerRoutes`, every region and
   its listener), shared with the partition threads.
 
-P (until the write check exists): `MSG_LEASE_INVALIDATE` refuses when this
-instance is older than the one named, else acks; `MSG_LEASE_INVALIDATE_RANGE`
-acks.
+P: `MSG_LEASE_INVALIDATE` refuses when this instance is older than the one
+named, else drops the word and acks once the writes admitted on it are
+answered; `MSG_LEASE_INVALIDATE_RANGE` the same for an older M instance
+("Writes under a lease").
 
 Not covered by a test: a real deposed PS refusing to confirm (the probe
 refusal is tested by raising the tail's fence on the extent node), a probe
@@ -811,7 +872,7 @@ answers from memory for `--routable-stale-ttl-secs`) can lack a partition
 split off since, which then reads as gone and its invalidation as acked;
 it takes that stale leader, a split, a validation and a drop together.
 A request may wait for the probe in flight, its roll and its own probe: P's
-validate timeout (with the write check) must cover that.
+`--lease-validate-timeout-ms` (3 s) covers that.
 
 Gates: names are checked as keys by `authz_check` (and an acquire by Layer
 A); a poll needs a valid capability. Cost to the write path: one more op
@@ -940,9 +1001,9 @@ evict better entries, and eviction frees bytes. A partition whose range holds no
 skips the tier before decoding anything; in one that does, a put or batch that
 is not held has its ctrl decoded twice (the values stay in the tail). A held
 value is copied out of its receive buffer (so it pins no connection
-decoder's allocation) into memory of the tier's own; see "Value memory". A fenced write
-(`inode_hint != 0`, a file-system lease) is never held: its floor bump is the
-durable path's. A put or batch whose key
+decoder's allocation) into memory of the tier's own; see "Value memory". A write
+under a lease is never held, nor one behind a write held for its lease's word:
+their admission is the durable path's. A put or batch whose key
 has an older durable write queued or in flight (`pending`, `inflight_write_keys`)
 is written durably behind it — held, it would be dropped when the older write
 landed and reads would go back to the older value.
@@ -2201,18 +2262,14 @@ CoW-shared extents more than once; positions, never extent ids, order it).
 Records with seq <= the loaded SSTs' max seq are skipped as already in an SST.
 
 Split and merge stop writes and drain first (`try_complete_freeze_drain`), and
-the drain ALWAYS ends with `publish_freeze_checkpoint`: the SSTs and admitted
-fence floors at the source's committed log end, while writes and maintenance
-are stopped — also when the drain flushed nothing. So nothing before a split or
+the drain ALWAYS ends with `publish_freeze_checkpoint`: the SSTs and the lease
+table at the source's committed log end, while writes and maintenance are
+stopped — also when the drain flushed nothing. So nothing before a split or
 merge ever needs replay:
 
 - A split child starts at that checkpoint (it inherits the parent's meta
-  stream) and replays only its own writes. A WAL-only fence bump committed
-  since the last flush lies before that cursor, so the checkpoint's admitted
-  fence floors are the only place it survives: `system_split_fence_floor` (a
-  failed compare-write that raised the floor, split, restart — the revoked
-  epoch must stay fenced on both children; red when this checkpoint carries no
-  floors).
+  stream) and replays only its own writes; a lease record committed since the
+  last flush is in the checkpoint's lease table.
 - A merged survivor loads one freeze record per source (see "Checkpoint
   kind") and starts at the LATEST cursor by stream position. The log is
   `[survivor][victim][new tail]` and each record covers its own source up to
@@ -2520,7 +2577,7 @@ SstReaders.
   record's header and key are too. The write path tallies it once per appended
   batch (`batch_log_bytes - VP value bytes`), GC relocation the same way, and
   recovery replay per kept record (records an SST already covers were counted by
-  that SST's flush; fence bumps are not counted on replay). The tally rides the
+  that SST's flush; lease records are not counted on replay). The tally rides the
   memtable into the imm and `build_sst` attaches it.
 - **Compaction**: dropping a VP entry (dedup/range/tombstone/expiry) adds its
   extent_id + value length. The two never count the same bytes: flush leaves
@@ -4235,10 +4292,7 @@ serialized append, and 4 sessions creating in one directory ran ~35% slower
 than with plain puts. Group-committed, the same creates run 10.4–10.9K/s when
 they skip the parent's mtime (the conditional write on that one busy key is what
 still serializes; the fs layer writes it at most once a second, see its guide).
-A comparison that fails is answered at once, or once a floor it raised is durable
-(`WriteResponder::Conflict`). A raised floor fences other writers from the moment
-it is admitted, before its record is durable — as for every fenced put; a crash
-in between loses only a floor that has refused writes, the fail-closed direction.
+A comparison that fails is answered at once.
 Parking a request whose key is uncommitted instead of draining, so the actor keeps
 admitting others, was measured slower on that workload (5.2K vs 6.2K creates/s):
 most such requests are stale and fail after the wait anyway. Comparing against the
@@ -4254,7 +4308,7 @@ creates, no increment lost by 8 read-CAS loops, a comparison sees a put sent jus
 before it; without the uncommitted-key drain all three are red).
 
 MSG_COMPARE_WRITE (0x61) is the one conditional write: a value from the frame's
-tail or a delete, a TTL, and a fence, all optional. `drain_bulk_writes` receives
+tail or a delete, a TTL, and a lease, all optional. `drain_bulk_writes` receives
 a large tail into a pooled buffer as for MSG_PUT, and `decode_conditional` turns
 it into a `Conditional` (value as `Bytes`, so the tail is never copied; the
 64 KiB cap is on `expected`). With `expected = None` the comparison is presence only
@@ -4268,24 +4322,10 @@ like every other request; the presence lookup records no read metrics. Tests:
 `crates/manager/tests/write_options.rs` (red without the presence check, without
 the TTL or the lease on any write, or with the oversized value refused as a frame
 error), `compare_write_tail_is_recvd_into_a_pooled_buffer` (red without the
-pooled-receive recognition). Order: epoch/range/freeze, then the fence
-check-and-bump, then the comparison, then the write — a misrouted request never
-raises a floor. A floor the request raised is persisted as an OP_FENCE_BUMP
-record whether or not the comparison holds, and a failed comparison is reported
-only after that record is durable (the reply rides the record).
-That makes a compare that cannot hold a pure, durable floor bump for the key's
-partition: a recovering owner uses it to fence out a dead owner's late writes.
-A conditional delete writes a tombstone through the same batch. Covered by
-`crates/manager/tests/compare_write.rs` (PS killed -9 after the bump; ablating
-the fence-only record lets the stale write through).
-
-Fence floors are two maps (`FenceFloors`): ADMITTED (checked on every stamped
-write) and DURABLE (raised when an `OP_FENCE_BUMP` record commits in Phase 3,
-and seeded at open from checkpoint + replay). The need for a record is judged
-against the durable floor. Judging it against the admitted one lost records:
-a request that raised the floor and failed before its record committed (a GC
-pin during a conditional write's read, a split freezing the range across that
-await, a failed append) left the same-epoch retry with nothing to raise, so
-the retry's write was acknowledged with no record anywhere and a crash lost
-the floor. Every enqueue path shares this, not only the conditional write.
-`a_retry_after_a_lost_record_queues_another` is the regression.
+pooled-receive recognition). Order: epoch/range/freeze, then the lease (on a
+data partition the request may be held for M's word), then the comparison, then
+the writer slot again for a name issued here, then the write — a misrouted
+request is never asked about. A conditional delete writes a tombstone through
+the same batch. `crates/manager/tests/compare_write.rs` covers the lease: a
+writer slot survives a PS `kill -9` (its epoch still writes, another is
+refused).

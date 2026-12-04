@@ -186,14 +186,14 @@ pub const MSG_COMPARE_WRITE: u8 = 0x61;
 /// connection to a cluster negotiated at `WIRE_VERSION_WITH_GET_AM` or later.
 pub const MSG_GET_AM: u8 = 0x62;
 
-/// One op inside a `BatchDeleteReq`. Carries its own fence identity because a
-/// batch may span inodes (a directory unlink walks many), exactly as
-/// `BatchPutOp` does.
+/// One op inside a `BatchDeleteReq`. Carries its own lease because a batch
+/// may span files (a directory unlink walks many), exactly as `BatchPutOp`
+/// does.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug)]
 pub struct BatchDeleteOp {
     pub key: Vec<u8>,
-    /// See `DeleteReq.inode_hint`. 0 = anonymous (skip fencing).
-    pub inode_hint: u64,
+    /// See `PutReq.lease_name`. Empty = anonymous.
+    pub lease_name: Vec<u8>,
     pub lease_epoch: u64,
 }
 
@@ -311,7 +311,7 @@ pub struct BatchPutResp {
 
 /// One op inside a `BatchPutReq`: its value lives in the frame's tail —
 /// `value_len` says how much of it belongs to this op. `expires_at = 0` means
-/// no TTL. `inode_hint` / `lease_epoch`: per-op fencing identity (0 =
+/// no TTL. `lease_name` / `lease_epoch`: the op's lease (empty =
 /// anonymous); a fenced op gets `CODE_FENCED` in its `BatchPutResp.statuses`
 /// slot without failing the whole batch. `evict_rank`: as `PutReq`'s.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug)]
@@ -319,7 +319,7 @@ pub struct BatchPutOp {
     pub key: Vec<u8>,
     pub value_len: u32,
     pub expires_at: u64,
-    pub inode_hint: u64,
+    pub lease_name: Vec<u8>,
     pub lease_epoch: u64,
     pub evict_rank: u32,
 }
@@ -474,16 +474,9 @@ pub const CODE_UNAVAILABLE: u8 = 7;
 /// `StatusCode::FailedPrecondition` frame error which routes through
 /// the same SDK refresh path.
 pub const CODE_REGION_EPOCH_STALE: u8 = 8;
-/// Lease fencing — storage-layer fencing
-/// token: the PS rejects a write whose stamped `lease_epoch` is
-/// strictly LESS than the per-inode floor the PS has already
-/// observed. A client that has been force-revoked or TTL-revoked
-/// by the manager carries an old `lease_epoch`; without this
-/// fence, the ~5s window between revoke push and the client's
-/// `held_leases` eviction (client-side eviction closes the
-/// user-space half) could still let a stale writer's RPC land at the PS.
-/// SDK maps this to a typed error so apps can re-AcquireLease
-/// and retry.
+/// The write's lease is not the writer slot of its name: the partition
+/// issuing the lease holds another epoch (or none). The SDK maps this to
+/// `AutumnError::Fenced`.
 pub const CODE_FENCED: u8 = 9;
 /// The op was handed to storage and then given up: it may or may not have
 /// been applied (`StatusCode::OutcomeUnknown`). `CODE_UNAVAILABLE` on a write
@@ -529,19 +522,12 @@ pub struct PutReq {
     /// epoch differs (split / merge has happened). `0` = skip check
     /// (bootstrap, tests, legacy paths).
     pub region_epoch: u64,
-    /// Lease fencing — storage-layer fencing.
-    /// `inode_hint = 0` (the default) means "no fencing for this
-    /// write" (KV CLI, non-lease-aware paths, bootstrap, tests).
-    /// `inode_hint != 0` means "this write logically belongs to
-    /// inode N; please apply per-inode fencing using `lease_epoch`."
-    pub inode_hint: u64,
-    /// Monotonic per-inode epoch from the manager
-    /// (`MgrInodeLeaseInfo.version` from the last successful
-    /// AcquireLease). PS rejects with `CODE_FENCED` when
-    /// `inode_hint != 0` AND `lease_epoch < current_floor`. The
-    /// PS also bumps its in-memory floor to
-    /// `max(floor, lease_epoch)` on every accepted write so a
-    /// new writer's first stamped write learns the higher floor.
+    /// The lease the write is made under (a lease name, bound like a key);
+    /// empty = anonymous, no check. Otherwise accepted only while
+    /// `lease_epoch` is the epoch of the name's writer slot, as the partition
+    /// issuing it says (`CODE_FENCED` otherwise).
+    pub lease_name: Vec<u8>,
+    /// The writer slot's epoch (`AcquireResult.version` of its grant).
     pub lease_epoch: u64,
     /// Memory-tier eviction hint: among values used at about the same time,
     /// a higher rank is evicted first. Ignored where no memory tier holds
@@ -585,8 +571,8 @@ pub struct CompareWriteReq {
     pub delete: bool,
     /// Absolute unix seconds; 0 = no expiry.
     pub expires_at: u64,
-    /// Fence identity, as in `PutReq`. 0 = anonymous (no fence check).
-    pub inode_hint: u64,
+    /// As in `PutReq`. Empty = anonymous.
+    pub lease_name: Vec<u8>,
     pub lease_epoch: u64,
 }
 
@@ -618,10 +604,9 @@ pub struct DeleteReq {
     pub key: Vec<u8>,
     /// See `PutReq.region_epoch`.
     pub region_epoch: u64,
-    /// Deletes are fenced like puts —
-    /// a revoked writer's late truncate/unlink must not remove the new
-    /// writer's extents. 0 = anonymous (skip fencing).
-    pub inode_hint: u64,
+    /// As in `PutReq`: a revoked writer's late truncate or unlink must not
+    /// remove the new writer's extents. Empty = anonymous.
+    pub lease_name: Vec<u8>,
     pub lease_epoch: u64,
 }
 
@@ -922,14 +907,6 @@ pub struct TableLocations {
     /// the newest normal record alone, or the run of freeze records after it
     /// (a merge's sources).
     pub kind: u32,
-    /// Snapshot of the partition's per-ino fence
-    /// floors `(ino, lease_epoch)` at checkpoint time. Recovery seeds
-    /// `PartitionData.fence_floors` from this, then WAL replay max-merges
-    /// any later `OP_FENCE_BUMP` records — floors raised before the
-    /// replay window survive PS restarts. Floors change only on lease
-    /// epoch bumps (rare), so this stays small. Empty in legacy
-    /// checkpoints. rkyv struct change ⇒ same-commit cluster upgrade.
-    pub fence_floors: Vec<(u64, u64)>,
     /// The partition's lease table: the held writer slots and the counters
     /// replay starts from (`crate::lease_rpc`).
     pub leases: crate::lease_rpc::LeaseCheckpoint,
@@ -1072,7 +1049,7 @@ mod msg_type_tests {
             key: b"k".to_vec(),
             expires_at: 0,
             region_epoch: 3,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             evict_rank: 0,
         });
@@ -1088,7 +1065,7 @@ mod msg_type_tests {
                 key: b"k".to_vec(),
                 value_len: 4,
                 expires_at: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             }],
@@ -1109,7 +1086,7 @@ mod msg_type_tests {
             region_epoch: 3,
             ops: vec![BatchDeleteOp {
                 key: b"k".to_vec(),
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
             }],
         });

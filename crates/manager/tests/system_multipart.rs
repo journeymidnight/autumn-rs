@@ -300,7 +300,7 @@ fn multipart_complete_is_metadata_only_and_races_resolve() {
         let lease = publish::session_lease(&mut st).await.unwrap();
         let cur = st.kv_get_opt(&key::upload_key(up_h)).await.unwrap().unwrap();
         let mut rec = schema::decode_upload(&cur).unwrap();
-        rec.state = UploadState::Completing { new_ino: h_ino, session: lease.inode_hint, frozen: vec![data_ino_of(&he)] };
+        rec.state = UploadState::Completing { new_ino: h_ino, session: lease.ino, frozen: vec![data_ino_of(&he)] };
         assert!(st.client.compare_put(&key::upload_key(up_h), Some(&cur), Some(bytes::Bytes::copy_from_slice(&schema::encode_upload(&rec))), autumn_client::WriteOptions::fenced(lease)).await.unwrap());
         let got = multipart::complete(&mut st, up_h, b"bkt/data/h.lance", &[(1, he.clone())], Condition::None)
             .await

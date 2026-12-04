@@ -234,7 +234,7 @@ async fn raw_put(cli: &RpcClient, part_id: u64, key: &[u8], value: &[u8]) -> Res
         key: key.to_vec(),
         expires_at: 0,
         region_epoch: 0, // pinned client: skip freshness check (stale-client model)
-        inode_hint: 0,
+        lease_name: Vec::new(),
         lease_epoch: 0,
         evict_rank: 0,
     };

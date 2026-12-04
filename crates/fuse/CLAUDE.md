@@ -94,10 +94,13 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
 请求，所以 `autumn-fs` 的所有 `&mut FsState` 代码、drain 漏斗、lease 簿记一个字没改。
 - **每个 inode 只属于一个分片**（`autumn_fs::state::ino_shard` = `ino % N`），按 ino 的请求
   只去它的归属分片，于是同一 inode 的请求保持到达顺序，它的缓存、写缓冲、open/lookup 计数只在
-  一处。跨分片共享的只有按 inode 键的表（`held_leases`、`invalidations`、`meta_invalidated`、
+  一处。跨分片共享的只有按 inode 键的表（`held_leases`、`meta_invalidated`、
   `notify_inval_failed`、`unlinked_open`）和 client / lease 身份——每个 inode 只被它的归属分片
   碰，所以共享无竞争；lease 后台任务只起一份。其余都是集群里的、只靠 CAS 改的状态：分片之间
   就像同一棵树上的两个挂载（目录 inode 无 lease，缓存不可信，每次读 KV）。
+- **等租约会占住分片**：申请租约遇到要等的情况（强制抢占的宽限、分区重开后的宽限、等数据分区
+  作废确认、分区冻结）在客户端 RPC 超时内等，等的时候这个分片的其他请求排在后面；冲突仍立即
+  EBUSY。按设计接受（推断，未测量对其他 inode 的影响）。
 - **按名字的请求**（LOOKUP / CREATE / MKDIR / SYMLINK / UNLINK / RMDIR / RENAME）去
   `name_shard(父, 名)`（FNV-1a，同一目录的名字摊开）。CREATE 在那里分配**本片拥有的** ino
   （`meta::alloc_inode` 跳过别片的号，每次向 manager 要 N 倍批量），所以本挂载建的文件，之后
@@ -112,7 +115,7 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
   （分片互相持有对方的队列，只有 Destroy 能让它们停；bridge 通道关闭时 main 也补发 Destroy）。
   周期 sync 每片 flush 自己的脏 inode。
 - **全挂载清扫（墓碑、segment 垃圾）由分片 0 扫，每个 inode 转给它的归属分片回收**
-  （`FsRequest::Sweep`）。清扫先看本挂载没打开它，再拿 EXCLUSIVE 租约回收；而 manager 不把同一
+  （`FsRequest::Sweep`）。清扫先看本挂载没打开它，再拿 EXCLUSIVE 租约回收；而租约所在分区不把同一
   客户端当冲突，本挂载的 Open 照样批、清扫最后的 release 还会放掉 Open 刚拿到的写租约。单派发线程
   时整段清扫与该 inode 的请求天然互斥；分片后若在分片 0 上内联执行，归属分片上的 Open/写/flush 可以
   插进中间（评审发现：segment 垃圾回收删掉新写的对象、墓碑回收删掉经缓存 dentry 重开的文件）。
@@ -163,7 +166,7 @@ KV/租约入口逐个打点）后砍掉的几步，每条都不改持久化语�
   刚做的 chmod 改回去（评审发现，`a_directory_chown_keeps_another_mount_s_chmod` 在旧写法上红）。
   别的挂载在 close 后看到，与字节同。
 - **CREATE 的写租约与建文件并行**（`dir::create_at` 由调用方先 `alloc_inode`，`futures::join!`
-  建 inode + 公开名字 与 acquire）：租约是 manager 一次 etcd 写，与两次 PS 写互不依赖（新 inode
+  建 inode + 公开名字 与 acquire）：租约是 inode 所在分区的一条日志记录，与两次 PS 写互不依赖（新 inode
   没人能问）。名字仍可能早于租约公开，与以前相同。创建失败而租约已批 → 释放。
 - **新文件的 extent 表已知为空**：Create 时 `extents: Some(vec![])`，第一次 flush 不再 range 扫。
 - **CAS 基准用上次看到的字节**（`FsState::stored_inodes`，每片最多 4096 条、单条 ≤1 KiB，满了清空）：
@@ -205,13 +208,13 @@ close 不等持久化：分片对符合条件的 FLUSH（本挂载持写租约�
 的 unlink/rename……都先写出；在归属分片上直接执行的 unlink 不必：租约还在，它进 `unlinked_open`，回收排在
 被推迟的 RELEASE 里、写出之后）、周期 sync、Destroy（数据和 RELEASE 一起，租约随之释放）。写出走 `write::flush_many`：只追加在
 已知 extent 之后的文件（新文件的全部内容）数据合成一次 `put_many_leased`——每个条目带**各自文件的**
-租约围栏（线上 `BatchPutOp` 本来就有 `inode_hint`/`lease_epoch`，只是 SDK 以前整批一个），被撤销的
+租约（线上 `BatchPutOp` 本来就有 `lease_name`/`lease_epoch`，只是 SDK 以前整批一个），被撤销的
 那个文件单独被拒，同批其他文件照常落盘；inode CAS 用上次看到的字节一波并发，输了的再走 `flush_inode`；
 其余（分段/条带文件、extent 未知、要读改写）逐个 `flush_inode`。失败照常粘在 inode 上，下次 fsync 报。
 代价：已 close 未写出的文件在守护进程或主机崩溃时丢失；写错误由下一次 fsync 或这个文件的下一次 close
 报出（出过错的文件不再进队列，close 走同步 FLUSH）；排队期间写租约被撤销（强制抢占的 5 s 宽限、分片卡住
-超过宽限）时数据被围栏拒绝而丢弃；写出前别的挂载打开可能读到旧内容，以写方式打开拿到 EBUSY。
-已知代价（推断，未测）：一批的 RELEASE 在写出后逐个执行，每个一次 manager 往返，期间同分片的其他请求排在
+超过宽限）时数据被分区拒绝而丢弃；写出前别的挂载打开可能读到旧内容，以写方式打开拿到 EBUSY。
+已知代价（推断，未测）：一批的 RELEASE 在写出后逐个执行，每个一次租约所在分区的往返，期间同分片的其他请求排在
 后面；实测单写者的批通常只有一个文件。
 
 实测（本机，同一集群交替）：单进程 `cp -a` 600×260 KB，关 475 / 488 / 485 → 开 541 / 565 / 552 files/s；
@@ -319,30 +322,28 @@ Open 不再回 `FOPEN_DIRECT_IO`。以前回它是为了"测出来的数字不�
 便利，不是一致性需要；代价是 `MAP_SHARED` mmap 报 `ENODEV`、6.1 内核每次 mmap 都把整个文件
 的缓存清掉、`pread` 读者一次一个请求、第二次加载一样从远端重读。
 
-**Open 读到的 `fresh_meta` 也是 inode 的现状。** 打开前不持 lease 的 Open 会读一次 KV 上的
-meta（为了 generation 比对）；若 inode 仍在 `state.inodes`（dentry 钉着）且不脏，就直接采用它、
-丢掉 `extents` 缓存。只靠 `inode_cache_needs_reload(cached < acquired)` 不够：manager 重启后
-lease version 从头计，重取到的 version 可能不比缓存的高，而本挂载没持 lease、别处的写者关闭
-也不会推过来（`crates/manager/tests/fuse_lease_restart.rs`：重启前 version 5、重启后 2，
-GETATTR 一直答旧 size）。
+**Open 拿到的 `fresh_meta` 也是 inode 的现状。** 打开前不持 lease 的 Open 用 `with_value`
+申请租约，授予时一并带回 inode（为了 generation 比对，不再另读一次 KV；inode 已删时答 NOT_FOUND，
+open 得 ENOENT）；若 inode 仍在 `state.inodes`（dentry 钉着）且不脏，就直接采用它、丢掉 `extents`
+缓存。只靠 `inode_cache_needs_reload(cached < acquired)` 不够：本挂载没持 lease 期间别处的写者
+关闭不会推过来（`crates/manager/tests/fuse_lease_restart.rs`）。
 
 **是否保留（回 `FOPEN_KEEP_CACHE`）**，`dispatch.rs::open_keeps_page_cache`：
 - **打开前本挂载已持有该 inode 的 lease**（且未被撤销）→ 保留。持 lease 期间别的客户端的
   写都会以 WriterClosed/LeaseRevoked 推过来，`inval.rs` 把缓存丢掉。
-- **没持 lease** → 在 AcquireLease **之后**从 PS 现读 inode（`meta::fetch_inode`，不走
-  `state.inodes` 缓存——那份缓存在没有 lease 时不可信），`generation` 等于
-  `FsState.page_cache_generation[ino]`（上次同样这样读到的）才保留，然后记下新值。
-  理由：最后一个 fd 关闭时 lease 就还了，manager 只给**当时的**读者推 WriterClosed
-  （`inode_lease.rs` release 路径），所以之后的改写本挂载一无所知，而 KEEP_CACHE 让旧页一直留着。
-  先 acquire 再读：之后关闭的写者会推失效给我们，之前关闭的写者已经把 generation 落了盘。
-  读失败 → 不保留（只损失缓存，不让 open 失败——acquire 已经成功，失败会漏掉 lease 引用）。
+- **没持 lease** → 用授予时带回的 inode（`with_value`，不走 `state.inodes` 缓存——那份缓存在
+  没有 lease 时不可信），`generation` 等于 `FsState.page_cache_generation[ino]`（上次同样这样读到的）
+  才保留，然后记下新值。理由：最后一个 fd 关闭时 lease 就还了，租约所在分区只给**当时的**读者推
+  WriterClosed，所以之后的改写本挂载一无所知，而 KEEP_CACHE 让旧页一直留着。授予与读在分区上是同一步：
+  之后关闭的写者会推失效给我们，之前关闭的写者已经把 generation 落了盘。解码失败 → 不保留（只损失
+  缓存，不让 open 失败）。
 - **失效通知失败过（sticky）** → 一律不保留，内核在 open 里自己清（在打开者线程上，不在
   派发线程上，不会重演 `inval.rs` 那个自己等自己）。
 - 内核 FORGET 掉 inode（lookup 计数归零）时删记录——页跟着 inode 一起没了。
 
 **为什么用 `generation` 不用 mtime / lease version**：`generation` 由每次改字节的路径抬高
 （flush 的写、truncate、segment 换图）；mtime 可被 `setattr` 指定成旧值；lease version 只随写者
-关闭、撤销抬高，说明不了字节变没变（manager 重启后从新 leader 预留的区间起步）。S3 覆盖写、`autumnfs put`
+关闭、撤销抬高，说明不了字节变没变。S3 覆盖写、`autumnfs put`
 都换新 ino，是另一个内核 inode，不涉及这里。
 **已知窗口（与以前相同，不是本改动引入）**：写者崩在"extent 已落、meta 未 flush"之间时，字节
 变了而 generation 没变；未 fsync 的写本来就不保证。
@@ -358,10 +359,10 @@ GETATTR 一直答旧 size）。
 走页缓存后内核在自己的 `i_size` 处就截断，**超出部分根本不发 READ**，而是问 GETATTR——
 那里答的是缓存的旧 meta。实测（真挂载 TAIL：A 持 fd 读到 EOF，B 追加并关闭）：A 永远停在
 旧 EOF，`fstat` 也是旧值；HEAD 上同一步通过。修法：invalidation 轮询循环把每个事件的 ino
-（以及 poll 失败 / overflow 时的全部 held ino）放进 `FsState.meta_invalidated`，
+（以及某分区 poll 失败 / overflow 时该分区的全部 held ino）放进 `FsState.meta_invalidated`，
 `meta::get_inode`（GetAttr、Lookup 都经过它）遇到标记时从 KV 重读一次（size 或
-generation 变了就丢掉 extent map）、清标记。不用 `invalidations` 的版本下限做比较：poll 失败 / overflow 时本来就不知道
-漏了哪个版本的事件，只能整体标记。**本挂载持写 lease（未撤销）或 inode 脏时不重读**：那时别人改不了文件，
+generation 变了就丢掉 extent map）、清标记。不按版本比较：poll 失败 / overflow 时本来就不知道
+漏了哪个版本的事件，只能把该分区持有的 inode 整体标记。**本挂载持写 lease（未撤销）或 inode 脏时不重读**：那时别人改不了文件，
 标记（发给我们的 WillRevokeIn）不说明内容变了，而缓存的 size 可能领先 KV（flush 在 put
 落地前清 `dirty`，put 失败就停在那里）——收下 KV 的更小 size 就是 `get_inode_uncached`
 注释里那条删数据的路（`clean_beyond_eof`）；最初版本只看 `dirty`，评审指出后改。poll 失败
@@ -523,17 +524,17 @@ generation（`get_inode` 在失效标记后会重读；本挂载写会抬 genera
 
 **同一个文件可以同时被本挂载的一个写 fd 和一个读 fd 打开**，所以 `held_leases[ino]`
 两个 refcount 分开记：`O_WRONLY`/`O_RDWR` 记 `writer_refs`，`O_RDONLY` 记
-`reader_refs`；`mode` 记的是**本挂载当前在 manager 那边持有的最强租约**。
+`reader_refs`；`mode` 记的是**本挂载当前在租约所在分区持有的最强租约**。
 
 这是 ffmpeg 的 MP4 faststart 形状：`shift_data()` 写 trailer 时**保持写句柄**、再以
 `O_RDONLY` 重开同一文件搬 moov。以前每个 ino 只有一个 `mode` 槽，Open arm 的
 `slot.mode != req_mode` 把第二次 open 拒成 EBUSY（`err_to_errno` 的
-"lease mode mismatch" 臂），ComfyUI SaveVideo 保存 mp4 **必然**失败。manager 侧从来
+"lease mode mismatch" 臂），ComfyUI SaveVideo 保存 mp4 **必然**失败。分区侧从来
 允许这个组合（`acquire(READ)` 无条件插 readers，只有**别的 client** 的 writer 才
 WriteConflict）——拦截完全发生在挂载侧的簿记里。
 
 - **Open**：`req=READ` 且本挂载已持租约 ⇒ 只 bump `reader_refs`，**零 RPC**（本挂载
-  自己的写路径维护缓存一致性，manager 不需要知道）；`req=WRITE` 且 `writer_refs==0`
+  自己的写路径维护缓存一致性，分区不需要知道）；`req=WRITE` 且 `writer_refs==0`
   （读 fd 已开、第一个写者到来）⇒ `acquire(WRITE)` **升级**（同 client 幂等，
   granted 则更新 mode/epoch；别的 client 持写者才 Conflict）；同角色再开只 bump。
   Granted 一律走 `entry()` 合并而不是 `insert`——upgrade 时槽里已经有读 fd 的计数，
@@ -542,7 +543,7 @@ WriteConflict）——拦截完全发生在挂载侧的簿记里。
   决定减哪个角色。`writer_refs` 1→0 而 `reader_refs>0` ⇒ **降级**：先 flush，再
   `lease::release` + `lease::acquire(READ)` 重注册为读者。不降级的话，一个活过写进程的
   `tail -f` 会一直占着该 inode 唯一的 writer 槽，把别的挂载的写者挡在 EBUSY 外面。
-  revoked 的槽整个丢弃、**不降级**（manager 已经把 inode 给了别人，再 acquire 等于复活
+  revoked 的槽整个丢弃、**不降级**（分区已经把 inode 给了别人，再 acquire 等于复活
   已经不存在的状态）。
 - **⚠️ flush 失败就不降级**（`deferred_flush_err.is_none()` 是降级的前提条件之一）。
   写租约正是让本挂载"剩下的脏状态"能安全重试的东西，而 flush 失败会剩下不少：
@@ -552,11 +553,11 @@ WriteConflict）——拦截完全发生在挂载侧的簿记里。
   追加、然后被本挂载那个陈旧的小 size 盖在上面——再往后一次 grow 的 `clean_beyond_eof`
   会把超出该 size 的 extent 删掉。所以 flush 失败时**保持写租约**（等同改动前行为）：
   槽在最后一个读 fd 关闭时归还（那次 RELEASE 会再 flush 一遍），在那之前 `mode` 保持
-  WRITE，重试的 put 照样带围栏而不是 ANON。消融：去掉这个条件，
+  WRITE，重试的 put 照样带租约而不是 ANON。消融：去掉这个条件，
   `system_fuse_release_best_effort.rs` 的 `a_failed_last_writer_flush_keeps_the_write_lease`
   变红（第二个 client 的 `acquire(WRITE)` 从 Conflict 变成 Granted）。
 - **两个字段答两个不同的问题，别混**：`check_write_allowed` 问"本挂载还有没有打开的写
-  fd"⇒ 看 `writer_refs>0`；`write_lease_for` 问"本挂载在 manager 那边**还持不持有写
+  fd"⇒ 看 `writer_refs>0`；`write_lease_for` 问"本挂载在分区那边**还持不持有写
   租约**"⇒ 看 `mode == WRITE`。二者恰恰在要紧的时候分叉（flush 失败后 fd 没了但租约
   故意留着）。`mode` 因此是**有承载力的状态**，不是 refcount 的复述：release 成功的那
   一刻立即改成 READ（在重新 acquire 之前，免得 acquire 失败还留着一个已经不属于自己的
@@ -564,18 +565,18 @@ WriteConflict）——拦截完全发生在挂载侧的簿记里。
   "最后一个写 fd"这一条；`last_writer` 用 `writer_refs == 1`（不是 `<=1`，否则一次
   漂移会换来两次白跑的 RTT）。
 - **降级中间那个窗口的已知良性竞态**：`release` 与 `acquire(READ)` 之间若心跳恰好落在
-  中间，且本 client **不在** manager 的 readers 里（Create 或 Open(W) 起手、从未 acquire
-  过 READ 的历史），心跳会拿到 `NotHeld` 并把本地条目删掉，随后 Granted 分支的
-  `get_mut` 找不到条目 ⇒ manager 侧留一个读租约而本地无记录，按 TTL 自己过期。升级
+  中间，且本 client **不在**分区的 readers 里（Create 或 Open(W) 起手、从未 acquire
+  过 READ 的历史），心跳会拿到"未持有"并把本地条目删掉，随后 Granted 分支的
+  `get_mut` 找不到条目 ⇒ 分区侧留一个读租约而本地无记录，按 TTL 自己过期。升级
   历史（先 READ 后 WRITE）下本 client 仍在 readers 里，心跳返回 Renewed，碰不到这条。
   只丢一次 RTT 与一个 TTL 内的幽灵读者，不影响正确性，故不加防御代码。
 - **PyO3 `autumn.Fs`**：`acquire(ino, mode)` / `release(ino, mode="w")` 也按角色记
   （`release` 因此多了 mode 参数），但**绑定没有降级逻辑**：`release("w")` 在还有读者
-  时只减计数、不通知 manager，写者槽留到最后一次 release。绑定是 headless 的显式
+  时只减计数、不通知分区，写者槽留到最后一次 release。绑定是 headless 的显式
   lease API，没有内核 fd 生命周期，也没有 in-tree 调用方。`acquire` 与挂载的 Open
-  同规则：本会话已持有足够强的 lease（读请求、或已有写者）时只加引用、不问 manager、
-  不改 mode 和 epoch；以前持写再 `acquire("r")` 会把 mode 降成 READ，之后的写不带围栏。
-  手动 `heartbeat()` 拿到 `NotHeld` 走与后台心跳同一个 `lease_tasks::lease_not_held`。
+  同规则：本会话已持有足够强的 lease（读请求、或已有写者）时只加引用、不问分区、
+  不改 mode 和 epoch；以前持写再 `acquire("r")` 会把 mode 降成 READ，之后的写不带租约。
+  手动 `heartbeat()` 拿到"未持有"走与后台心跳同一个 `lease_tasks::lease_not_held`。
 - 测试：`dispatch.rs` 的纯函数状态机（dual-open / 降级 / revoked 不降级 /
   faststart 全序列）+ `crates/manager/tests/fuse_lease_1.rs` 的真集群
   `fuse_write_open_then_read_open_in_same_mount_coexist`、

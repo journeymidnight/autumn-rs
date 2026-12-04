@@ -792,9 +792,9 @@ overflows the frame.
 
 ## Wire version, and the two checks over it
 
-`WIRE_VERSION` (currently **95**: partition-server lease messages) is the schema this binary speaks.
-`MIN_CLIENT_WIRE_VERSION` (**87**: that change was made in place, so every client is rebuilt — chosen
-over a second form of each write; `client_surface_freeze.rs` re-recorded those two forms)
+`WIRE_VERSION` (currently **96**: writes carry a lease name) is the schema this binary speaks.
+`MIN_CLIENT_WIRE_VERSION` (**96**: that change was made in place, so every client is rebuilt — chosen
+over a second form of each write; `client_surface_freeze.rs` re-recorded those five forms)
 is the oldest CLIENT it serves. Both are maintained
 **BY HAND**. There is no schema fingerprint — hashing the sources byte for byte cost
 more than it caught (a translated comment once split a rolling cluster, and each false
@@ -820,15 +820,16 @@ is routine rather than exotic — a client built from newer sources often runs
 ahead of a cluster nobody has upgraded yet. The refusal says which way round it is,
 because the fix differs (deploy the cluster vs rebuild the client).
 
-**The window is `[87, 95]`.** It was open from 43 to 78, widened by raising
+**The window is `[96, 96]`.** It was open from 43 to 78, widened by raising
 the CEILING; wire 79 replaced the read messages every older client sends
 (`GET_BULK`, `GET_REDIRECT`, `GET_REDIRECT_MANY`, `BATCH_GET_BULK`, the extent
 node's `READ_BYTES_BULK`) with `MSG_GET`, `MSG_BATCH_GET` and `MSG_READ`, and
 wire 81 deleted the inline write forms (rkyv `PUT`, `BATCH_PUT`,
 `COMPARE_PUT`, `COMPARE_WRITE`, `COMPARE_PUT_BULK`) a wire-80 client sends for
 small values, wire 82 made the put ctrl rkyv, wire 83 added block crcs to the
-read, and wire 87 added `evict_rank` to the puts in place; the floor rose with
-each and every embedded client was rebuilt with the cluster. Wire 88 (internal
+read, wire 87 added `evict_rank` to the puts in place, and wire 96 replaced
+every write's `inode_hint` with `lease_name`; the floor rose with each and every
+embedded client was rebuilt with the cluster. Wire 88 (internal
 only) raised the ceiling.
 
 Lowering the floor to 42 instead was implemented, verified green, and REVERTED — it is
@@ -1146,6 +1147,16 @@ the bytes of the bulk forms they replace (`client_surface_freeze.rs` records
 `CompareWriteReq` and `BatchPutReq` with the bytes of `CompareWriteBulkReq` and
 `BatchPutBulkReq`), so only names changed on them; the floor rose because a
 wire-80 client sends the deleted forms for small values.
+
+## Writes carry a lease name (wire 96)
+
+`PutReq`, `DeleteReq`, `CompareWriteReq`, `BatchPutOp` and `BatchDeleteOp`
+replaced `inode_hint: u64` with `lease_name: Vec<u8>` (empty = anonymous); with
+`lease_epoch` it names the writer slot a write is made under, checked by the
+partitions (partition-server CLAUDE.md, "Writes under a lease"). In place, on the
+client surface: the floor rose to 96 and `client_surface_freeze.rs` re-recorded
+the five forms. `TableLocations.fence_floors` is gone from the checkpoint record
+(its envelope is persisted, not wire; `ACK2` was not released before it).
 
 ## Leases issued by partition servers (wire 95)
 

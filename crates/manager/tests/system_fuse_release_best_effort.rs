@@ -30,10 +30,10 @@ mod support;
 
 use std::time::Duration;
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
 use autumn_client::ClusterClient;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::{MgrClientId, LEASE_CLIENT_KIND_FUSE, LEASE_MODE_WRITE};
+use autumn_rpc::lease_rpc::{CLIENT_KIND_FUSE, MODE_WRITE as LEASE_MODE_WRITE};
 
 use autumn_fuse::bridge::{self, FsRequest};
 use autumn_fs::schema::write_buf_cap;
@@ -216,7 +216,7 @@ fn a_failed_last_writer_flush_keeps_the_write_lease() {
             let (log, row, meta_s) = create_three_streams(&mgr).await;
             upsert_partition(&mgr, 14501, log, row, meta_s, b"", b"\xff\xff\xff\xff").await;
         });
-        start_partition_server_killable(145, mgr_addr, ps_addr)
+        start_partition_server_killable_with(145, mgr_addr, ps_addr, &["--lease-grace-ms", "0"])
     };
 
     compio::runtime::Runtime::new().unwrap().block_on(async {
@@ -284,15 +284,13 @@ fn a_failed_last_writer_flush_keeps_the_write_lease() {
              stamped ANON (unfenced)"
         );
 
-        // The manager must agree: another client cannot take the writer slot.
-        let other_cluster = ClusterClient::connect_raw(&mgr_addr.to_string())
+        // The partition must agree, once it is back: another client cannot
+        // take the writer slot.
+        let _ps = start_partition_server_killable_with(145, mgr_addr, ps_addr, &["--lease-grace-ms", "0"]);
+        let other_cluster = ClusterClient::connect(&mgr_addr.to_string(), "fs")
             .await
             .expect("second client");
-        let other_id = DaemonClientId::from_wire(MgrClientId {
-            kind: LEASE_CLIENT_KIND_FUSE,
-            uuid: [0xbb; 16],
-            host: "other-mount".to_string(),
-        });
+        let other_id = LeaseHolder::new(CLIENT_KIND_FUSE, "other-mount");
         let outcome = lease::acquire(&other_cluster, &other_id, ino, LEASE_MODE_WRITE)
             .await
             .expect("acquire rpc");

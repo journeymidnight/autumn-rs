@@ -30,12 +30,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
 use autumn_client::ClusterClient;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::{
-    MgrClientId, LEASE_CLIENT_KIND_FUSE, LEASE_MODE_READ, LEASE_MODE_WRITE,
-};
+use autumn_rpc::lease_rpc::{CLIENT_KIND_FUSE, MODE_READ as LEASE_MODE_READ, MODE_WRITE as LEASE_MODE_WRITE};
 
 use autumn_fuse::dispatch::{self, InodeInvalidator};
 use autumn_fs::state::{FsState, FuseLease};
@@ -66,12 +64,8 @@ async fn boot_cluster(
     cluster
 }
 
-fn cid(byte: u8, host: &str) -> DaemonClientId {
-    DaemonClientId::from_wire(MgrClientId {
-        kind: LEASE_CLIENT_KIND_FUSE,
-        uuid: [byte; 16],
-        host: host.to_string(),
-    })
+fn cid(host: &str) -> LeaseHolder {
+    LeaseHolder::new(CLIENT_KIND_FUSE, host)
 }
 
 /// Build a counting `InodeInvalidator` backed by an `Arc<Mutex<Vec<u64>>>`
@@ -136,15 +130,12 @@ fn multiple_distinct_inos_each_get_invalidated() {
                 },
             );
         }
-        let _ = lease::poll_invalidations(&reader.client, &reader.client_id)
-            .await
-            .unwrap();
 
         // Three writer-close cycles, one per ino, from a distinct
         // writer identity. Manager queues 3 WriterClosed events
         // into the reader's inbox + wakes the parked poll.
-        let writer = cid(0xcc, "writer");
-        let w_cluster = ClusterClient::connect_raw(&mgr_addr.to_string()).await.unwrap();
+        let writer = cid("writer");
+        let w_cluster = ClusterClient::connect(&mgr_addr.to_string(), "fs").await.unwrap();
         for &ino in &inos {
             let _ = lease::acquire(&w_cluster, &writer, ino, LEASE_MODE_WRITE)
                 .await

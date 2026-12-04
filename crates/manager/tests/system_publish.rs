@@ -8,10 +8,10 @@ mod support;
 
 use std::time::Duration;
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
 use autumn_client::ClusterClient;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
+use autumn_rpc::lease_rpc::MODE_WRITE as LEASE_MODE_WRITE;
 
 use autumn_fs::publish::{self, Condition, NewFile, PublishError};
 use autumn_fs::state::FsState;
@@ -132,7 +132,7 @@ fn publish_conditions_replace_delete_and_dead_sessions() {
         assert_eq!(st.kv_get_opt(&key::inode_key(big_ino)).await.unwrap(), None, "replaced inode reclaimed");
 
         // An in-place writer on the current version makes a replace busy.
-        let fuse = DaemonClientId::new_fuse("other-mount");
+        let fuse = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_FUSE, "other-mount");
         assert!(matches!(
             lease::acquire(&st.client, &fuse, big2_ino, LEASE_MODE_WRITE).await.unwrap(),
             AcquireResult::Granted(_)
@@ -164,7 +164,7 @@ fn publish_conditions_replace_delete_and_dead_sessions() {
         // The swap is the commit point: failing to retire the replaced inode
         // (here its meta is unreadable) leaves the new file published, and
         // the retirement recorded for recovery.
-        st.kv_put_fenced(&key::inode_key(own), b"not an inode", autumn_client::WriteLease::ANON).await.unwrap();
+        st.kv_put_fenced(&key::inode_key(own), b"not an inode", autumn_fs::ino_lease::InoLease::ANON).await.unwrap();
         let fresh = put(&mut st, dir_ino, "own.lance", b"v2", Condition::None).await.expect("published despite the retire failing");
         assert_eq!(read_name(&mut st, dir_ino, "own.lance").await.unwrap(), b"v2");
         assert!(st.kv_get_opt(&key::inode_key(fresh)).await.unwrap().is_some(), "the new file is not undone");
@@ -220,7 +220,7 @@ fn a_retire_whose_swap_lost_leaves_a_linked_inode_alone() {
         // meant to publish.
         let mut dead = FsState::new(&mgr).await.expect("mount2");
         let lease = publish::session_lease(&mut dead).await.unwrap();
-        let s = lease.inode_hint;
+        let s = lease.ino;
         let never_published = meta::alloc_inode(&mut dead).await.unwrap();
         let op = autumn_fs::schema::PendingOp::Retire { parent: 1, name: b"h".to_vec(), ino: linked, successor: Some(never_published) };
         dead.kv_put_fenced(&key::pending_key(s, linked), &autumn_fs::schema::encode_pending(&op), lease).await.unwrap();
@@ -261,7 +261,7 @@ fn a_dead_session_behind_a_page_of_live_ones_is_recovered() {
         let mut fleet = FsState::new(&mgr).await.expect("fleet");
         for _ in 0..1030 {
             let s = meta::alloc_inode(&mut fleet).await.unwrap();
-            let granted = lease::acquire(&fleet.client, &fleet.client_id, s, autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
+            let granted = lease::acquire(&fleet.client, &fleet.client_id, s, autumn_rpc::lease_rpc::MODE_WRITE)
                 .await
                 .unwrap();
             assert!(matches!(granted, lease::AcquireResult::Granted(_)));
@@ -453,7 +453,7 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
         for (point, inode, record, base) in points {
             // A session per point: recovery removes the one it recovers.
             let lease = fresh_session(&mut dead).await;
-            let s = lease.inode_hint;
+            let s = lease.ino;
             dead.kv_put(&key::inode_key(old), inode).await.unwrap();
             if record {
                 dead.kv_put_fenced(&key::pending_key(s, old), &op, lease).await.unwrap();
@@ -478,7 +478,7 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
         let solo = put(&mut st, 1, "solo", b"solo data", Condition::None).await.unwrap();
         let (succ, _) = dir::create(&mut st, 1, std::ffi::OsStr::new("succ"), 0o644).await.unwrap();
         let lease = fresh_session(&mut dead).await;
-        let s = lease.inode_hint;
+        let s = lease.ino;
         let op = schema::encode_pending(&schema::PendingOp::Retire { parent: 1, name: b"solo".to_vec(), ino: solo, successor: Some(succ) });
         dead.kv_put_fenced(&key::pending_key(s, solo), &op, lease).await.unwrap();
         let named = dead.kv_get_opt(&key::dirent_key(1, b"solo")).await.unwrap().unwrap();
@@ -491,7 +491,7 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
 }
 
 /// A new publishing session for `st`, forgetting the one it had.
-async fn fresh_session(st: &mut FsState) -> autumn_client::WriteLease {
+async fn fresh_session(st: &mut FsState) -> autumn_fs::ino_lease::InoLease {
     if let Some(s) = st.session.take() {
         st.held_leases.borrow_mut().remove(&s);
     }
@@ -525,7 +525,7 @@ fn a_stalled_session_s_retire_is_fenced_after_its_recovery() {
 
         let mut stalled = FsState::new(&mgr).await.expect("mount2");
         let mut rescuer = FsState::new(&mgr).await.expect("mount3");
-        let s = publish::session_lease(&mut stalled).await.unwrap().inode_hint;
+        let s = publish::session_lease(&mut stalled).await.unwrap().ino;
         let stalled_id = stalled.client_id.clone();
         let cluster = rescuer.client.clone();
         publish::RETIRE_TEST_HOLD.store(1, Relaxed);

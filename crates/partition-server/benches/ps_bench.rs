@@ -260,7 +260,7 @@ fn run_scenario(
                                     key: key.as_bytes().to_vec(),
                                     expires_at: 0,
                                     region_epoch: 0,
-                                inode_hint: 0,
+                                lease_name: Vec::new(),
                                 lease_epoch: 0,
                                 evict_rank: 0,
                                 };
@@ -388,7 +388,7 @@ fn warmup(cfg: &Config, target_part: u64, ps_addr: SocketAddr) {
                 key: format!("psb_warmup_{i}").into_bytes(),
                 expires_at: 0,
                 region_epoch: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             evict_rank: 0,
             };
@@ -421,7 +421,7 @@ fn seed_read_keys(cfg: &Config, target_part: u64, ps_addr: SocketAddr, count: u6
                     key: format!("psb_read_{sent}").into_bytes(),
                     expires_at: 0,
                     region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
                 };

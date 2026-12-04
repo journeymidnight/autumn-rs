@@ -20,7 +20,8 @@ use std::rc::Rc;
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
 
-use autumn_client::{ClusterClient, WriteLease};
+use autumn_client::ClusterClient;
+use crate::ino_lease::InoLease;
 
 use crate::key;
 use crate::schema::{
@@ -157,7 +158,7 @@ pub async fn write_object(
     data: Bytes,
     lanes: u8,
     unit: u32,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<()> {
     let extents = object_extents(data_ino, data.len() as u64, lanes, unit);
     let items: Vec<(&[u8], Bytes)> = extents
@@ -181,7 +182,7 @@ pub async fn delete_object(
     len: u64,
     lanes: u8,
     unit: u32,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<()> {
     let extents = object_extents(data_ino, len, lanes, unit);
     let keys: Vec<&[u8]> = extents.iter().map(|(_, k)| k.as_slice()).collect();
@@ -203,7 +204,7 @@ pub async fn store_map(
     client: &ClusterClient,
     segs: Vec<Segment>,
     map_id: u64,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<SegmentMap> {
     let count = segs.len() as u64;
     if !is_paged(segs.len()) {
@@ -236,7 +237,7 @@ pub async fn store_map(
 }
 
 /// Delete `count` pages of map `map_id`. Idempotent.
-pub async fn delete_pages(client: &ClusterClient, map_id: u64, count: u32, lease: WriteLease) -> Result<()> {
+pub async fn delete_pages(client: &ClusterClient, map_id: u64, count: u32, lease: InoLease) -> Result<()> {
     let keys: Vec<Vec<u8>> = (0..count).map(|i| key::segment_page_key(map_id, i)).collect();
     let refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
     for r in client.delete_many(&refs, WriteOptions::fenced(lease)).await {
@@ -321,7 +322,7 @@ async fn geometry(state: &mut FsState) -> Result<(u8, u32)> {
 }
 
 /// Record that `file_ino` created `id`, BEFORE writing it.
-async fn record(state: &mut FsState, file_ino: u64, id: u64, rec: &SegcRecord, lease: WriteLease) -> Result<()> {
+async fn record(state: &mut FsState, file_ino: u64, id: u64, rec: &SegcRecord, lease: InoLease) -> Result<()> {
     state
         .kv_put_fenced(&key::segc_key(file_ino, id), &schema::encode_segc(rec), lease)
         .await
@@ -349,7 +350,7 @@ pub struct ObjectStream {
     pub unit: u32,
     client: Rc<ClusterClient>,
     record_key: Vec<u8>,
-    lease: WriteLease,
+    lease: InoLease,
     /// The length the durable record allows.
     recorded: u64,
     /// The length the writer said the object will have.
@@ -377,7 +378,7 @@ fn task_result<T, E: std::fmt::Debug>(r: std::result::Result<Result<T>, E>, what
 
 impl ObjectStream {
     /// A new, empty object whose record will live at `record_key`.
-    pub async fn new(state: &mut FsState, record_key: impl FnOnce(u64) -> Vec<u8>, lease: WriteLease) -> Result<Self> {
+    pub async fn new(state: &mut FsState, record_key: impl FnOnce(u64) -> Vec<u8>, lease: InoLease) -> Result<Self> {
         let (lanes, unit) = geometry(state).await?;
         let data_ino = crate::meta::alloc_inode(state).await?;
         Ok(ObjectStream {
@@ -590,7 +591,7 @@ pub async fn new_object(
     file_ino: u64,
     off: u64,
     data: Bytes,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<Segment> {
     let (lanes, unit) = geometry(state).await?;
     let data_ino = crate::meta::alloc_inode(state).await?;
@@ -602,7 +603,7 @@ pub async fn new_object(
 
 /// Store `segs` as `file_ino`'s next map, recording a paged map's pages
 /// before writing them.
-pub async fn publish_map(state: &mut FsState, file_ino: u64, segs: Vec<Segment>, lease: WriteLease) -> Result<SegmentMap> {
+pub async fn publish_map(state: &mut FsState, file_ino: u64, segs: Vec<Segment>, lease: InoLease) -> Result<SegmentMap> {
     let map_id = if is_paged(segs.len()) {
         let id = crate::meta::alloc_inode(state).await?;
         let count = segs.len().div_ceil(SEGMENT_PAGE) as u32;
@@ -618,9 +619,9 @@ pub async fn publish_map(state: &mut FsState, file_ino: u64, segs: Vec<Segment>,
 /// lease is what keeps a reclaim (EXCLUSIVE) away while the new objects are
 /// written but the map naming them is not yet published; without it the
 /// reclaim would see them as garbage.
-fn held_write_lease(state: &FsState, ino: u64) -> Result<WriteLease> {
+fn held_write_lease(state: &FsState, ino: u64) -> Result<InoLease> {
     let lease = state.write_lease_for(ino);
-    if lease.inode_hint == 0 {
+    if lease.ino == 0 {
         return Err(anyhow!("EBUSY: segmented file {ino} is changed only under a WRITE lease"));
     }
     Ok(lease)
@@ -643,10 +644,10 @@ pub async fn needs_transient_write(state: &mut FsState, ino: u64) -> Result<bool
 /// clipped from a stale copy would, once published, have the reclaim delete
 /// that session's objects. The caller reads it again under the lease.
 pub async fn hold_transient_write(state: &mut FsState, ino: u64) -> Result<()> {
-    use autumn_client::mgr_lease::{self as lease, AcquireResult};
+    use crate::ino_lease::{self as lease, AcquireResult};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
-    let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
+    let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::lease_rpc::MODE_WRITE)
         .await
         .map_err(|e| anyhow!("write lease {ino}: {e}"))?
     {
@@ -658,7 +659,7 @@ pub async fn hold_transient_write(state: &mut FsState, ino: u64) -> Result<()> {
         crate::state::FuseLease {
             writer_refs: 0,
             reader_refs: 0,
-            mode: autumn_rpc::manager_rpc::LEASE_MODE_WRITE,
+            mode: autumn_rpc::lease_rpc::MODE_WRITE,
             lease_epoch: epoch,
             revoked: false,
         },
@@ -673,7 +674,7 @@ pub async fn hold_transient_write(state: &mut FsState, ino: u64) -> Result<()> {
 /// sweep.
 pub async fn drop_transient_write(state: &mut FsState, ino: u64) {
     state.held_leases.borrow_mut().remove(&ino);
-    if let Err(e) = autumn_client::mgr_lease::release(&state.client, &state.client_id, ino).await {
+    if let Err(e) = crate::ino_lease::release(&state.client, &state.client_id, ino).await {
         tracing::warn!(ino, error = %e, "releasing a transient write lease failed; TTL revoke is the backstop");
     }
     if state.segment_garbage.contains(&ino) {
@@ -742,7 +743,7 @@ pub async fn truncate_file(state: &mut FsState, ino: u64, new_size: u64) -> Resu
 /// last close of it. Written before every change, not only one known to drop
 /// something: an object written but never published is garbage too, and
 /// nothing else would ever look for it. One put per (session, file).
-async fn mark_garbage(state: &mut FsState, ino: u64, lease: WriteLease) -> Result<()> {
+async fn mark_garbage(state: &mut FsState, ino: u64, lease: InoLease) -> Result<()> {
     if !state.segment_garbage.contains(&ino) {
         state.kv_put_fenced(&key::segment_garbage_key(ino), b"1", lease).await?;
         // Remembered only once it is in KV: a failed put must be retried by
@@ -764,17 +765,17 @@ pub async fn reclaim_live(state: &mut FsState, ino: u64) -> Result<bool> {
     // lets go, after which a remembered entry would skip this session's next
     // mark.
     state.segment_garbage.remove(&ino);
-    use autumn_client::mgr_lease::{self as lease, AcquireResult};
+    use crate::ino_lease::{self as lease, AcquireResult};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
-    let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE)
+    let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::lease_rpc::MODE_EXCLUSIVE)
         .await
         .map_err(|e| anyhow!("reclaim {ino}: {e}"))?
     {
         AcquireResult::Granted(info) => info.version,
         _ => return Ok(false),
     };
-    let lease = WriteLease { inode_hint: ino, lease_epoch: epoch };
+    let lease = InoLease { ino: ino, lease_epoch: epoch };
     let res = async {
         // Gone altogether: its tombstone's reclaim owns everything now.
         if let Some(bytes) = state.kv_get_opt(&key::inode_key(ino)).await? {
@@ -843,7 +844,7 @@ pub async fn sweep_garbage_of(state: &mut FsState, ino: u64) -> bool {
 /// The caller must hold the file exclusively (an EXCLUSIVE lease, or the
 /// file unreachable and unopened): a reader still holding an older map would
 /// otherwise lose data under it.
-pub async fn reclaim(state: &mut FsState, file_ino: u64, current: Option<&SegmentMap>, lease: WriteLease) -> Result<usize> {
+pub async fn reclaim(state: &mut FsState, file_ino: u64, current: Option<&SegmentMap>, lease: InoLease) -> Result<usize> {
     let (live_objects, live_map) = match current {
         Some(map) => (
             referenced_objects(&load_all(&state.client, &mut state.segment_pages, map).await?),
@@ -862,7 +863,7 @@ pub async fn reclaim_except(
     file_ino: u64,
     live_objects: &std::collections::BTreeSet<u64>,
     live_map: u64,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<usize> {
     let prefix = key::segc_prefix(file_ino);
     let mut from = prefix.clone();

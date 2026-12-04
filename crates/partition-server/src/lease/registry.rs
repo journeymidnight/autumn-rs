@@ -650,6 +650,11 @@ impl Registry {
         self.inboxes.get_mut(&client).map(Inbox::drain).unwrap_or_default()
     }
 
+    /// Whether `epoch` is the epoch of `name`'s writer slot (committed).
+    pub(crate) fn writer_is(&self, name: &[u8], epoch: u64) -> bool {
+        self.entries.get(name).is_some_and(|e| e.writer.is_some() && e.version == epoch)
+    }
+
     /// Partition instance `from` asks whether `epoch` is `name`'s writer's.
     /// Answers (valid, the name's committed version); a valid answer is
     /// recorded, so a later writer waits for `from` to forget it (`until`:

@@ -1,283 +1,356 @@
-//! Per-session lease background tasks — heartbeat + invalidation poll.
+//! Per-session lease background tasks — heartbeat + invalidation polls.
 //!
-//! M4: extracted from the fuse-gated `dispatch.rs` into the
-//! `fuser`-free core so BOTH front-ends share one implementation: the
+//! In the `fuser`-free core so both front-ends share one implementation: the
 //! `autumn-fuse` mount (passing a real kernel `InodeInvalidator`) and the PyO3
 //! `autumn.Fs` binding (passing `None` — headless, no kernel page cache to
 //! evict). The tasks operate purely on the `Rc<RefCell<…>>` fields of
-//! `FsState` (`held_leases` / `invalidations` / `client` / `client_id`), never
-//! on `&mut FsState`, so they run concurrently with the request/dispatch loop
-//! on the single-threaded compio runtime (brief, non-await-crossing borrows).
+//! `FsState` (`held_leases` / `meta_invalidated` / `client` / `client_id`),
+//! never on `&mut FsState`, so they run concurrently with the request loop on
+//! the single-threaded compio runtime (brief, non-await-crossing borrows).
 //!
-//! `dispatch.rs` re-exports these (`pub use`) so its existing unit tests +
-//! `main.rs` references resolve unchanged.
+//! Leases are issued by the partitions holding the inode keys: the heartbeat
+//! renews every held one (the SDK sends one request per partition), and each
+//! partition with holdings has its own long poll. A poll that fails or
+//! overflows says events of that partition may have been missed; only its
+//! holdings are treated as stale.
 
-use crate::state::FsState;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
 
-/// Callback the per-session invalidation poll loop runs for
-/// every per-ino `WriterClosed` / `LeaseRevoked` event. In the fuse mount it
-/// queues the ino for the mount's invalidation thread, whose
-/// `notifier.inval_inode(ino, 0, 0)` drops the kernel's attribute + page cache
-/// for the ino so the next syscall reaches the dispatcher.
+use autumn_rpc::lease_rpc::{EVENT_LEASE_REVOKED, EVENT_META_CHANGED, MODE_WRITE};
+
+use crate::state::{FsState, FuseLease};
+
+/// Callback the per-session invalidation polls run for every per-ino
+/// `WriterClosed` / `LeaseRevoked` event. In the fuse mount it queues the
+/// ino for the mount's invalidation thread, whose `notifier.inval_inode(ino,
+/// 0, 0)` drops the kernel's attribute + page cache for the ino so the next
+/// syscall reaches the dispatcher.
 ///
 /// It must return without waiting for the kernel: the notify blocks on pages
 /// whose reads only this runtime's dispatcher can answer, so a callback that
 /// waited would wedge the mount (`autumn-fuse`'s `inval.rs`).
 ///
-/// Boxed as a trait object on `Rc` because the compio runtime is
-/// single-threaded — `Rc` is enough; no `Send` needed — and the callback is
-/// invoked many times per event batch (so we don't move-out).
-///
 /// `None` in the PyO3 binding + tests skips kernel-side eviction (the
 /// user-space lease bookkeeping still updates correctly).
-pub type InodeInvalidator = std::rc::Rc<dyn Fn(u64)>;
+pub type InodeInvalidator = Rc<dyn Fn(u64)>;
 
-/// A heartbeat answered NotHeld: the manager forgot `ino`'s lease (TTL ran
-/// out), so a writer closing since is not pushed to us and the cached meta and
-/// kernel pages are as stale as after a lost poll; they are dropped the same
-/// way. A WRITE slot stays, revoked, like one the manager revoked: its writes
-/// fail and its flush carries the epoch it had, which the fence refuses.
-/// Dropped, the flush would go out anonymous over whoever holds the lease now.
+type Held = RefCell<HashMap<u64, FuseLease>>;
+
+/// A heartbeat answered not held: the partition forgot `ino`'s lease (its TTL
+/// ran out, or it reopened and this was a reader), so a writer closing since
+/// is not pushed to us and the cached meta and kernel pages are as stale as
+/// after a lost poll; they are dropped the same way. A WRITE slot stays,
+/// revoked: its writes fail and its flush carries the epoch it had, which the
+/// partition refuses. Dropped, the flush would go out anonymous over whoever
+/// holds the lease now.
 pub fn lease_not_held(
-    held: &std::cell::RefCell<std::collections::HashMap<u64, crate::state::FuseLease>>,
-    invalidations: &std::cell::RefCell<autumn_client::mgr_lease::InvalidationMap>,
-    meta_invalidated: &std::cell::RefCell<std::collections::HashSet<u64>>,
+    held: &Held,
+    meta_invalidated: &RefCell<HashSet<u64>>,
     invalidator: Option<&InodeInvalidator>,
     ino: u64,
 ) {
-    tracing::warn!(ino, "heartbeat NotHeld; dropping the lease and the inode's cache");
+    tracing::warn!(ino, "heartbeat: lease not held; dropping it and the inode's cache");
     {
         let mut held = held.borrow_mut();
         match held.get_mut(&ino) {
-            Some(l) if l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE => l.revoked = true,
+            Some(l) if l.mode == MODE_WRITE => l.revoked = true,
             _ => {
                 held.remove(&ino);
             }
         }
     }
-    invalidations.borrow_mut().remove(&ino);
     meta_invalidated.borrow_mut().insert(ino);
     if let Some(inv) = invalidator {
         inv(ino);
     }
 }
 
-/// A failed poll or an overflow sentinel: invalidations may have been missed,
-/// so every held inode's cached meta and kernel pages are dropped, and every
-/// slot but a WRITE one with them (re-acquired at the next open). A WRITE slot stays: the
-/// poll says nothing about the write lease, which the heartbeat still renews
-/// and marks revoked on NotHeld. Dropping it handed the lease to the next mount
-/// that asked and failed the writer's open fd. Returns the dropped inos.
+/// A failed poll or an overflow in a partition: its events may have been
+/// missed, so the cached meta and kernel pages of every held inode `inos`
+/// names are dropped, and every slot but a WRITE one with them (taken again
+/// at the next open). A WRITE slot stays: the poll says nothing about the
+/// write lease, which the heartbeat still renews and marks revoked when not
+/// held. Dropping it handed the lease to the next client that asked and
+/// failed the writer's open fd. Returns the dropped inos.
 pub fn drop_after_lost_poll(
-    held: &std::cell::RefCell<std::collections::HashMap<u64, crate::state::FuseLease>>,
-    invalidations: &std::cell::RefCell<autumn_client::mgr_lease::InvalidationMap>,
-    meta_invalidated: &std::cell::RefCell<std::collections::HashSet<u64>>,
+    held: &Held,
+    inos: &[u64],
+    meta_invalidated: &RefCell<HashSet<u64>>,
     invalidator: Option<&InodeInvalidator>,
 ) -> Vec<u64> {
-    let all: Vec<u64> = held.borrow().keys().copied().collect();
     let mut dropped = Vec::new();
-    held.borrow_mut().retain(|ino, l| {
-        let keep = l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
-        if !keep {
-            dropped.push(*ino);
+    {
+        let mut held = held.borrow_mut();
+        for ino in inos {
+            if held.get(ino).is_some_and(|l| l.mode != MODE_WRITE) {
+                held.remove(ino);
+                dropped.push(*ino);
+            }
         }
-        keep
-    });
-    invalidations.borrow_mut().clear();
-    meta_invalidated.borrow_mut().extend(all.iter().copied());
+    }
+    meta_invalidated.borrow_mut().extend(inos.iter().copied());
     if let Some(inv) = invalidator {
-        for ino in &all {
+        for ino in inos {
             inv(*ino);
         }
     }
     dropped
 }
 
-/// Mark every held lease that just got a `LEASE_REVOKED` event as
-/// revoked. Returns the newly-revoked inos (the caller best-effort releases
-/// them). A `revoked` entry is KEPT in the map so `check_write_allowed` can
-/// fast-fail a stale writer's next op (the client-side half of the fence).
-pub fn evict_revoked_held_leases(
-    events: &[autumn_rpc::manager_rpc::MgrInvalidation],
-    held_leases: &mut std::collections::HashMap<u64, crate::state::FuseLease>,
-) -> Vec<u64> {
-    let mut newly_revoked: Vec<u64> = Vec::new();
-    for ev in events {
-        if ev.kind == autumn_rpc::manager_rpc::LEASE_INVAL_LEASE_REVOKED && ev.ino != 0 {
-            if let Some(slot) = held_leases.get_mut(&ev.ino) {
-                if !slot.revoked {
-                    slot.revoked = true;
-                    newly_revoked.push(ev.ino);
-                }
+/// Mark every held lease that just got a `LEASE_REVOKED` event as revoked.
+/// Returns the newly revoked inos (the caller best-effort releases them). A
+/// revoked entry is KEPT in the map so `check_write_allowed` can fast-fail a
+/// stale writer's next op (the client-side half of the fence).
+pub fn evict_revoked_held_leases(revoked: &[u64], held_leases: &mut HashMap<u64, FuseLease>) -> Vec<u64> {
+    let mut newly_revoked = Vec::new();
+    for ino in revoked {
+        if let Some(slot) = held_leases.get_mut(ino) {
+            if !slot.revoked {
+                slot.revoked = true;
+                newly_revoked.push(*ino);
             }
         }
     }
     newly_revoked
 }
 
-/// Pure-fn extracted from the invalidation poll loop so the
-/// "per-event ⇒ per-ino invalidator call" contract can be unit-tested without
-/// booting a cluster. For every event in the batch, runs the kernel-cache
-/// eviction callback iff the event has a non-zero ino. `ino == 0` is the
-/// manager-side overflow sentinel and is filtered here — the wholesale-clear
-/// branch in `spawn_lease_background_tasks` handles it separately.
-pub fn invalidate_kernel_cache_for_events(
-    events: &[autumn_rpc::manager_rpc::MgrInvalidation],
-    invalidator: &InodeInvalidator,
-) {
-    for ev in events {
-        if ev.ino != 0 {
-            invalidator(ev.ino);
-        }
-    }
+/// What a partition's poll brought: the inodes its events name, the ones
+/// revoked, and whether events were lost (an overflow).
+struct Polled {
+    inos: Vec<u64>,
+    revoked: Vec<u64>,
+    lost: bool,
 }
 
-/// Per-session background tasks. Spawn ONCE on
-/// the compio runtime right after `FsState::new` (before the dispatch / job
-/// loop). Two tasks: a lease heartbeat loop + an invalidation poll loop:
-///
-/// - heartbeat: TTL/6 = 5s tick; renews every held lease;
-///   `HeartbeatResult::NotHeld` invalidates the inode's cached meta and kernel
-///   pages (nothing is pushed to a mount the manager no longer lists) and drops
-///   a READ slot; a WRITE slot stays `revoked` so its writes fail with EIO and
-///   its flush carries the epoch it had, which the fence refuses.
-/// - invalidation poll: persistent long-poll; per-event update
-///   `invalidations[ino]` via `apply_invalidation`; per-ino call
-///   `invalidator(ino)` (when supplied) so the kernel's attribute + page cache
-///   is dropped — without this, a reader may keep serving from the page cache
-///   after a writer closes, breaking close-to-open coherence at the kernel
-///   boundary even though the user-space lease state is correct. Overflow
-///   sentinel or transport error → wholesale invalidate + best-effort
-///   `ReleaseLease`.
-pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeInvalidator>) {
-    use std::time::Duration;
-    // Stash the invalidator on FsState so the Open arm
-    // can retry the kernel notify when `notify_inval_failed` contains the ino.
-    // Stored only when the fuse mount supplied a real Notifier-backed closure;
-    // the binding + tests pass None, in which case the Open arm short-circuits
-    // to "drop the cached InodeState" (no kernel retry to attempt).
-    if let Some(ref inv) = invalidator {
-        *state.kernel_invalidator.borrow_mut() = Some(inv.clone());
+fn sort_events(events: &[autumn_client::lease::Event]) -> Polled {
+    let mut p = Polled { inos: Vec::new(), revoked: Vec::new(), lost: false };
+    for ev in events {
+        if ev.kind == EVENT_META_CHANGED && ev.name.is_empty() {
+            p.lost = true;
+            continue;
+        }
+        let Some(ino) = crate::ino_lease::ino_of(&ev.name) else { continue };
+        tracing::info!(ino, version = ev.version, kind = ev.kind, "lease event");
+        p.inos.push(ino);
+        if ev.kind == EVENT_LEASE_REVOKED {
+            p.revoked.push(ino);
+        }
     }
-    let cluster_h = state.client.clone();
-    let id_h = state.client_id.clone();
-    let held_h = state.held_leases.clone();
-    let inv_h = state.invalidations.clone();
-    let stale_h = state.meta_invalidated.clone();
-    let invalidator_h = invalidator.clone();
-    compio::runtime::spawn(async move {
-        loop {
-            let every = Duration::from_secs(crate::params().lease_heartbeat_secs.get());
-            compio::time::sleep(every).await;
-            // A revoked slot is kept only so its flush is fenced; the
-            // manager has nothing to renew for it.
-            let inos: Vec<u64> =
-                held_h.borrow().iter().filter(|(_, l)| !l.revoked).map(|(ino, _)| *ino).collect();
-            if inos.is_empty() {
-                continue;
-            }
-            for ino in inos {
-                match autumn_client::mgr_lease::heartbeat(&cluster_h, &id_h, ino).await {
-                    Ok(autumn_client::mgr_lease::HeartbeatResult::Renewed(info)) => {
-                        // A write slot's epoch comes only from its grant: a
-                        // held writer's version never moves, and a writer the
-                        // manager deposed but still lists as a reader is
-                        // renewed with the NEW writer's version.
-                        if let Some(slot) = held_h.borrow_mut().get_mut(&ino) {
-                            if slot.mode != autumn_rpc::manager_rpc::LEASE_MODE_WRITE {
-                                slot.lease_epoch = info.version;
-                            }
-                        }
-                    }
-                    Ok(autumn_client::mgr_lease::HeartbeatResult::NotHeld) => {
-                        lease_not_held(&held_h, &inv_h, &stale_h, invalidator_h.as_ref(), ino);
-                    }
-                    Err(e) => {
-                        tracing::warn!(ino, error = %e, "heartbeat transient");
-                    }
-                }
+    p
+}
+
+/// The held inodes (revoked or not) grouped by the partition issuing their
+/// leases, from the routing cache.
+async fn held_by_partition(state: &Tasks) -> HashMap<u64, Vec<u64>> {
+    let inos: Vec<u64> = state.held.borrow().keys().copied().collect();
+    let mut by_part: HashMap<u64, Vec<u64>> = HashMap::new();
+    for ino in inos {
+        match state.client.lease_partition(&crate::ino_lease::name(ino)).await {
+            Ok(part) => by_part.entry(part).or_default().push(ino),
+            Err(e) => tracing::warn!(ino, error = %e, "lease: no partition for the inode's lease"),
+        }
+    }
+    by_part
+}
+
+/// Held inodes by partition, as the poll supervisor last grouped them.
+type Groups = Rc<RefCell<HashMap<u64, Vec<u64>>>>;
+
+/// What the two tasks share.
+#[derive(Clone)]
+struct Tasks {
+    client: Rc<autumn_client::ClusterClient>,
+    holder: Rc<crate::ino_lease::LeaseHolder>,
+    held: Rc<Held>,
+    stale: Rc<RefCell<HashSet<u64>>>,
+    invalidator: Option<InodeInvalidator>,
+}
+
+impl Tasks {
+    async fn release_each(&self, inos: &[u64], why: &str) {
+        for &ino in inos {
+            if let Err(e) = crate::ino_lease::release(&self.client, &self.holder, ino).await {
+                tracing::warn!(ino, error = %e, "best-effort release after {why}");
             }
         }
-    })
-    .detach();
+    }
 
-    let cluster_p = state.client.clone();
-    let id_p = state.client_id.clone();
-    let held_p = state.held_leases.clone();
-    let inv_p = state.invalidations.clone();
-    let stale_p = state.meta_invalidated.clone();
-    let invalidator_p = invalidator;
-    compio::runtime::spawn(async move {
-        loop {
-            match autumn_client::mgr_lease::poll_invalidations(&cluster_p, &id_p).await {
+    /// One heartbeat for every held lease: a revoked slot is kept only so its
+    /// flush is refused, so it is not renewed.
+    async fn heartbeat(&self) {
+        let inos: Vec<u64> = self.held.borrow().iter().filter(|(_, l)| !l.revoked).map(|(ino, _)| *ino).collect();
+        if inos.is_empty() {
+            return;
+        }
+        let names: Vec<Vec<u8>> = inos.iter().map(|&ino| crate::ino_lease::name(ino)).collect();
+        for (ino, answer) in inos.into_iter().zip(self.client.lease_heartbeat(&self.holder, &names).await) {
+            match answer {
+                // A write slot's epoch comes only from its grant: a held
+                // writer's version never moves, and a writer deposed while
+                // also a reader is renewed with the NEW writer's version.
+                Ok((true, version)) => {
+                    if let Some(slot) = self.held.borrow_mut().get_mut(&ino) {
+                        if slot.mode != MODE_WRITE {
+                            slot.lease_epoch = version;
+                        }
+                    }
+                }
+                Ok((false, _)) => lease_not_held(&self.held, &self.stale, self.invalidator.as_ref(), ino),
+                Err(e) => tracing::warn!(ino, error = %e, "heartbeat transient"),
+            }
+        }
+    }
+
+    /// The inodes held in `part` now (a lost poll drops their state).
+    async fn held_in(&self, part: u64) -> Vec<u64> {
+        held_by_partition(self).await.remove(&part).unwrap_or_default()
+    }
+
+    /// Long polls of partition `part` while the supervisor's last grouping
+    /// (`groups`) has holdings there.
+    async fn poll_partition(self, part: u64, polling: Rc<RefCell<HashSet<u64>>>, groups: Groups) {
+        while groups.borrow().contains_key(&part) {
+            match self.client.lease_poll(&self.holder, part, autumn_client::lease::MAX_POLL).await {
                 Ok(events) => {
-                    let wholesale = {
-                        let mut inv = inv_p.borrow_mut();
-                        autumn_client::mgr_lease::apply_invalidation(&events, &mut inv)
-                    };
-                    for ev in &events {
-                        tracing::info!(
-                            ino = ev.ino,
-                            version = ev.version,
-                            kind = ev.kind,
-                            "invalidation"
-                        );
-                    }
-                    stale_p
-                        .borrow_mut()
-                        .extend(events.iter().map(|ev| ev.ino).filter(|&ino| ino != 0));
-                    // Drop the kernel's attribute + page cache for each non-zero
-                    // ino (ino=0 is the overflow sentinel, handled below).
-                    if let Some(inv) = &invalidator_p {
-                        invalidate_kernel_cache_for_events(&events, inv);
-                    }
-                    // Per-event immediate eviction on LeaseRevoked.
-                    let evicted_inos = {
-                        let mut held_mut = held_p.borrow_mut();
-                        evict_revoked_held_leases(&events, &mut held_mut)
-                    };
-                    for ino in &evicted_inos {
-                        if let Err(e) =
-                            autumn_client::mgr_lease::release(&cluster_p, &id_p, *ino).await
-                        {
-                            tracing::warn!(
-                                ino = *ino,
-                                error = %e,
-                                "BUG-LEASE-3: best-effort release after eviction"
-                            );
+                    let polled = sort_events(&events);
+                    self.stale.borrow_mut().extend(polled.inos.iter().copied());
+                    if let Some(inv) = &self.invalidator {
+                        for ino in &polled.inos {
+                            inv(*ino);
                         }
                     }
-                    if wholesale {
-                        tracing::warn!(
-                            "overflow sentinel; wholesale invalidating session"
-                        );
-                        let dropped =
-                            drop_after_lost_poll(&held_p, &inv_p, &stale_p, invalidator_p.as_ref());
-                        for ino in dropped {
-                            if let Err(e) =
-                                autumn_client::mgr_lease::release(&cluster_p, &id_p, ino).await
-                            {
-                                tracing::warn!(ino, error = %e, "best-effort release after overflow");
-                            }
-                        }
+                    let revoked = evict_revoked_held_leases(&polled.revoked, &mut self.held.borrow_mut());
+                    self.release_each(&revoked, "a revoke").await;
+                    if polled.lost {
+                        tracing::warn!(part, "lease events of the partition overflowed; its holdings are stale");
+                        let held_here = self.held_in(part).await;
+                        let dropped = drop_after_lost_poll(&self.held, &held_here, &self.stale, self.invalidator.as_ref());
+                        self.release_each(&dropped, "an overflow").await;
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "poll failed; invalidating session cache + retry"
-                    );
-                    let dropped =
-                        drop_after_lost_poll(&held_p, &inv_p, &stale_p, invalidator_p.as_ref());
-                    for ino in dropped {
-                        if let Err(e) = autumn_client::mgr_lease::release(&cluster_p, &id_p, ino).await {
-                            tracing::warn!(ino, error = %e, "best-effort release after a failed poll");
-                        }
-                    }
+                    tracing::warn!(part, error = %e, "lease poll failed; the partition's holdings are stale");
+                    let held_here = self.held_in(part).await;
+                    let dropped = drop_after_lost_poll(&self.held, &held_here, &self.stale, self.invalidator.as_ref());
+                    self.release_each(&dropped, "a failed poll").await;
                     compio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
+        polling.borrow_mut().remove(&part);
+    }
+}
+
+/// Per-session background tasks. Spawn ONCE on the compio runtime right
+/// after `FsState::new` (before the dispatch / job loop):
+///
+/// - heartbeat: every `--lease-heartbeat-secs` (5 s), renews every held lease;
+///   not held invalidates the inode's cached meta and kernel pages (nothing
+///   is pushed to a holder the partition no longer lists) and drops a READ
+///   slot; a WRITE slot stays `revoked` so its writes fail with EIO and its
+///   flush carries the epoch it had, which the partition refuses.
+/// - polls: once a second the held leases are grouped by partition, and each
+///   partition with holdings gets a long poll of its own. Each event marks its
+///   inode for a meta re-read (`meta_invalidated`) and calls
+///   `invalidator(ino)` (when supplied) so the kernel's attribute + page cache
+///   is dropped — without this, a reader may keep serving from the page cache
+///   after a writer closes. A revoke also marks the slot revoked and releases
+///   it; an overflow or a failed poll treats the partition's holdings as
+///   stale and releases their READ slots.
+pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeInvalidator>) {
+    // Stash the invalidator on FsState so the Open arm can retry the kernel
+    // notify when `notify_inval_failed` contains the ino. Stored only when the
+    // fuse mount supplied a real Notifier-backed closure; the binding + tests
+    // pass None, in which case the Open arm short-circuits to "drop the cached
+    // InodeState" (no kernel retry to attempt).
+    if let Some(ref inv) = invalidator {
+        *state.kernel_invalidator.borrow_mut() = Some(inv.clone());
+    }
+    let tasks = Tasks {
+        client: state.client.clone(),
+        holder: state.client_id.clone(),
+        held: state.held_leases.clone(),
+        stale: state.meta_invalidated.clone(),
+        invalidator,
+    };
+    let beat = tasks.clone();
+    compio::runtime::spawn(async move {
+        loop {
+            compio::time::sleep(Duration::from_secs(crate::params().lease_heartbeat_secs.get())).await;
+            beat.heartbeat().await;
+        }
     })
     .detach();
+    compio::runtime::spawn(async move {
+        let polling: Rc<RefCell<HashSet<u64>>> = Rc::default();
+        let groups: Groups = Rc::default();
+        loop {
+            let fresh = held_by_partition(&tasks).await;
+            let parts: Vec<u64> = fresh.keys().copied().collect();
+            *groups.borrow_mut() = fresh;
+            for part in parts {
+                if polling.borrow_mut().insert(part) {
+                    compio::runtime::spawn(tasks.clone().poll_partition(part, polling.clone(), groups.clone())).detach();
+                }
+            }
+            compio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use autumn_client::lease::Event;
+    use autumn_rpc::lease_rpc::{EVENT_WRITER_CLOSED, MODE_READ};
+
+    fn ev(ino: u64, kind: u8) -> Event {
+        Event { name: crate::ino_lease::name(ino), version: 6, kind }
+    }
+
+    fn lease(mode: u8) -> FuseLease {
+        let mut l = FuseLease { writer_refs: 0, reader_refs: 0, mode, lease_epoch: 1, revoked: false };
+        l.add_ref(mode);
+        l
+    }
+
+    /// An overflow marker (empty name) is the partition's loss, never an
+    /// inode to invalidate; every inode an event names is, revoked or not.
+    #[test]
+    fn events_sort_into_inodes_revokes_and_loss() {
+        let marker = Event { name: Vec::new(), version: 0, kind: EVENT_META_CHANGED };
+        let p = sort_events(&[marker, ev(100, EVENT_WRITER_CLOSED), ev(200, EVENT_LEASE_REVOKED), ev(300, EVENT_WRITER_CLOSED)]);
+        assert!(p.lost);
+        assert_eq!(p.inos, vec![100, 200, 300]);
+        assert_eq!(p.revoked, vec![200]);
+        // A name that is not an inode key names no inode.
+        let other = Event { name: b"x".to_vec(), version: 1, kind: EVENT_WRITER_CLOSED };
+        assert!(sort_events(&[other]).inos.is_empty());
+    }
+
+    /// A revoke marks the slot and keeps it (writes and release act on it),
+    /// once; a writer closing marks nothing.
+    #[test]
+    fn a_revoke_marks_the_slot_once_and_keeps_it() {
+        let mut held = HashMap::from([(42, lease(MODE_WRITE)), (99, lease(MODE_READ))]);
+        assert_eq!(evict_revoked_held_leases(&[42], &mut held), vec![42]);
+        assert!(held[&42].revoked && !held[&99].revoked);
+        assert!(evict_revoked_held_leases(&[42], &mut held).is_empty(), "a second revoke is not new");
+        assert!(held.contains_key(&42));
+    }
+
+    /// A lost poll drops only the READ slots it names; a WRITE slot stays.
+    #[test]
+    fn a_lost_poll_drops_the_partition_s_read_slots() {
+        let held = RefCell::new(HashMap::from([(1, lease(MODE_WRITE)), (2, lease(MODE_READ)), (3, lease(MODE_READ))]));
+        let stale = RefCell::new(HashSet::new());
+        let dropped = drop_after_lost_poll(&held, &[1, 2], &stale, None);
+        assert_eq!(dropped, vec![2]);
+        assert!(held.borrow().contains_key(&1) && held.borrow().contains_key(&3));
+        assert_eq!(*stale.borrow(), HashSet::from([1, 2]));
+    }
 }

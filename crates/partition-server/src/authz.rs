@@ -552,7 +552,7 @@ mod tests {
             region_epoch: 0,
             ops: vec![partition_rpc::BatchDeleteOp {
                 key: b"mem/acme/doc/1".to_vec(),
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
             }],
         });
@@ -570,12 +570,12 @@ mod tests {
             ops: vec![
                 partition_rpc::BatchDeleteOp {
                     key: b"mem/acme/doc/1".to_vec(),
-                    inode_hint: 0,
+                    lease_name: Vec::new(),
                     lease_epoch: 0,
                 },
                 partition_rpc::BatchDeleteOp {
                     key: b"mem/other/doc/1".to_vec(),
-                    inode_hint: 0,
+                    lease_name: Vec::new(),
                     lease_epoch: 0,
                 },
             ],
@@ -649,7 +649,7 @@ mod tests {
             key: b"mem/other/doc/1".to_vec(),
             expires_at: 0,
             region_epoch: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             evict_rank: 0,
         });
@@ -787,7 +787,7 @@ mod tests {
             key: key.to_vec(),
             expires_at: 0,
             region_epoch: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             evict_rank: 0,
         })
@@ -808,7 +808,7 @@ mod tests {
         let principal = acme();
         let request = |key: &[u8]| rkyv_encode(&CompareWriteReq {
             part_id: 77, region_epoch: 3, key: key.to_vec(),
-            expected: Some(b"old".to_vec()), delete: true, expires_at: 0, inode_hint: 9, lease_epoch: 4,
+            expected: Some(b"old".to_vec()), delete: true, expires_at: 0, lease_name: b"mem/acme/lease".to_vec(), lease_epoch: 4,
         });
         let mine = request(b"mem/acme/object");
         let other = request(b"scratch/acme/object");
@@ -875,8 +875,8 @@ mod tests {
             part_id: 1,
             region_epoch: 0,
             ops: vec![
-                partition_rpc::BatchPutOp { inode_hint: 0, lease_epoch: 0, key: b"kvc/1".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
-                partition_rpc::BatchPutOp { inode_hint: 0, lease_epoch: 0, key: b"kvc/2".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
+                partition_rpc::BatchPutOp { lease_name: Vec::new(), lease_epoch: 0, key: b"kvc/1".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
+                partition_rpc::BatchPutOp { lease_name: Vec::new(), lease_epoch: 0, key: b"kvc/2".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
             ],
         })
         .to_vec();
@@ -885,8 +885,8 @@ mod tests {
             part_id: 1,
             region_epoch: 0,
             ops: vec![
-                partition_rpc::BatchPutOp { inode_hint: 0, lease_epoch: 0, key: b"kvc/1".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
-                partition_rpc::BatchPutOp { inode_hint: 0, lease_epoch: 0, key: b"scratch/2".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
+                partition_rpc::BatchPutOp { lease_name: Vec::new(), lease_epoch: 0, key: b"kvc/1".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
+                partition_rpc::BatchPutOp { lease_name: Vec::new(), lease_epoch: 0, key: b"scratch/2".to_vec(), value_len: 0, expires_at: 0, evict_rank: 0 },
             ],
         })
         .to_vec();
@@ -924,7 +924,7 @@ mod tests {
             part_id: 1,
             key: b"scratch/x".to_vec(),
             region_epoch: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
         })
         .to_vec();

@@ -173,7 +173,7 @@ demo's choice). The copy count is decided by who allocates the source buffer, no
 the API suffix.
 
 **Writes take `WriteOptions { ttl: Option<Duration>, lease: WriteLease, evict_rank: u32 }`**
-(by value; `Copy`; default = no TTL, unfenced, rank 0; `WriteOptions::fenced(lease)`,
+(by value; `Clone`; default = no TTL, unfenced, rank 0; `WriteOptions::fenced(lease)`,
 `.with_ttl(d)`, `.with_lease(l)`, `.with_evict_rank(r)`). `evict_rank` is the memory
 tier's eviction hint (wire 87, `PutReq` / `BatchPutOp`): among values used at about the
 same time a higher rank goes first; a PS holding the value nowhere in memory ignores it.
@@ -182,10 +182,13 @@ page positions); it travels on the small-value batch and on each 64 KiB-and-up `
 including the fallback and resend paths. Five write methods, each taking every option that means something
 for it: `put`, `put_many`, `compare_put` (TTL + lease), `delete`, `delete_many` (lease
 only; a TTL is ignored). The TTL is rounded up to whole seconds and sent as the wire's
-absolute `expires_at`. A lease stamps `(inode_hint, lease_epoch)`; the PS refuses a
-write below the inode's floor with `AutumnError::Fenced` and raises the floor on a
-higher one — the write-lease holders (fuse, the fs core, the S3 gateway through it)
-pass theirs, plain KV callers the default. Tests:
+absolute `expires_at`. A lease (`WriteLease { name, lease_epoch }`, the name
+relative to the binding and bound like a key; `fenced` takes anything that
+converts into one) stamps `(lease_name, lease_epoch)`; a partition refuses a write
+whose epoch is not the name's writer slot with `AutumnError::Fenced` (partition
+server CLAUDE.md, "Writes under a lease") — the write-lease holders (fuse, the
+fs core, the S3 gateway through it) pass theirs, plain KV callers the default.
+`WriteOptions` is not `Copy` (the name is a `Bytes`). Tests:
 `crates/manager/tests/write_options.rs::ttl_and_lease_reach_every_write` (each option
 through each method, small and large values; ablating any one hand-off is red).
 
@@ -290,7 +293,7 @@ bulk decisions go through `bulk_worthwhile`. No `concurrency` arg — internal d
 - `put_many_leased(items, leases) → Vec<Result<()>>` — `put_many` with item `i`
   fenced on `leases[i]` (no TTL): one batch for the data of several files, each
   under its own writer's lease (the mount's write-behind). The wire always
-  carried a lease per op (`BatchPutOp.inode_hint` / `lease_epoch`) and the PS
+  carried a lease per op (`BatchPutOp.lease_name` / `lease_epoch`) and the PS
   checks each; `batch_put` now takes one lease per item, and `put_many` passes
   its single lease for all.
 - `get_many(keys: &[&[u8]]) → Vec<Result<Option<Vec<u8>>>>` — **simpler batched read.**
@@ -552,8 +555,8 @@ Layer A an acquire's names); events come back with the names stripped.
   accepts. A caller should group its holdings by partition anew each round,
   so names a split moved are polled where they are now.
 
-`mgr_lease.rs` is the manager's inode lease API, still what the fs layer uses
-until it moves to these.
+`mgr_lease.rs` is the manager's inode lease API; nothing outside its own
+tests uses it (the fs layer holds these, `autumn_fs::ino_lease`).
 
 Tests: `crates/manager/tests/client_ps_leases.rs` (binding and relative
 events, a conflict and a reader in one call, `with_value`; a split's moved
@@ -807,9 +810,8 @@ not retried as stale routing). Decided by the partition's write actor in arrival
 order, so concurrent callers from any clients get one winner. The value travels as
 a bulk tail through `call_ps_for_key_bulk` (no 64 KiB cap, no copy); `expected` is
 capped at 64 KiB. With `expected = None` the PS only checks the key is present.
-`opts.ttl` reaches the stored entry; a non-anonymous `opts.lease` is fence-checked
-before the comparison and a raised floor persists even when the comparison fails
-(a pure floor bump for a recovering owner). Transport outcomes can be ambiguous
+`opts.ttl` reaches the stored entry; a non-anonymous `opts.lease` is checked before
+the comparison (and, where the lease is issued, again after its reads). Transport outcomes can be ambiguous
 (`OutcomeUnknown`): callers publishing UUID generations read back their UUID to
 resolve a lost ACK. Callers: the fs core (directory entries,
 inode CAS, link counts, S3 publication, multipart state). A present key still costs

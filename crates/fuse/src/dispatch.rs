@@ -3,8 +3,8 @@
 
 use anyhow::{anyhow, Result};
 
-use autumn_client::mgr_lease as lease;
-use autumn_rpc::manager_rpc::{LEASE_MODE_READ, LEASE_MODE_WRITE};
+use autumn_fs::ino_lease as lease;
+use autumn_rpc::lease_rpc::{MODE_READ as LEASE_MODE_READ, MODE_WRITE as LEASE_MODE_WRITE};
 
 use crate::attr::inode_to_attr;
 use crate::bridge::*;
@@ -56,8 +56,8 @@ fn lease_mode_for_open(flags: i32) -> u8 {
 ///   - Open's re-acquire path observes the flag, drops the entry,
 ///     and treats the inode as fresh (gets a new lease epoch).
 /// Returns the inos newly-transitioned to revoked so the caller can
-/// do a best-effort `lease::release` (idempotent on the manager
-/// side).
+/// do a best-effort `lease::release` (idempotent at the
+/// partition).
 ///
 /// `WriterClosed` / `WillRevokeIn` / overflow sentinel do NOT
 /// mark.
@@ -107,7 +107,7 @@ pub fn check_write_allowed(
 /// - `must_drop_entry`: the held_leases entry should be removed
 ///   after the flush attempt. True iff: no fd of either role is left,
 ///   OR `slot.revoked` is set (revoked entries are not
-///   recoverable — the manager already gave the lease to someone
+///   recoverable — the partition already gave the lease to someone
 ///   else; keeping the entry around just confuses the next Open).
 /// - `downgrade_to_read`: the last WRITE fd closed but read fds remain. The
 ///   dispatcher releases the write lease and re-acquires a READ one, so a
@@ -145,7 +145,7 @@ pub fn compute_release_action(
             // spends two round trips releasing and re-taking a read lease that
             // already describes the state.
             let last_writer =
-                role == autumn_rpc::manager_rpc::LEASE_MODE_WRITE && slot.writer_refs == 1;
+                role == autumn_rpc::lease_rpc::MODE_WRITE && slot.writer_refs == 1;
             ReleaseAction {
                 must_flush: kernel_flush || last || slot.revoked || last_writer,
                 must_drop_entry: last || slot.revoked,
@@ -298,10 +298,7 @@ pub fn notify_inval_inode_failed_for(
 // invalidation poll) moved to the fuser-free `autumn_fs::lease_tasks` so the PyO3
 // `autumn.Fs` binding shares them. Re-exported here so `main.rs` +
 // this module's unit tests reference them unchanged.
-pub use autumn_fs::lease_tasks::{
-    evict_revoked_held_leases, invalidate_kernel_cache_for_events, spawn_lease_background_tasks,
-    InodeInvalidator,
-};
+pub use autumn_fs::lease_tasks::{spawn_lease_background_tasks, InodeInvalidator};
 
 /// Initialize the root inode if it doesn't exist yet.
 pub async fn init_root(state: &mut FsState) -> Result<()> {
@@ -630,27 +627,15 @@ pub async fn handle_request_in(
                         state.held_leases.borrow_mut().insert(ino, slot);
                         info.version
                     }
-                    Ok(AcquireResult::Conflict { manager_message }) => {
-                        // Should not happen for a freshly-allocated
-                        // ino, but if it does (UUID collision in
-                        // another mount's last_version shadow, say)
-                        // surface as EBUSY rather than silently
-                        // owning a leaseless fd.
-                        return Err(anyhow!(
-                            "EBUSY: lease conflict on fresh ino {}: {}",
-                            ino, manager_message
-                        ));
+                    // Not expected for a fresh inode; surfaced rather than
+                    // owning a leaseless fd.
+                    Ok(AcquireResult::Conflict { message }) => {
+                        return Err(anyhow!("EBUSY: lease conflict on fresh ino {ino}: {message}"));
                     }
-                    Ok(AcquireResult::RevokePending { .. }) => {
-                        // Unreachable: this call uses `acquire`
-                        // (force=false). Defensive return so a
-                        // future refactor that flips it to
-                        // `acquire_force` fails loudly instead
-                        // of silently dropping the grace window.
-                        return Err(anyhow!(
-                            "BUG: Create with non-force acquire returned RevokePending"
-                        ));
+                    Ok(AcquireResult::RevokePending { eta }) => {
+                        return Err(anyhow!("EBUSY: lease on fresh ino {ino} still pending after the wait ({eta:?})"));
                     }
+                    Ok(AcquireResult::NotFound) => unreachable!("asked without the value"),
                     Err(e) => return Err(anyhow!("AcquireLease ino {}: {}", ino, e)),
                 };
                 // Cache the inode. Seed `cached_version`
@@ -820,12 +805,18 @@ pub async fn handle_request_in(
                 // pre-fix behavior; the version-mismatch check needs
                 // a known-current version, which only the acquire
                 // round-trip can produce).
+                // The grant carries the inode as stored (`with_value`): read
+                // after the grant, so a writer that closes later invalidates
+                // this mount and one that closed earlier has published its
+                // generation.
+                let mut granted_meta = None;
                 let acquired_version: u64 = if needs_acquire {
                     use lease::AcquireResult;
                     let cluster = state.client.clone();
                     let id = state.client_id.clone();
-                    match lease::acquire(&cluster, &id, ino, req_mode).await {
+                    match lease::acquire_with_value(&cluster, &id, ino, req_mode).await {
                         Ok(AcquireResult::Granted(info)) => {
+                            granted_meta = info.value.as_deref().map(autumn_fs::schema::decode_inode_meta);
                             // `entry`, not `insert`: on the upgrade path the
                             // slot already carries this mount's open read fds,
                             // and overwriting it would forget them — their
@@ -845,18 +836,14 @@ pub async fn handle_request_in(
                             slot.add_ref(req_mode);
                             info.version
                         }
-                        Ok(AcquireResult::Conflict { manager_message }) => {
-                            return Err(anyhow!(
-                                "EBUSY: writer lease conflict on ino {}: {}",
-                                ino, manager_message
-                            ));
+                        Ok(AcquireResult::Conflict { message }) => {
+                            return Err(anyhow!("EBUSY: writer lease conflict on ino {ino}: {message}"));
                         }
-                        Ok(AcquireResult::RevokePending { .. }) => {
-                            // Unreachable for non-force acquire.
-                            return Err(anyhow!(
-                                "BUG: Open with non-force acquire returned RevokePending"
-                            ));
+                        Ok(AcquireResult::RevokePending { eta }) => {
+                            return Err(anyhow!("EBUSY: lease on ino {ino} still pending after the wait ({eta:?})"));
                         }
+                        // Deleted since this handle was looked up: no lease.
+                        Ok(AcquireResult::NotFound) => return Err(anyhow!("ENOENT: inode {ino} no longer exists")),
                         Err(e) => return Err(anyhow!("AcquireLease ino {}: {}", ino, e)),
                     }
                 } else {
@@ -875,20 +862,14 @@ pub async fn handle_request_in(
                         .unwrap_or(0)
                 };
 
-                // Read after the acquire: a writer that closes later
-                // invalidates this mount; one that closed earlier has
-                // already published its generation. A failed read only
-                // costs the cached pages.
-                let fresh_meta = if lease_was_held {
-                    None
-                } else {
-                    match fetch_inode(state, ino).await {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            tracing::warn!(ino, error = %e, "open: generation unreadable; dropping the page cache");
-                            None
-                        }
+                // A failed decode only costs the cached pages.
+                let fresh_meta = match (lease_was_held, granted_meta) {
+                    (false, Some(Ok(m))) => Some(m),
+                    (false, Some(Err(e))) => {
+                        tracing::warn!(ino, error = %e, "open: inode undecodable; dropping the page cache");
+                        None
                     }
+                    _ => None,
                 };
                 let fresh_generation = fresh_meta.as_ref().map(|m| m.generation);
                 let keep_cache = open_keeps_page_cache(
@@ -1088,17 +1069,17 @@ pub async fn handle_request_in(
             data,
             reply,
         } => {
-            // Refuse writes whose lease the
-            // manager has already revoked (sticky `revoked` flag on
+            // Refuse writes whose lease its
+            // partition has already revoked (sticky `revoked` flag on
             // `FuseLease`, set by the per-mount invalidation poll
             // loop at the moment the LeaseRevoked event was
             // observed — see `evict_revoked_held_leases`). Without
             // it the Write arm drops through unconditionally, so the
-            // stale fd's bytes race past the manager's revoke and
-            // co-mingle with the new writer's view. Lease write
-            // fencing (PUT_ZC + fuse epoch-stamping) is what
-            // makes the same guard hold on the PS side; this is
-            // the client-side fail-fast.
+            // stale fd's bytes race past the revoke and co-mingle
+            // with the new writer's view. The partitions' lease
+            // check on every write is what makes the same guard
+            // hold on the PS side; this is the client-side
+            // fail-fast.
             let lease_check = {
                 let held = state.held_leases.borrow();
                 check_write_allowed(&held, ino)
@@ -1238,7 +1219,7 @@ pub async fn handle_request_in(
                 // Refcount the lease; only the 1→0 transition
                 // OR a revoked entry fires ReleaseLease.
                 // Best-effort — a failed release is recovered by
-                // the manager's TTL revoke loop (≤ 30s window).
+                // the partition's lease TTL (≤ 30s window).
                 let release_now = {
                     let mut m = state.held_leases.borrow_mut();
                     match m.get_mut(&ino) {
@@ -1246,8 +1227,8 @@ pub async fn handle_request_in(
                             slot.drop_ref(role);
                             // Drop the entry on 1→0 OR if revoked
                             // (revoked entries are not recoverable
-                            // — the manager already gave the lease
-                            // to someone else).
+                            // — the partition already gave the
+                            // lease to someone else).
                             if action.must_drop_entry {
                                 m.remove(&ino);
                                 true
@@ -1460,151 +1441,13 @@ mod page_cache_tests {
 }
 
 #[cfg(test)]
-mod fuse_lease_2_unit_tests {
-    //! The per-event ⇒ invalidator-call contract without a cluster;
-    //! `fuse_lease_2.rs` drives it end to end.
-
-    use super::invalidate_kernel_cache_for_events;
-    use autumn_rpc::manager_rpc::{
-        MgrInvalidation, LEASE_INVAL_LEASE_REVOKED, LEASE_INVAL_META_CHANGED,
-        LEASE_INVAL_WRITER_CLOSED,
-    };
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn ev(ino: u64, version: u64, kind: u8) -> MgrInvalidation {
-        MgrInvalidation { ino, version, kind }
-    }
-
-    fn counting_inv() -> (super::InodeInvalidator, Rc<RefCell<Vec<u64>>>) {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let log_c = log.clone();
-        let inv: super::InodeInvalidator = Rc::new(move |ino: u64| {
-            log_c.borrow_mut().push(ino);
-        });
-        (inv, log)
-    }
-
-    #[test]
-    fn ino_zero_overflow_sentinel_is_filtered() {
-        // Manager's overflow signalling sends MetaChanged{ino=0};
-        // the per-ino invalidator path MUST skip it (wholesale
-        // branch in spawn_lease_background_tasks handles overflow).
-        let (inv, log) = counting_inv();
-        invalidate_kernel_cache_for_events(
-            &[
-                ev(0, 0, LEASE_INVAL_META_CHANGED),
-                ev(42, 3, LEASE_INVAL_WRITER_CLOSED),
-            ],
-            &inv,
-        );
-        assert_eq!(*log.borrow(), vec![42], "ino=0 sentinel must NOT reach invalidator");
-    }
-
-    #[test]
-    fn multi_ino_batch_invalidates_each() {
-        // The production case: a poll batch carries events for
-        // several distinct inos. Every non-zero ino must trigger
-        // the kernel-cache evict.
-        let (inv, log) = counting_inv();
-        invalidate_kernel_cache_for_events(
-            &[
-                ev(100, 1, LEASE_INVAL_WRITER_CLOSED),
-                ev(200, 2, LEASE_INVAL_LEASE_REVOKED),
-                ev(300, 3, LEASE_INVAL_WRITER_CLOSED),
-            ],
-            &inv,
-        );
-        assert_eq!(*log.borrow(), vec![100, 200, 300]);
-    }
-}
-
-#[cfg(test)]
-mod bug_lease_3_fuse_tests {
-    //! Fuse-side unit tests
-    //! for the per-event eviction contract.
-
-    use super::evict_revoked_held_leases;
-    use autumn_fs::state::FuseLease;
-    use autumn_rpc::manager_rpc::{
-        MgrInvalidation, LEASE_INVAL_LEASE_REVOKED, LEASE_INVAL_WRITER_CLOSED, LEASE_MODE_READ, LEASE_MODE_WRITE,
-    };
-    use std::collections::HashMap;
-
-    fn ev(ino: u64, version: u64, kind: u8) -> MgrInvalidation {
-        MgrInvalidation { ino, version, kind }
-    }
-
-    fn lease(mode: u8) -> FuseLease {
-        let mut l = FuseLease {
-            writer_refs: 0,
-            reader_refs: 0,
-            mode,
-            lease_epoch: 1,
-            revoked: false,
-        };
-        l.add_ref(mode);
-        l
-    }
-
-    #[test]
-    fn lease_revoked_marks_held_lease() {
-        // Evict does not remove — it sets the
-        // sticky `revoked: bool` so Write/Release can act on it.
-        let mut held = HashMap::new();
-        held.insert(42, lease(LEASE_MODE_WRITE));
-        held.insert(99, lease(LEASE_MODE_READ));
-        let newly_revoked = evict_revoked_held_leases(
-            &[ev(42, 6, LEASE_INVAL_LEASE_REVOKED)],
-            &mut held,
-        );
-        assert_eq!(newly_revoked, vec![42]);
-        assert!(held.contains_key(&42), "entry must stay in map for Write/Release to see");
-        assert!(held.get(&42).unwrap().revoked, "entry must be marked revoked");
-        assert!(held.contains_key(&99));
-        assert!(!held.get(&99).unwrap().revoked, "untouched entry must stay unrevoked");
-    }
-
-    #[test]
-    fn double_revoke_is_idempotent_after_r2() {
-        // Second LeaseRevoked for the same ino must NOT re-emit
-        // a newly_revoked entry — otherwise the dispatch caller's
-        // best-effort `lease::release` runs twice for one event.
-        let mut held = HashMap::new();
-        held.insert(42, lease(LEASE_MODE_WRITE));
-        let _ = evict_revoked_held_leases(
-            &[ev(42, 6, LEASE_INVAL_LEASE_REVOKED)],
-            &mut held,
-        );
-        let newly = evict_revoked_held_leases(
-            &[ev(42, 7, LEASE_INVAL_LEASE_REVOKED)],
-            &mut held,
-        );
-        assert!(newly.is_empty(), "second revoke must not re-emit; got {:?}", newly);
-        assert!(held.get(&42).unwrap().revoked);
-    }
-
-    #[test]
-    fn writer_closed_does_not_mark() {
-        let mut held = HashMap::new();
-        held.insert(42, lease(LEASE_MODE_READ));
-        let newly = evict_revoked_held_leases(
-            &[ev(42, 6, LEASE_INVAL_WRITER_CLOSED)],
-            &mut held,
-        );
-        assert!(newly.is_empty());
-        assert!(!held.get(&42).unwrap().revoked);
-    }
-}
-
-#[cfg(test)]
 mod r2_p0_2_3_lease_check_tests {
     //! Pure-fn reproductions for the
     //! Write/Release lease-revoke checks.
 
     use super::{check_write_allowed, compute_release_action, ReleaseAction};
     use autumn_fs::state::FuseLease;
-    use autumn_rpc::manager_rpc::{LEASE_MODE_READ, LEASE_MODE_WRITE};
+    use autumn_rpc::lease_rpc::{MODE_READ as LEASE_MODE_READ, MODE_WRITE as LEASE_MODE_WRITE};
     use std::collections::HashMap;
 
     /// `refcount` fds, all in `mode`'s role — the single-role shape the
@@ -1711,7 +1554,7 @@ mod r2_p0_2_3_lease_check_tests {
         );
     }
 
-    /// A revoked lease is dropped whole, never downgraded: the manager has
+    /// A revoked lease is dropped whole, never downgraded: its partition has
     /// already handed the inode to someone else, so re-acquiring a read lease
     /// here would resurrect state that no longer exists.
     #[test]

@@ -23,7 +23,7 @@ see [`README.md`](../README.md); for architecture see the per-crate
 - [Chaos suites](#chaos-suites)
 - [Rolling restart & upgrade versioning](#rolling-restart--upgrade-versioning)
 - [Test matrix](#test-matrix)
-- [Inode-lease + close-to-open coherence (in flight)](#inode-lease--close-to-open-coherence-in-flight)
+- [Inode leases and close-to-open coherence](#inode-leases-and-close-to-open-coherence)
 
 ## Binaries & ports
 
@@ -1454,7 +1454,7 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_umount_exit
 #   → the_daemon_exits_after_a_plain_unmount ... ok   (before the fix: "still running 10 s after the unmount")
 ```
 
-A mount whose lease the manager forgot (its heartbeats came later than the
+A mount whose lease its partition forgot (its heartbeats came later than the
 TTL) must drop what it cached about the inode — a writer that closes meanwhile
 is not pushed to it any more — and, if it was the writer, must not flush its
 dirty data over the writer that took the lease after it. In-process, two
@@ -1462,7 +1462,7 @@ mounts, ~30 s:
 
 ```bash
 cargo test -p autumn-manager --features fuse-tests --test fuse_lease_loss
-#   → a_lease_the_manager_forgot_invalidates_the_cached_inode ... ok
+#   → a_lease_its_partition_forgot_invalidates_the_cached_inode ... ok
 #     (before the fix: GETATTR answered the pre-loss size 0 for a 4096-byte file)
 #   → a_writer_whose_lease_was_forgotten_does_not_flush_over_the_next_writer ... ok
 #     (before the fix: once A's lease entry was gone — a re-open refused under B's lease,
@@ -1470,9 +1470,9 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_lease_loss
 #      now A's fsync reports "write fenced" and B's 100 bytes stay)
 ```
 
-A manager restart starts lease versions over, so a mount re-opening an inode it
-still caches cannot rely on "newer version → reload"; the Open adopts the meta
-it has just read. etcd-backed manager restarted in place; ~20 s:
+A mount that held no lease on an inode it still caches cannot trust that
+cache when it opens the file again; the Open adopts the inode its lease grant
+returned (`with_value`). etcd-backed manager restarted in place; ~20 s:
 
 ```bash
 cargo test -p autumn-manager --features fuse-tests --test fuse_lease_restart
@@ -1482,8 +1482,9 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_lease_restart
 
 **Small files and concurrency.** Each file costs the mount a chain of serial
 round trips (`cp -a` of one file: 4 PS writes and 1 read — inode, name, data,
-inode again, after the lookup — plus the write lease's etcd write at create and
-at release), so one process writes small files at the speed of that chain. Many
+inode again, after the lookup — plus the write lease's record at the inode's
+partition at create and at release), so one process writes small files at the
+speed of that chain. Many
 processes on one mount run in parallel: requests run on `--meta-shards` shards
 (default 16), each inode on one, so a request waits only behind its own
 shard. Give the `fs` namespace several partitions (`namespace-create --name fs
@@ -4313,7 +4314,7 @@ with the same commit. An older client is refused at VERSION_HELLO. To check:
 ```bash
 cargo test -p autumn-rpc --test client_surface_freeze
 cargo test -p autumn-partition-server --lib -- authz batch_put_tail_is_recvd compare_write_tail oversized_put
-cargo test -p autumn-manager --test write_options --test bug_lease_2_phase2_persistence --test mem_tier
+cargo test -p autumn-manager --test write_options --test compare_write --test mem_tier
 # live, cluster up: small and large values, single and batched, byte for byte
 # (with a namespace: autumn-op ... namespace-create --name bench, then a few
 # seconds for the partition servers to pick it up)
@@ -5075,8 +5076,8 @@ cargo test -p autumn-manager --test system_ps_failover_chaos
 # Every merge goes through MSG_MERGE_PARTITIONS (`autumn-op merge`, the
 # policy); the raw merge opcode 0x34 is retired and refused.
 # Split does the same: its drain always writes a log-end checkpoint, so a child
-# replays only its own writes; cargo test -p autumn-manager --test
-# system_split_fence_floor checks that a WAL-only lease fence bump survives it.
+# replays only its own writes; a lease record since the last flush is in the
+# checkpoint's lease table.
 # Two more actions shape the row stream: `rollrow` seals and rolls every
 # partition's row tail (the fence-drain path), `flushburst` flushes every
 # partition 8 times so the PS's own size-tiered trim (past 32 SSTs) runs.
@@ -5812,7 +5813,8 @@ a later release. Clusters older than 0.2.0 are not readable by this build.
 
 The meta stream's checkpoint record changed envelope, `ACK1` to `ACK2`: its CRC
 now covers its magic, and its `TableLocations` carries the partition's lease
-table. A 0.5.0 PS does not open a partition whose checkpoint 0.4.x wrote
+table instead of the fence floors (writes are checked against leases the
+partitions issue). A 0.5.0 PS does not open a partition whose checkpoint 0.4.x wrote
 (`meta extent N: … the record at offset 0 is a checkpoint record written by
 0.4.x: convert it with autumn-convert checkpoint, every PS stopped`). Only
 0.4.x's records convert: a cluster older than 0.4.0 upgrades to 0.4.x first.
@@ -5828,11 +5830,13 @@ autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F [--parallel
 #   → part P: converted ... checkpoint: N converted, 0 already done or empty, 0 failed
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F   # → 0 converted
 # 3. Start the 0.5.0 PS; rebalance (below); restore the policy.
+# 4. Every client on 0.5.0 (fuse, S3 gateway, autumnfs, the Python wheel,
+#    autumn-client): a 0.4.x one is refused at connect (client wire floor 96).
 ```
 
 Per partition it takes the owner lock, fences and seals the meta tail, appends
-the checkpoint again in the new form (every field unchanged, an empty lease
-table), reads it back from its extent and cuts the meta stream before it. The
+the checkpoint again in the new form (the tables and cursor unchanged, the fence
+floors dropped, an empty lease table), reads it back from its extent and cuts the meta stream before it. The
 old record is read as the server reads its own: its CRC checked, the copy that
 reads furthest when copies differ. Which old record is the checkpoint is what
 its kind says:
@@ -6462,135 +6466,62 @@ curl -s localhost:$((PS + 500))/metrics | grep autumn_ps_plog_
 # autumn_ps_plog_threads 5, plus the two ratios
 ```
 
-## Inode-lease + close-to-open coherence (in flight)
+## Inode leases and close-to-open coherence
 
-Multi-mount / multi-daemon coherence for `autumn-fuse` and
-`autumn-ioring-daemon` runs through a JuiceFS-style inode lease served
-by the manager. Design and invariants:
-[`fs_lease_design.md`](fs_lease_design.md).
-
-Landed so far:
-- **Manager lease state** — manager state + 4 RPCs (`MSG_*_LEASE` /
-  `MSG_POLL_INVALIDATIONS` = `0x46`–`0x49`), writer-lease etcd
-  persistence under `inode_leases/<ino>`, TTL revoke loop.
-- **Daemon lease acquire** — autumn-ioring-daemon Open acquires (and
-  Close releases) a write/read lease per inode. `RING_VERSION 1→2`:
-  the Open SQE's flags byte now carries `LEASE_MODE_READ` (1) /
-  `LEASE_MODE_WRITE` (2). A v1 client (flags=0) is interpreted as
-  WRITE — the safe default. Two concurrent writers on the same
-  inode (different daemons OR different sessions of the same
-  daemon) get `libc::EBUSY` on the second Open.
-- **Invalidation long-poll** — long-poll invalidation channel.
-  `MSG_POLL_INVALIDATIONS` blocks up to 10 s when the inbox is
-  empty (manager parks a waker); a writer-close pushed by ANOTHER
-  daemon fires the waker so the reader sees the event in ms, not
-  via a retry tick. Daemon spawns a persistent
-  `session_invalidation_poll_loop`; on transport error or overflow
-  sentinel it wholesale-invalidates the session cache and drops its read
-  leases, keeping its write leases (the heartbeat still renews them).
-  Check: `cargo test -p autumn-manager --features fuse-tests --test
-  fuse_lease_drain` (needs `toxiproxy-server` on `PATH`).
-- **Lease versions across a manager restart** — each leader reserves 2^40
-  lease versions before it serves, so a version handed out after a restart
-  or failover is above every one before it (the PS's per-inode write fence
-  is durable). Each election moves the key up by 2^40 (1099511627776):
-  `etcdctl get autumn-rs/fs/lease_version_floor -w json | jq -r '.kvs[0].value' | base64 -d | od -An -tu8 --endian=big`.
-  The leader logs `lease versions reserved for this term` with the base.
-  Every manager must run a build that reserves: an older one ignores the key
-  and starts versions at 1 again.
-  Check: `cargo test -p autumn-manager --features fuse-tests --test
-  fuse_lease_restart` (needs `etcd` on `PATH`).
-- **Lease records written in order** — a write grant, a writer close and
-  the TTL sweep of one inode take turns, and an expired writer is not renewed
-  by its heartbeat, so a slow etcd write cannot land after a later one and
-  leave `inode_leases/<ino>` naming a holder the leader no longer has (a
-  failover would hand the inode to that record). Check: `cargo test -p
-  autumn-manager --test lease_grant_stale_txn` (needs `etcd` on `PATH`, ~40 s).
-- **Close-to-open coherence** — `OpenedExtents.lease_version` populated
-  from the AcquireLease response; per-session `InvalidationMap`
-  bumped by the poll loop. Read SQE arm calls `cache_is_stale`
-  and on stale invokes `fuse_read::reload_extents` to re-fetch
-  the inode meta + extent map before serving — close-to-open
-  coherence end-to-end. **Phase 1 complete.**
-
-Smoke-tests (no cluster boot required):
-
-```bash
-# Manager-side state machine + RPC contract.
-cargo test -p autumn-manager --lib inode_lease
-
-# Daemon-side lease helpers + two-daemon conflict / read-coexistence /
-# version monotonicity / heartbeat round-trip.
-cargo test -p autumn-manager --test ioring_lease_2
-
-# Long-poll: writer-close wakes a parked reader in ms (3 tests; the
-# idle-timeout case waits the full 10s LONG_POLL_WAIT — ~30 s total).
-cargo test -p autumn-manager --test ioring_lease_3
-
-# Close-to-open cache invalidation: per-ino floor bumps on
-# WriterClosed; reader's stale-cache predicate flips; overflow
-# sentinel surfaces (overflow test takes ~10 s for its 1025 cycles).
-cargo test -p autumn-manager --test ioring_lease_4
-
-# Lease storage fencing (needs built binaries; boots a cluster):
-# Phase 1 — stale-epoch MSG_PUT rejected with CODE_FENCED; anonymous
-# (inode_hint=0) writes bypass.
-cargo test -p autumn-manager --test bug_lease_2_storage_fencing
-# Phase 2 — the floor SURVIVES a PS kill -9 + restart, on both recovery
-# paths (WAL OP_FENCE_BUMP replay; TableLocations.fence_floors checkpoint
-# after a flush). Manual check: write at epoch 1 then 5 for one ino, kill
-# the PS, restart, retry epoch 1 → must get CODE_FENCED.
-cargo test -p autumn-manager --test bug_lease_2_phase2_persistence
-```
-
-Daemon manual exercise (against a real cluster):
-
-```bash
-# Start a one-node cluster (cluster.sh reset 1) then a daemon:
-cargo run -p autumn-ioring --features daemon --bin autumn-ioring-daemon -- \
-  --manager 127.0.0.1:9001 --socket /tmp/ring.sock --runtimes 1
-
-# Two test apps each call IoRingClient::submit with
-#   Sqe { opcode: Opcode::Open, lease_mode: SQE_LEASE_MODE_WRITE, ... }
-# against the same path → second CQE.result == -libc::EBUSY.
-```
-
-Phase 1 is complete. Future work tracked under separate features:
-- **fuse mount lease + cache invalidation** — autumn-fuse mount opt-in: open/release
-  call lease::acquire/release; kernel attribute cache invalidated
-  via `fuser::notify_inval_inode`.
-- **Force-revoke / writer revoke** — force-revoke / writer revoke protocol so
-  "another daemon needs to write NOW" doesn't have to wait for
-  the current writer to close.
-
-### Leases issued by partition servers
-
-The partition that owns a lease name issues the lease
-(`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`, wire 95); the
-manager's inode leases above are still what the clients use. Writer slots are
+Multi-client coherence for `autumn-fuse`, `autumn.Fs`, `autumnfs` and
+`autumn-s3` runs through inode leases issued by the partition servers: an
+inode's lease is named by its inode key and issued by the partition holding
+it (`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`). Design and
+invariants: [`fs_lease_design.md`](fs_lease_design.md). Writer slots are
 records in the partition's log and a table in its checkpoint; readers are
-kept in memory. autumn-ps flags (startup only): `--lease-ttl-secs` (30),
+kept in memory. etcd holds no lease state.
+
+autumn-ps flags (startup only): `--lease-ttl-secs` (30),
 `--lease-revoke-grace-ms` (5000, a forced WRITE acquire waits this long),
 `--lease-grace-ms` (6000, after a partition opens no WRITE / EXCLUSIVE on an
 existing key for this long), `--lease-validate-ttl-ms` (5000, below half the
 lease TTL: how long another partition may act on one confirmation of a
 writer, and the longest a new writer waits for a partition that cannot be
-told to forget). Partitions answer each other on Peer connections
-(`MSG_LEASE_VALIDATE` / `INVALIDATE` / `INVALIDATE_RANGE`); a partition that
-has issued leases tells its namespace to forget earlier confirmations each
-time it opens, and grants no writer slot until they acked (or the validate
-TTL passed). A validation is answered only after the partition proved it
-still owns its log (a length probe of its log tail at its owner epoch); a
-refused probe moves the log to a new extent (`lease owner probe refused` at
-WARN).
+told to forget), `--lease-validate-timeout-ms` (3000, below the validate TTL:
+how long a write under a lease another partition issues waits for that
+partition's answer before it is refused Unavailable).
+
+Writes name their lease (name + epoch). The issuing partition compares the
+epoch with the writer slot; any other partition asks it once per name per
+validate TTL (`MSG_LEASE_VALIDATE`, Peer connections) and holds the write
+meanwhile. Before a writer slot changes hands, every partition that confirmed
+the old writer is told to forget (`MSG_LEASE_INVALIDATE`) and acks once the
+writes it let in are answered; a partition that has issued leases tells its
+namespace to forget earlier confirmations each time it opens
+(`MSG_LEASE_INVALIDATE_RANGE`), and grants no writer slot until they acked
+(or the validate TTL passed). A validation is answered only after the
+partition proved it still owns its log (a length probe of its log tail at its
+owner epoch); a refused probe moves the log to a new extent (`lease owner
+probe refused` at WARN). A write refused this way reads `CODE_FENCED`
+(`AutumnError::Fenced`); one whose confirmation timed out reads Unavailable
+and is retried by the SDK.
 
 Check:
 
 ```bash
 cargo test -p autumn-partition-server --lib lease::
 cargo nextest run -p autumn-manager --test system_ps_leases --test system_ps_lease_expiry \
-  --test system_ps_lease_peers
+  --test system_ps_lease_peers --test system_ps_lease_writes --test client_ps_leases
+# A writer slot SURVIVES a PS kill -9 + restart: its epoch still writes,
+# another is refused (CODE_FENCED).
+cargo test -p autumn-manager --test compare_write
+# The fs side: mounts sharing inodes (conflicts, close-to-open, a lost lease,
+# a poll cut by a PS kill, a deposed writer, write-behind fencing).
+cargo nextest run -p autumn-manager --features fuse-tests --test fuse_lease_1 --test fuse_lease_2 \
+  --test fuse_lease_loss --test fuse_lease_drain --test fuse_lease_deposed_writer \
+  --test system_fuse_release_best_effort --test fuse_write_behind
 ```
+
+The manager still serves its older inode leases (`0x46`–`0x49`, etcd
+`inode_leases/`); no frontend uses them. Their tests (`cargo test -p
+autumn-manager --lib inode_lease`, `--test lease_modes --test lease_preempt
+--test lease_grant_stale_txn --test ioring_lease_2 --test ioring_lease_3
+--test ioring_lease_4`) run until the service is removed.
 
 ## Zero-copy model load
 

@@ -148,7 +148,7 @@ fn concurrent_writers_during_split() {
                             key: key.as_bytes().to_vec(),
                             expires_at: 0,
                             region_epoch: 0,
-                        inode_hint: 0,
+                        lease_name: Vec::new(),
                         lease_epoch: 0,
                         evict_rank: 0,
                         }, val.as_bytes().to_vec(),

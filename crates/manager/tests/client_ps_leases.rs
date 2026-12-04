@@ -162,7 +162,9 @@ fn ask_again_answers_are_asked_again_and_refusals_are_not() {
         // call rides it out, asking again for that name alone, and its answer
         // lands at its own index.
         let held = b.lease_acquire(&hb, &[Want::new(b"c1".to_vec(), MODE_WRITE), Want::new(b"f1".to_vec(), MODE_WRITE)]).await;
-        held.iter().for_each(|r| drop(granted(r)));
+        for r in &held {
+            granted(r);
+        }
         let mut force = Want::new(b"f1".to_vec(), MODE_WRITE);
         force.force = true;
         let t0 = Instant::now();

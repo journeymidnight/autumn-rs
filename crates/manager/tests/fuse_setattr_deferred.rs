@@ -9,7 +9,7 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult};
+use autumn_fs::ino_lease::{self as lease, AcquireResult};
 use autumn_client::ClusterClient;
 use autumn_fs::schema::{self, ROOT_INO};
 use autumn_fs::state::FsState;
@@ -17,7 +17,7 @@ use autumn_fs::{key, meta};
 use autumn_fuse::bridge::{self, FsRequest};
 use autumn_fuse::dispatch;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
+use autumn_rpc::lease_rpc::MODE_WRITE as LEASE_MODE_WRITE;
 
 use support::*;
 
@@ -139,7 +139,7 @@ fn a_create_that_loses_the_name_gives_its_lease_back() {
 
         // Its lease was released: another client takes the writer at once.
         let other = ClusterClient::connect(&mgr_addr.to_string(), "fs").await.expect("connect");
-        let id = lease::DaemonClientId::new_fuse("other");
+        let id = lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_FUSE, "other");
         let got = lease::acquire(&other, &id, next, LEASE_MODE_WRITE).await.expect("acquire");
         assert!(matches!(got, AcquireResult::Granted(_)), "the failed create kept its lease: {got:?}");
         assert!(!meta::fetch_inode(&mut a, next).await.is_ok(), "the failed create left its inode");

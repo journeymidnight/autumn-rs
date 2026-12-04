@@ -74,8 +74,8 @@ pub(crate) async fn serve(msg_type: u8, payload: Bytes, part: &Rc<RefCell<Partit
         MSG_LEASE_HEARTBEAT => heartbeat(payload, part),
         MSG_LEASE_POLL => poll(payload, part).await,
         MSG_LEASE_VALIDATE => super::peer::validate(payload, part).await,
-        MSG_LEASE_INVALIDATE => super::peer::invalidate(payload, part),
-        MSG_LEASE_INVALIDATE_RANGE => super::peer::invalidate_range(payload),
+        MSG_LEASE_INVALIDATE => super::validate::invalidate(payload, part).await,
+        MSG_LEASE_INVALIDATE_RANGE => super::validate::invalidate_range(payload, part).await,
         _ => Err((StatusCode::InvalidArgument, format!("not a lease request: {msg_type:#04x}"))),
     }
 }

@@ -16,10 +16,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use autumn_fs::state::FsState;
-use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
+use autumn_fs::ino_lease::{self as lease, AcquireResult, LeaseHolder};
 use autumn_fs::{dir, meta};
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE;
+use autumn_rpc::lease_rpc::MODE_EXCLUSIVE as LEASE_MODE_EXCLUSIVE;
 
 use support::*;
 
@@ -176,14 +176,14 @@ fn an_inline_get_takes_no_lease() {
 
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let mut st = FsState::new(&mgr.to_string()).await.unwrap();
-        let other = DaemonClientId::new("other");
+        let other = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "other");
         for (name, free) in [("small", true), ("big", false)] {
             let get = format!("GET /b/{name} HTTP/1.1\r\nHost: x\r\n\r\n");
             assert_eq!(keep_alive(&mut c, &get, b"").0, 200);
             let ino = dir::resolve(&mut st, &format!("/b/{name}")).await.unwrap().unwrap();
             let granted = match lease::acquire(&st.client, &other, ino, LEASE_MODE_EXCLUSIVE).await.unwrap() {
                 AcquireResult::Granted(_) => true,
-                AcquireResult::Conflict { .. } | AcquireResult::RevokePending { .. } => false,
+                AcquireResult::Conflict { .. } | AcquireResult::RevokePending { .. } | AcquireResult::NotFound => false,
             };
             assert_eq!(granted, free, "EXCLUSIVE on {name} right after its GET");
             if granted {

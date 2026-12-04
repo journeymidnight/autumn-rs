@@ -262,7 +262,7 @@ impl WriteBehind {
         let Some(is) = state.inodes.get(&ino) else { return false };
         let pending = is.write_buf.as_ref().map_or(0, |wb| wb.len);
         let writer = state.held_leases.borrow().get(&ino).is_some_and(|l| {
-            !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE
+            !l.revoked && l.writer_refs > 0 && l.mode == autumn_rpc::lease_rpc::MODE_WRITE
         });
         if !writer || is.flush_error.is_some() || !is.pending_flushes.is_empty() || (pending == 0 && !is.dirty) {
             return false;

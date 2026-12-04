@@ -14,6 +14,7 @@ mod clock;
 mod mem_tier;
 mod lease;
 pub use lease::peer::lease_broadcasts_sent;
+pub use lease::validate::lease_validations_asked;
 pub use metrics::{LatHist, PartitionMetrics, LAT_BUCKET_BOUNDS_NS};
 
 use background::*;
@@ -356,10 +357,9 @@ pub(crate) const LAUNCH_COALESCE_WINDOW: Duration = Duration::from_micros(200);
 /// arrives (target 1), one connection refilling N admitted ops in one read
 /// launches at N, and two desynchronized connections (4 held + 4
 /// answered) wait for the second refill and re-lock at 8. Counting frames,
-/// not ops, is what keeps a batch-put stream and a fence record honest: a
-/// 50-op batch frame answered is one slot, and its writer's next frame —
-/// whatever its size — launches at once; a fence record answers nobody and
-/// counts for nothing.
+/// not ops, is what keeps a batch-put stream honest: a 50-op batch frame
+/// answered is one slot, and its writer's next frame — whatever its size —
+/// launches at once; a lease record answers no frame and counts for nothing.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct CoalesceWindow {
     deadline: Option<Instant>,
@@ -750,27 +750,15 @@ fn record_carries_value_pointer(op: u8, value_len: usize) -> bool {
     op & OP_VALUE_POINTER != 0 || value_len > VALUE_THROTTLE
 }
 
-/// Lease write fencing: WAL record op for a fence-floor bump. Emitted into
-/// the SAME group-commit batch as (and BEFORE) the write whose
-/// `check_and_bump_fence` raised the per-ino floor, so the floor is durable
-/// no later than the write it admitted. Record shape: key = internal key
-/// over `ino.to_be_bytes()` (8 bytes), value = `epoch.to_le_bytes()`
-/// (8 bytes). NEVER enters the memtable / SSTs; recovery replay max-merges
-/// it into `PartitionData.fence_floors` (idempotent, so no ts-dedup needed).
-/// 0x08 is free: 1=put, 2=tombstone, 0x80=VP flag, 0x40/0x10 reserved
-/// (former server-side multipart flags), and GC's VP scan skips it
-/// (`op & OP_VALUE_POINTER == 0`).
-const OP_FENCE_BUMP: u8 = 0x08;
-
 /// WAL record op of a lease record (`lease::decode`): key = the lease name,
-/// value = the change. Like a fence bump it never enters the memtable and
-/// skips the range check and the replay's seq dedup; it applies to the lease
-/// table by its own record number.
+/// value = the change. It never enters the memtable and skips the range
+/// check and the replay's seq dedup; it applies to the lease table by its
+/// own record number. GC's VP scan skips it (`op & OP_VALUE_POINTER == 0`).
 const OP_LEASE: u8 = 0x09;
 
 /// A record that lives only in the log: it carries no user key.
 fn wal_only(op: u8) -> bool {
-    op == OP_FENCE_BUMP || op == OP_LEASE
+    op == OP_LEASE
 }
 
 /// Record op of a put (an inline value).
@@ -1380,58 +1368,10 @@ pub(crate) struct PartitionData {
     /// tears down the source partition even though its in-memory
     /// state is already correct — a 5-60+ s outage per split.
     pub(crate) opened_with_shared: std::sync::Arc<parking_lot::Mutex<(Range, u64, u64, u64, u64)>>,
-    /// Per-inode floor of the highest `lease_epoch` this PS has accepted a
-    /// write under. A write with `inode_hint != 0` and `lease_epoch < floor`
-    /// is rejected with `CODE_FENCED`; a higher epoch raises the floor and
-    /// appends an `OP_FENCE_BUMP` WAL record before the ACK. Recovered from
-    /// the checkpoint's `fence_floors` snapshot plus replayed bump records.
-    pub(crate) fence_floors: FenceFloors,
-}
-
-/// Per-ino fence floors: what has been ADMITTED and what is DURABLE.
-///
-/// The two diverge whenever a request raises the admitted floor and then
-/// fails before its `OP_FENCE_BUMP` record commits — a GC pin during a
-/// conditional write's read, a split freezing the range across that await,
-/// a failed append. The client retries at the same epoch; judged against the
-/// admitted floor alone that retry raises nothing, queues no record, and its
-/// write is acknowledged while the floor exists only in memory. A crash then
-/// loses a floor that an acknowledged write depended on. So admission checks
-/// the admitted floor, and the need for a record is judged against the
-/// durable one.
-#[derive(Default)]
-pub(crate) struct FenceFloors {
-    admitted: RefCell<HashMap<u64, u64>>,
-    durable: RefCell<HashMap<u64, u64>>,
-}
-
-impl FenceFloors {
-    /// Floors recovered at open (checkpoint + replayed records) are durable.
-    pub(crate) fn recovered(floors: HashMap<u64, u64>) -> Self {
-        FenceFloors {
-            admitted: RefCell::new(floors.clone()),
-            durable: RefCell::new(floors),
-        }
-    }
-
-    /// Admission check for a write stamped `(inode_hint, epoch)`. `Ok(true)`
-    /// means the caller must queue an `OP_FENCE_BUMP` record ahead of the
-    /// admitted write. See `check_and_bump_fence`.
-    pub(crate) fn check_and_bump(&self, inode_hint: u64, epoch: u64) -> Result<bool, String> {
-        check_and_bump_fence(
-            inode_hint,
-            epoch,
-            &mut self.admitted.borrow_mut(),
-            &self.durable.borrow(),
-        )
-    }
-
-    /// An `OP_FENCE_BUMP` record for `(ino, epoch)` committed.
-    pub(crate) fn mark_durable(&self, ino: u64, epoch: u64) {
-        let mut durable = self.durable.borrow_mut();
-        let f = durable.entry(ino).or_insert(0);
-        *f = (*f).max(epoch);
-    }
+    /// This partition as a data partition of leases other partitions issue:
+    /// their words on writers' epochs and the writes waiting for one
+    /// (`lease::validate`).
+    pub(crate) validations: lease::validate::Validations,
 }
 
 /// Clears the phase slot however its scope ends.
@@ -1613,9 +1553,8 @@ mod bug1_wal_gap_tests {
         );
         // A small inline value is not a ValuePointer either way.
         assert!(!record_carries_value_pointer(1, 16));
-        // The fence-bump record must stay invisible to the VP scan: 8 bytes,
-        // no flag.
-        assert!(!record_carries_value_pointer(super::OP_FENCE_BUMP, 8));
+        // A lease record must stay invisible to the VP scan: small, no flag.
+        assert!(!record_carries_value_pointer(super::OP_LEASE, 35));
     }
 
     #[test]
@@ -1929,16 +1868,6 @@ pub(crate) enum WriteOp {
     Delete {
         user_key: Vec<u8>,
     },
-    /// Lease write fencing: persist a fence-floor bump (`floors[ino] =
-    /// max(floors[ino], epoch)`). Queued by the enqueue_* dispatchers
-    /// immediately BEFORE the write that raised the floor, so it lands in
-    /// the same (or an earlier) group-commit batch — durable no later than
-    /// the admitted write's ACK. Skips the in_range check (its key is the
-    /// raw ino, not a user key) and the memtable insert.
-    FenceBump {
-        ino: u64,
-        epoch: u64,
-    },
     /// GC moving a live large value off the log extent it collects. It goes
     /// through the write pipeline like a Put, so its record and its memtable
     /// insert keep log order with every other write. Applied only if, when its
@@ -2094,16 +2023,22 @@ impl BatchPutAccumulator {
 /// bytes). Replaces the R3/R4 inner `oneshot<Result<Vec<u8>, String>>` that
 /// carried the raw key back to `handle_put`/`handle_delete` for re-encoding.
 /// The tag selects whether Phase 3 encodes a `PutResp` or a `DeleteResp`.
+///
+/// `admit`: the write was let in on another partition's word on its lease
+/// (`lease::validate`); the guard goes when the write is answered, which is
+/// what an invalidation of that word waits for.
 pub(crate) enum WriteResponder {
     Put {
         outer: oneshot::Sender<HandlerResult>,
         /// User key to echo in `PutResp.key`. Owned copy — avoids keeping
         /// the decoded ArchivedPutReq alive across the Phase 2 await.
         key: Vec<u8>,
+        _admit: Option<lease::validate::AdmitGuard>,
     },
     Delete {
         outer: oneshot::Sender<HandlerResult>,
         key: Vec<u8>,
+        _admit: Option<lease::validate::AdmitGuard>,
     },
     /// One op inside a `MSG_BATCH_PUT`. All N ops in the batch share
     /// one `BatchPutAccumulator`; `idx` is this op's slot in the
@@ -2111,19 +2046,8 @@ pub(crate) enum WriteResponder {
     BatchPut {
         accum: Rc<BatchPutAccumulator>,
         idx: usize,
+        _admit: Option<lease::validate::AdmitGuard>,
     },
-    /// A conditional write whose comparison failed after it raised a fence
-    /// floor: answered with the conflict once the floor is durable.
-    Conflict {
-        outer: oneshot::Sender<HandlerResult>,
-        key: Vec<u8>,
-    },
-    /// Lease write fencing: responder for a `WriteOp::FenceBump` record.
-    /// No client is waiting on it — the client's reply rides the admitted
-    /// write's own responder. send_ok is a no-op; send_err only logs (the
-    /// admitted write in the same/later batch fails identically and DOES
-    /// surface the error to the client).
-    Fence,
     /// The log append of a value the memory tier held and already
     /// acknowledged. A failure is counted and logged: the value stays served
     /// from memory, pinned, until the key is written again or the partition
@@ -2148,12 +2072,12 @@ impl WriteResponder {
     /// Reply success (batch committed). Encodes the appropriate RPC response
     /// frame bytes and forwards them to the outer ps-conn oneshot. Returns
     /// whether a client frame was answered — one admission slot released on
-    /// its connection: always for a Put, Delete or Conflict, only on the last op of a
-    /// batch frame, never for a fence record. `CoalesceWindow` sizes the
-    /// refill it waits for by that count.
+    /// its connection: always for a Put or Delete, only on the last op of a
+    /// batch frame. `CoalesceWindow` sizes the refill it waits for by that
+    /// count.
     pub(crate) fn send_ok(self) -> bool {
         match self {
-            WriteResponder::Put { outer, key } => {
+            WriteResponder::Put { outer, key, .. } => {
                 let bytes = partition_rpc::rkyv_encode(&PutResp {
                     code: CODE_OK,
                     message: String::new(),
@@ -2162,7 +2086,7 @@ impl WriteResponder {
                 let _ = outer.send(Ok(bytes));
                 true
             }
-            WriteResponder::Delete { outer, key } => {
+            WriteResponder::Delete { outer, key, .. } => {
                 let bytes = partition_rpc::rkyv_encode(&DeleteResp {
                     code: CODE_OK,
                     message: String::new(),
@@ -2171,21 +2095,12 @@ impl WriteResponder {
                 let _ = outer.send(Ok(bytes));
                 true
             }
-            WriteResponder::Conflict { outer, key } => {
-                let bytes = partition_rpc::rkyv_encode(&PutResp {
-                    code: CODE_PRECONDITION,
-                    message: "compare_put conflict".to_string(),
-                    key,
-                });
-                let _ = outer.send(Ok(bytes));
-                true
-            }
-            WriteResponder::BatchPut { accum, idx } => accum.record(idx, 0),
+            WriteResponder::BatchPut { accum, idx, .. } => accum.record(idx, 0),
             WriteResponder::Relocate { accum, idx } => {
                 accum.record(idx, RelocateStatus::Moved);
                 false
             }
-            WriteResponder::Fence | WriteResponder::WriteBehind { .. } => false,
+            WriteResponder::WriteBehind { .. } => false,
             // Answered with its version by `send_lease`; its writer's reply
             // is a frame of its own, not a slot of this batch.
             WriteResponder::Lease { .. } => false,
@@ -2215,16 +2130,9 @@ impl WriteResponder {
 
     fn send_status(self, status: StatusCode, msg: String) {
         let outer = match self {
-            WriteResponder::Put { outer, .. }
-            | WriteResponder::Delete { outer, .. }
-            | WriteResponder::Conflict { outer, .. } => outer,
-            WriteResponder::BatchPut { accum, idx } => {
+            WriteResponder::Put { outer, .. } | WriteResponder::Delete { outer, .. } => outer,
+            WriteResponder::BatchPut { accum, idx, .. } => {
                 accum.record(idx, partition_rpc::code_for_status(status));
-                return;
-            }
-            WriteResponder::Fence => {
-                // The admitted write riding behind it gets the same reply.
-                tracing::warn!("fence-bump WAL record: {msg}");
                 return;
             }
             WriteResponder::WriteBehind { tier } => {
@@ -2252,14 +2160,7 @@ impl WriteResponder {
             self.send_status(StatusCode::Internal, msg);
             return;
         }
-        if let WriteResponder::Fence = self {
-            // The admitted write that rode behind this record fails the
-            // same way and surfaces the error to its client; the floor
-            // stays raised in memory (fail-closed direction).
-            tracing::warn!("fence-bump WAL record failed: {msg}");
-            return;
-        }
-        if let WriteResponder::BatchPut { accum, idx } = self {
+        if let WriteResponder::BatchPut { accum, idx, .. } = self {
             // Batch entries don't carry their own status code wire — a
             // single byte. Use 1 for "internal err" / 2 for "out of range";
             // callers branch on >0 to mean "not OK", the exact value is
@@ -2276,9 +2177,7 @@ impl WriteResponder {
         let outer = match self {
             WriteResponder::Put { outer, .. } => outer,
             WriteResponder::Delete { outer, .. } => outer,
-            WriteResponder::Conflict { outer, .. } => outer,
             WriteResponder::BatchPut { .. }
-            | WriteResponder::Fence
             | WriteResponder::WriteBehind { .. }
             | WriteResponder::Relocate { .. }
             | WriteResponder::Lease { .. } => {
@@ -2388,13 +2287,13 @@ impl WriteRequest {
         WriteRequest { op: WriteOp::Put { user_key, value, expires_at }, resp }
     }
 
-    /// The key this request writes a new value to; None for a fence record
+    /// The key this request writes a new value to; None for a lease record
     /// and for a GC relocation, which rewrites the key's current value.
     fn written_key(&self) -> Option<&[u8]> {
         match &self.op {
             WriteOp::Put { user_key, .. } => Some(user_key),
             WriteOp::Delete { user_key } => Some(user_key),
-            WriteOp::FenceBump { .. } | WriteOp::Relocate(_) | WriteOp::Lease { .. } => None,
+            WriteOp::Relocate(_) | WriteOp::Lease { .. } => None,
         }
     }
 
@@ -2417,7 +2316,6 @@ impl WriteRequest {
             } => fixed + user_key.len() + value.len(),
             WriteOp::Relocate(r) => fixed + r.user_key.len() + r.value.len(),
             WriteOp::Delete { user_key } => fixed + user_key.len(),
-            WriteOp::FenceBump { .. } => fixed + 8,
             WriteOp::Lease { name, value } => fixed + name.len() + value.len(),
         }
     }
@@ -2432,14 +2330,12 @@ impl WriteRequest {
             WriteOp::Put { user_key, .. } => user_key.to_vec(),
             WriteOp::Relocate(r) => r.user_key.to_vec(),
             WriteOp::Delete { user_key } => user_key.clone(),
-            WriteOp::FenceBump { ino, .. } => ino.to_be_bytes().to_vec(),
             WriteOp::Lease { .. } => unreachable!("a lease record is built with its own responder"),
         };
         let resp = match &op {
-            WriteOp::Put { .. } => WriteResponder::Put { outer, key },
+            WriteOp::Put { .. } => WriteResponder::Put { outer, key, _admit: None },
             WriteOp::Relocate(_) => unreachable!("a relocation is built with its own responder"),
-            WriteOp::Delete { .. } => WriteResponder::Delete { outer, key },
-            WriteOp::FenceBump { .. } => WriteResponder::Fence,
+            WriteOp::Delete { .. } => WriteResponder::Delete { outer, key, _admit: None },
             WriteOp::Lease { .. } => unreachable!("a lease record is built with its own responder"),
         };
         Self { op, resp }
@@ -5852,7 +5748,7 @@ mod frame_limit_tests {
                 key: key.to_vec(),
                 expires_at: 0,
                 region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             }))
@@ -6804,7 +6700,6 @@ async fn partition_thread_main(
         vp_off,
         detected_overlap,
         recovered_active,
-        recovered_floors,
         recovered_ckpt_vp,
         ckpt_records,
         recovered_leases,
@@ -6973,9 +6868,7 @@ async fn partition_thread_main(
         split_drain_ack: std::cell::RefCell::new(None),
         metrics: metrics_arc.clone(),
         opened_with_shared: opened_with_shared.clone(),
-        // Lease write fencing: per-ino fence floors, recovered from the meta
-        // checkpoint snapshot + replayed OP_FENCE_BUMP records — floors survive PS restarts.
-        fence_floors: FenceFloors::recovered(recovered_floors),
+        validations: Default::default(),
     }));
     part.borrow().publish_lsm_gauges();
 
@@ -7533,6 +7426,12 @@ async fn partition_loop(
         // After the wake drain: a wake GC sends after this line is still
         // there for the idle select below.
         take_queued_writes(&part, &mut pending);
+        readmit_released(&part, &mut pending, &routing, &mut inflight, &mut metrics, &poisoned).await;
+        if poisoned.get() {
+            // Poisoned during readmission: what it queued is answered "not
+            // applied" by the shutdown at the top.
+            continue 'outer;
+        }
 
         let n_inflight = inflight.len();
         let at_cap = n_inflight >= cap;
@@ -7560,6 +7459,7 @@ async fn partition_loop(
                             &mut inflight,
                             &mut metrics,
                             &poisoned,
+                            None,
                         )
                         .await;
                         continue;
@@ -7738,6 +7638,7 @@ async fn partition_loop(
                                 &mut inflight,
                                 &mut metrics,
                                 &poisoned,
+                                None,
                             )
                             .await;
                         }
@@ -7763,6 +7664,7 @@ async fn partition_loop(
                                 &mut inflight,
                                 &mut metrics,
                                 &poisoned,
+                                None,
                             )
                             .await;
                         }
@@ -7813,6 +7715,7 @@ async fn partition_loop(
                             &mut inflight,
                             &mut metrics,
                             &poisoned,
+                            None,
                         )
                         .await;
                     }
@@ -7888,6 +7791,7 @@ async fn partition_loop(
                             &mut inflight,
                             &mut metrics,
                             &poisoned,
+                            None,
                         )
                         .await;
                     }
@@ -7929,6 +7833,8 @@ async fn drain_and_shutdown(
     pending: &mut PendingWrites,
     drain_ack: Option<DrainAck>,
 ) {
+    // Writes held for a lease's word are never admitted now.
+    part.borrow_mut().validations.abandon("the partition is closing; this write was not applied");
     // Each step stops at a poisoning completion, for the reason below.
     while !poisoned.get() {
         let Some(c) = inflight.next().await else { break };
@@ -8029,6 +7935,32 @@ struct Routing {
 fn freeze_draining(part: &Rc<RefCell<PartitionData>>) -> bool {
     let p = part.borrow();
     p.merge_freeze.is_draining() || p.split_drain_ack.borrow().is_some()
+}
+
+/// Admit again, oldest first, the writes released from waiting for another
+/// partition's word on their leases; then release what waited behind them.
+async fn readmit_released(
+    part: &Rc<RefCell<PartitionData>>,
+    pending: &mut PendingWrites,
+    routing: &Routing,
+    inflight: &mut InflightQueue,
+    metrics: &mut WriteLoopMetrics,
+    poisoned: &Rc<Cell<bool>>,
+) {
+    if !part.borrow().validations.has_ready() {
+        return;
+    }
+    // Poisoned (a readmitted compare-write's drain, the flush loop): the rest
+    // is answered at the shutdown, never taken in.
+    while !poisoned.get() {
+        let next = part.borrow_mut().validations.next_ready();
+        let Some((req, readmit)) = next else { break };
+        handle_incoming_req(req, pending, part, routing, inflight, metrics, poisoned, Some(readmit)).await;
+    }
+    let p = &mut *part.borrow_mut();
+    if p.validations.release() {
+        let _ = p.split_wake_tx.unbounded_send(());
+    }
 }
 
 /// Move GC's queued relocations and the queued lease records into `pending`,
@@ -8135,9 +8067,8 @@ async fn try_complete_freeze_drain(
     // here, writes stopped and memtable drained, even when the drain flushed
     // nothing: it is what lets recovery skip every source extent (a merged
     // survivor starts at the latest source cursor; a split child starts at
-    // this one). Its fence floors are the admitted ones: a WAL-only fence bump
-    // committed since the last flush is before this cursor, so replay no
-    // longer reaches it and the checkpoint must carry it.
+    // this one). Its lease table holds every lease record committed since the
+    // last flush: replay no longer reaches them.
     if drain_err.is_none() {
         if let Err(e) = publish_freeze_checkpoint(part).await {
             let msg = format!("publish freeze checkpoint: {e:#}");
@@ -8475,19 +8406,6 @@ fn take_byte_bounded_batch(pending: &mut PendingWrites) -> Vec<WriteRequest> {
         bytes = next;
         take += 1;
     }
-    // A fence record is queued immediately ahead of the write it admitted and
-    // must commit in the same batch: split apart, a failed append of the
-    // record's batch and a successful one of the write's would acknowledge
-    // the write with no durable floor behind it. Move a trailing record into
-    // the next batch with its write — or, when the record is all this batch
-    // holds, take its write along as a single oversized request already is.
-    if take < pending.len() && matches!(pending[take - 1].op, WriteOp::FenceBump { .. }) {
-        if take > 1 {
-            take -= 1;
-        } else {
-            take = 2;
-        }
-    }
     pending.take_front(take)
 }
 
@@ -8512,6 +8430,9 @@ fn take_launch_batch(
     Some(take_byte_bounded_batch(pending))
 }
 
+/// `readmit`: a write held for another partition's word on its lease,
+/// admitted again from the top (`lease::validate`).
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_req(
     req: PartitionRequest,
     pending: &mut PendingWrites,
@@ -8520,12 +8441,13 @@ async fn handle_incoming_req(
     inflight: &mut InflightQueue,
     metrics: &mut WriteLoopMetrics,
     poisoned: &Rc<Cell<bool>>,
+    readmit: Option<lease::validate::Readmit>,
 ) {
     // bump per-partition request counter for the policy engine.
     // fix MED-3: also bump the never-reset monotonic twin used by
     // the maintenance scheduler's req_per_sec diff. Two atomic
     // adds is ~5 ns total — cheap on the request hot path.
-    {
+    if readmit.is_none() {
         let p = part.borrow();
         p.metrics
             .req_count
@@ -8546,10 +8468,25 @@ async fn handle_incoming_req(
         requeue_write_behind(part, pending);
     }
     if req.msg_type == partition_rpc::MSG_COMPARE_WRITE {
-        let cond = match rpc_handlers::decode_conditional(&req.payload, req.bulk_value) {
+        let cond = match rpc_handlers::decode_conditional(&req.payload, req.bulk_value.clone()) {
             Ok(c) => c,
             Err(e) => {
                 let _ = req.resp_tx.send(Err(e));
+                return;
+            }
+        };
+        // Misrouted or frozen: refused before its lease is asked about.
+        if let Err(e) = rpc_handlers::conditional_admissible(&cond, part) {
+            let _ = req.resp_tx.send(Err(e));
+            return;
+        }
+        let op = lease::validate::Op { key: &cond.key, name: &cond.lease_name, epoch: cond.lease_epoch };
+        let Some((req, mut verdicts)) = admit_ops(part, req, std::slice::from_ref(&op), readmit) else { return };
+        let admit = match verdict_at(&mut verdicts, 0) {
+            lease::validate::Verdict::Admit(guard) => guard,
+            lease::validate::Verdict::Refuse(code, message) => {
+                let resp = PutResp { code, message, key: cond.key };
+                let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
                 return;
             }
         };
@@ -8606,7 +8543,7 @@ async fn handle_incoming_req(
             )));
             return;
         }
-        rpc_handlers::compare_write_admit(cond, part, pending, req.resp_tx).await;
+        rpc_handlers::compare_write_admit(cond, part, pending, req.resp_tx, admit).await;
         return;
     }
 
@@ -8676,16 +8613,7 @@ async fn handle_incoming_req(
         }
     }
 
-    // Snapshot the per-partition epoch + id ONCE so the write-path
-    // enqueue helpers can perform the same TiKV-style region epoch
-    // check the read handlers do. `0` from the client = "skip check"
-    // (bootstrap / tests / legacy callers). Reads already perform this
-    // inside their respective handlers (`handle_get` / `handle_head`
-    // / `handle_range` in `rpc_handlers.rs`).
-    let (part_region_epoch, part_id_for_err, tiered) = {
-        let p = part.borrow();
-        (p.region_epoch, p.part_id, p.mem_tier.is_some())
-    };
+    let tiered = part.borrow().mem_tier.is_some();
     // Memory tier: a covered put is held in DRAM and answered here, its log
     // append queued behind; the durable writes below mark the keys they
     // write (`mem_tier.rs`).
@@ -8702,60 +8630,11 @@ async fn handle_incoming_req(
         req.msg_type,
         MSG_PUT | MSG_DELETE | partition_rpc::MSG_BATCH_PUT | partition_rpc::MSG_BATCH_DELETE
     );
-    // Lease write fencing: the part borrow MUST
-    // be scoped to the PUT arms only. The legacy code held an outer
-    // immutable borrow across the entire `match`; the `_` /
-    // dispatch_partition_rpc / MaintenanceReq arm internally calls
-    // `part.borrow_mut()`, which would runtime-panic on top of the
-    // outer immutable borrow. Solution: each PUT arm does its own
-    // brief `part.borrow()` to get a transient ref into
-    // `fence_floors`, and the borrow ends with the helper call.
-
     match req.msg_type {
-        MSG_PUT => {
-            let p = part.borrow();
-            enqueue_put(
-                req,
-                pending,
-                part_region_epoch,
-                part_id_for_err,
-                Some(&p.fence_floors),
-                Some(&p.rg),
-            )
-        }
-        MSG_DELETE => {
-            let p = part.borrow();
-            enqueue_delete(
-                req,
-                pending,
-                part_region_epoch,
-                part_id_for_err,
-                Some(&p.fence_floors),
-                Some(&p.rg),
-            )
-        }
-        partition_rpc::MSG_BATCH_PUT => {
-            let p = part.borrow();
-            enqueue_batch_put(
-                req,
-                pending,
-                part_region_epoch,
-                part_id_for_err,
-                Some(&p.fence_floors),
-                Some(&p.rg),
-            )
-        }
-        partition_rpc::MSG_BATCH_DELETE => {
-            let p = part.borrow();
-            enqueue_batch_delete(
-                req,
-                pending,
-                part_region_epoch,
-                part_id_for_err,
-                Some(&p.fence_floors),
-                Some(&p.rg),
-            )
-        }
+        MSG_PUT => enqueue_put(req, pending, part, readmit),
+        MSG_DELETE => enqueue_delete(req, pending, part, readmit),
+        partition_rpc::MSG_BATCH_PUT => enqueue_batch_put(req, pending, part, readmit),
+        partition_rpc::MSG_BATCH_DELETE => enqueue_batch_delete(req, pending, part, readmit),
         // freeze=true starts `merge_freeze_task`, which answers once it holds
         // the maintenance gate, writes are halted and the loop has drained
         // (Phase 1.5 analogue of TiKV's PrepareMerge: write halt + final
@@ -8955,48 +8834,11 @@ async fn handle_incoming_req(
     }
 }
 
-/// Lease write fencing: pure-fn fencing
-/// check + floor bump. Pure so it's unit-testable without booting
-/// the partition server. Mirrors the same shape as the region_epoch
-/// check: `inode_hint == 0` (the default) ⇒ skip fencing entirely
-/// (KV CLI, anonymous writes, bootstrap, tests). Otherwise reject if
-/// `stamped_epoch` is below the ADMITTED floor, else raise the admitted
-/// floor to `max(floor, stamped_epoch)`. Persistence is the caller's job,
-/// driven by the return value below.
-/// Returns `Ok(true)` when the stamped epoch is above the DURABLE floor:
-/// the caller must then queue a `WriteOp::FenceBump` record ahead of the
-/// admitted write so the floor is durable no later than the write's ACK.
-/// `Ok(false)` = admitted and already durable (or anonymous). Judging this
-/// against the admitted floor instead lost the record whenever a request
-/// raised the floor and failed before its record committed: the retry at
-/// the same epoch raised nothing and was acknowledged with no record at all.
-pub(crate) fn check_and_bump_fence(
-    inode_hint: u64,
-    stamped_epoch: u64,
-    admitted: &mut HashMap<u64, u64>,
-    durable: &HashMap<u64, u64>,
-) -> Result<bool, String> {
-    if inode_hint == 0 {
-        return Ok(false);
-    }
-    let floor = admitted.get(&inode_hint).copied().unwrap_or(0);
-    if stamped_epoch < floor {
-        return Err(format!(
-            "BUG-LEASE-2: fenced write ino={} stamped_epoch={} < floor={}",
-            inode_hint, stamped_epoch, floor
-        ));
-    }
-    if stamped_epoch > floor {
-        admitted.insert(inode_hint, stamped_epoch);
-    }
-    Ok(stamped_epoch > durable.get(&inode_hint).copied().unwrap_or(0))
-}
-
-/// The memory tier's put: a `MSG_PUT` of a covered key, unfenced and within
+/// The memory tier's put: a `MSG_PUT` of a covered key, under no lease and within
 /// the value cap, is held in the partition's shard and answered OK at once,
 /// its log append queued behind (`write_behind`); batches go to
 /// `mem_tier_batch_put`. Returns the request when it must take the durable
-/// path instead (not covered, fenced, too large, an older durable write of
+/// path instead (not covered, under a lease, too large, an older durable write of
 /// the key not applied yet, or no room).
 fn mem_tier_put(
     req: PartitionRequest,
@@ -9018,7 +8860,9 @@ fn mem_tier_put(
     }
     // Malformed requests take the durable path, which answers them.
     let Ok(meta) = partition_rpc::rkyv_decode::<PutReq>(&req.payload) else { return Some(req) };
-    if meta.inode_hint != 0 {
+    // A write under a lease, or behind one held for its lease, is admitted
+    // on the durable path.
+    if !meta.lease_name.is_empty() || part.borrow().validations.holds_key(&meta.key) {
         return Some(req);
     }
     let key = Bytes::from(meta.key);
@@ -9036,7 +8880,7 @@ fn mem_tier_put(
     {
         return Some(req);
     }
-    if let Some(err) = admit_region_range(region_epoch, &key, p.region_epoch, p.part_id, Some(&p.rg)) {
+    if let Some(err) = admit_region_range(region_epoch, p.region_epoch, p.part_id, in_range(&p.rg, &key)) {
         let _ = req.resp_tx.send(Err(err));
         return None;
     }
@@ -9062,7 +8906,7 @@ fn write_behind(key: Bytes, value: autumn_transport::RegBytes, expires_at: u64, 
 }
 
 /// The memory tier's batched put: a `MSG_BATCH_PUT` is held in the shard
-/// only as a whole — every op covered, unfenced, within the value cap and the
+/// only as a whole — every op covered, under no lease, within the value cap and the
 /// partition's range, with no older durable write of its key queued or in
 /// flight — and answered with every op OK. Otherwise the whole batch takes the
 /// durable path, which also overrides any op this one already put in the shard
@@ -9072,7 +8916,7 @@ fn mem_tier_batch_put(
     part: &Rc<RefCell<PartitionData>>,
     pending: &mut PendingWrites,
 ) -> Option<PartitionRequest> {
-    // (key, value, expires_at, inode_hint, evict_rank); malformed requests
+    // (key, value, expires_at, leased, evict_rank); malformed requests
     // take the durable path, which answers them.
     let Ok(b) = partition_rpc::rkyv_decode::<partition_rpc::BatchPutReq>(&req.payload) else { return Some(req) };
     let values = req.bulk_value.as_ref().map(|v| v.bytes().clone()).unwrap_or_default();
@@ -9080,13 +8924,13 @@ fn mem_tier_batch_put(
         return Some(req);
     }
     let mut off = 0usize;
-    let ops: Vec<(Bytes, Bytes, u64, u64, u32)> = b
+    let ops: Vec<(Bytes, Bytes, u64, bool, u32)> = b
         .ops
         .into_iter()
         .map(|o| {
             let v = values.slice(off..off + o.value_len as usize);
             off += o.value_len as usize;
-            (Bytes::from(o.key), v, o.expires_at, o.inode_hint, o.evict_rank)
+            (Bytes::from(o.key), v, o.expires_at, !o.lease_name.is_empty(), o.evict_rank)
         })
         .collect();
     let region_epoch = b.region_epoch;
@@ -9094,8 +8938,9 @@ fn mem_tier_batch_put(
     let Some(mem) = p.mem_tier.as_ref() else { return Some(req) };
     let eligible = !ops.is_empty()
         && (region_epoch == 0 || region_epoch == p.region_epoch)
-        && ops.iter().all(|(key, value, _, inode_hint, _)| {
-            *inode_hint == 0
+        && ops.iter().all(|(key, value, _, leased, _)| {
+            !*leased
+                && !p.validations.holds_key(key)
                 && mem.covers(key)
                 && value.len() <= AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize
                 && in_range(&p.rg, key)
@@ -9153,17 +8998,15 @@ fn mem_tier_batch_put(
 /// `enqueue_delete`. Returns `Some(rejection)` for the FIRST
 /// failing check — stale region epoch → `FailedPrecondition`, out-of-range key
 /// → `InvalidArgument` — or `None` if admitted. The caller sends the rejection
-/// on its own single `resp_tx` and returns, which keeps the exact
-/// region → range → value-too-large → fence admission order (a
-/// mis-routed key must be refused BEFORE the fence floor is raised/persisted).
-/// `enqueue_batch_put` keeps its own region check + per-op range (it records
-/// accumulator statuses, not a single resp).
+/// on its own single `resp_tx` and returns, which keeps the admission order
+/// region → range → value-too-large → lease (a misrouted write never asks
+/// about its lease). The batch enqueues keep their own region check and
+/// per-op range (they record accumulator statuses, not a single resp).
 fn admit_region_range(
     region_epoch: u64,
-    key: &[u8],
     part_region_epoch: u64,
     part_id_for_err: u64,
-    part_rg: Option<&Range>,
+    key_in_range: bool,
 ) -> Option<(StatusCode, String)> {
     if region_epoch != 0 && region_epoch != part_region_epoch {
         return Some((
@@ -9174,24 +9017,111 @@ fn admit_region_range(
             ),
         ));
     }
-    if let Some(rg) = part_rg {
-        if !in_range(rg, key) {
-            return Some((
-                StatusCode::InvalidArgument,
-                "key is out of range".to_string(),
-            ));
-        }
+    if !key_in_range {
+        return Some((StatusCode::InvalidArgument, "key is out of range".to_string()));
     }
     None
+}
+
+/// What a write enqueue asks of its partition; a trait so the enqueue rules
+/// are tested without a whole partition.
+trait WriteTarget {
+    /// (region epoch, part id).
+    fn region(&self) -> (u64, u64);
+    fn holds(&self, key: &[u8]) -> bool;
+    /// No write is held for a lease: one naming none needs no `admit`.
+    fn plain(&self) -> bool;
+    /// `admit_ops`.
+    fn admit(
+        &self,
+        req: PartitionRequest,
+        ops: &[lease::validate::Op],
+        readmit: Option<lease::validate::Readmit>,
+    ) -> Option<(PartitionRequest, Vec<lease::validate::Verdict>)>;
+}
+
+impl WriteTarget for Rc<RefCell<PartitionData>> {
+    fn region(&self) -> (u64, u64) {
+        let p = self.borrow();
+        (p.region_epoch, p.part_id)
+    }
+
+    fn holds(&self, key: &[u8]) -> bool {
+        in_range(&self.borrow().rg, key)
+    }
+
+    fn plain(&self) -> bool {
+        self.borrow().validations.idle()
+    }
+
+    fn admit(
+        &self,
+        req: PartitionRequest,
+        ops: &[lease::validate::Op],
+        readmit: Option<lease::validate::Readmit>,
+    ) -> Option<(PartitionRequest, Vec<lease::validate::Verdict>)> {
+        admit_ops(self, req, ops, readmit)
+    }
+}
+
+/// A partition at region epoch `.0` that holds every key and admits every
+/// lease: the enqueue rules alone.
+#[cfg(test)]
+struct PlainTarget(u64);
+
+#[cfg(test)]
+impl WriteTarget for PlainTarget {
+    fn region(&self) -> (u64, u64) {
+        (self.0, 0)
+    }
+
+    fn holds(&self, _key: &[u8]) -> bool {
+        true
+    }
+
+    fn plain(&self) -> bool {
+        true
+    }
+
+    fn admit(
+        &self,
+        req: PartitionRequest,
+        _ops: &[lease::validate::Op],
+        _readmit: Option<lease::validate::Readmit>,
+    ) -> Option<(PartitionRequest, Vec<lease::validate::Verdict>)> {
+        Some((req, Vec::new()))
+    }
+}
+
+/// The lease verdicts of a request's ops: decided by `lease::validate::admit`
+/// when an op names a lease, a request is held or released, or this one is
+/// admitted again; else all admitted with no call. `None`: the request is
+/// held (`lease::validate::admit`).
+fn admit_ops(
+    part: &Rc<RefCell<PartitionData>>,
+    req: PartitionRequest,
+    ops: &[lease::validate::Op],
+    readmit: Option<lease::validate::Readmit>,
+) -> Option<(PartitionRequest, Vec<lease::validate::Verdict>)> {
+    if readmit.is_none() && ops.iter().all(|o| o.name.is_empty()) && part.borrow().validations.idle() {
+        return Some((req, Vec::new()));
+    }
+    lease::validate::admit(part, req, ops, readmit)
+}
+
+/// Op `i`'s verdict; an empty list admits every op.
+fn verdict_at(verdicts: &mut [lease::validate::Verdict], i: usize) -> lease::validate::Verdict {
+    match verdicts.get_mut(i) {
+        Some(v) => std::mem::replace(v, lease::validate::Verdict::Admit(None)),
+        None => lease::validate::Verdict::Admit(None),
+    }
 }
 
 fn enqueue_batch_delete(
     req: PartitionRequest,
     pending: &mut PendingWrites,
-    part_region_epoch: u64,
-    part_id_for_err: u64,
-    fence_floors: Option<&FenceFloors>,
-    part_rg: Option<&Range>,
+    part: &impl WriteTarget,
+    readmit: Option<lease::validate::Readmit>,
 ) {
     let batch = match partition_rpc::rkyv_decode::<partition_rpc::BatchDeleteReq>(&req.payload) {
         Ok(b) => b,
@@ -9200,14 +9130,14 @@ fn enqueue_batch_delete(
             return;
         }
     };
-    // Batch-level epoch admission. The per-op `in_range` check below is what
-    // catches a key that does not belong here; this catches a stale routing
-    // snapshot for the batch as a whole.
-    if batch.region_epoch != 0 && batch.region_epoch != part_region_epoch {
+    // Batch-level epoch admission; the per-op range check catches a key that
+    // does not belong here.
+    let (region_epoch, part_id) = part.region();
+    if batch.region_epoch != 0 && batch.region_epoch != region_epoch {
         let _ = req.resp_tx.send(Err((
             StatusCode::FailedPrecondition,
             format!(
-                "stale region_epoch {} for partition {part_id_for_err} (current {part_region_epoch}) — refresh routing",
+                "stale region_epoch {} for partition {part_id} (current {region_epoch}) — refresh routing",
                 batch.region_epoch
             ),
         )));
@@ -9215,49 +9145,44 @@ fn enqueue_batch_delete(
     }
     let n = batch.ops.len();
     if n == 0 {
-        let resp = partition_rpc::BatchDeleteResp {
-            code: CODE_OK,
-            message: String::new(),
-            statuses: Vec::new(),
-        };
+        let resp = partition_rpc::BatchDeleteResp { code: CODE_OK, message: String::new(), statuses: Vec::new() };
         let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
         return;
     }
+    let leased = readmit.is_some() || !part.plain() || batch.ops.iter().any(|op| !op.lease_name.is_empty());
+    let (req, mut verdicts) = if leased {
+        let ops: Vec<lease::validate::Op> = batch
+            .ops
+            .iter()
+            .filter(|op| part.holds(&op.key))
+            .map(|op| lease::validate::Op { key: &op.key, name: &op.lease_name, epoch: op.lease_epoch })
+            .collect();
+        let Some(admitted) = part.admit(req, &ops, readmit) else { return };
+        admitted
+    } else {
+        (req, Vec::new())
+    };
     let accum = BatchPutAccumulator::new_kind(req.resp_tx, n, BatchKind::Delete);
+    let mut admitted = 0;
     for (i, op) in batch.ops.into_iter().enumerate() {
-        if let Some(rg) = part_rg {
-            if !in_range(rg, &op.key) {
-                // Status 2 = out of range, the same code the put path records,
-                // so a caller can read both batch replies with one table.
-                accum.record(i, 2);
+        if !part.holds(&op.key) {
+            // Status 2 = out of range, the same code the put path records,
+            // so a caller can read both batch replies with one table.
+            accum.record(i, 2);
+            continue;
+        }
+        let verdict = verdict_at(&mut verdicts, admitted);
+        admitted += 1;
+        let admit = match verdict {
+            lease::validate::Verdict::Admit(guard) => guard,
+            lease::validate::Verdict::Refuse(code, _) => {
+                accum.record(i, code);
                 continue;
             }
-        }
-        if let Some(floors_cell) = fence_floors {
-            let bump = floors_cell.check_and_bump(op.inode_hint, op.lease_epoch);
-            match bump {
-                Err(_) => {
-                    accum.record(i, CODE_FENCED);
-                    continue;
-                }
-                Ok(true) => {
-                    pending.push(WriteRequest {
-                        op: WriteOp::FenceBump {
-                            ino: op.inode_hint,
-                            epoch: op.lease_epoch,
-                        },
-                        resp: WriteResponder::Fence,
-                    });
-                }
-                Ok(false) => {}
-            }
-        }
+        };
         pending.push(WriteRequest {
             op: WriteOp::Delete { user_key: op.key },
-            resp: WriteResponder::BatchPut {
-                accum: Rc::clone(&accum),
-                idx: i,
-            },
+            resp: WriteResponder::BatchPut { accum: Rc::clone(&accum), idx: i, _admit: admit },
         });
     }
 }
@@ -9275,121 +9200,101 @@ fn enqueue_batch_delete(
 fn enqueue_batch_put(
     req: PartitionRequest,
     pending: &mut PendingWrites,
-    part_region_epoch: u64,
-    part_id_for_err: u64,
-    fence_floors: Option<&FenceFloors>,
-    part_rg: Option<&Range>,
+    part: &impl WriteTarget,
+    readmit: Option<lease::validate::Readmit>,
 ) {
-    let batch =
-        match partition_rpc::rkyv_decode::<partition_rpc::BatchPutReq>(&req.payload) {
-            Ok(b) => b,
-            Err(e) => {
-                let _ = req.resp_tx.send(Err((StatusCode::InvalidArgument, e)));
-                return;
-            }
-        };
-    if batch.region_epoch != 0 && batch.region_epoch != part_region_epoch {
+    let batch = match partition_rpc::rkyv_decode::<partition_rpc::BatchPutReq>(&req.payload) {
+        Ok(b) => b,
+        Err(e) => {
+            let _ = req.resp_tx.send(Err((StatusCode::InvalidArgument, e)));
+            return;
+        }
+    };
+    let (region_epoch, part_id) = part.region();
+    if batch.region_epoch != 0 && batch.region_epoch != region_epoch {
         let _ = req.resp_tx.send(Err((
             StatusCode::FailedPrecondition,
-            format!(
-                "region epoch stale: part_id={} have={} got={}",
-                part_id_for_err, part_region_epoch, batch.region_epoch
-            ),
+            format!("region epoch stale: part_id={part_id} have={region_epoch} got={}", batch.region_epoch),
         )));
         return;
     }
-    let values = req.bulk_value.unwrap_or_default();
+    let tail_len = req.bulk_value.as_ref().map_or(0, |v| v.len());
     let declared: u64 = batch.ops.iter().map(|op| op.value_len as u64).sum();
-    if declared != values.len() as u64 {
+    if declared != tail_len as u64 {
         let _ = req.resp_tx.send(Err((
             StatusCode::InvalidArgument,
-            format!(
-                "batch bulk tail is {} bytes but ops declare {declared}",
-                values.len()
-            ),
+            format!("batch bulk tail is {tail_len} bytes but ops declare {declared}"),
         )));
         return;
     }
     // Whole-batch rejection on an oversized op.
-    for op in &batch.ops {
-        if op.value_len as usize > AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize {
-            let _ = req.resp_tx.send(Err((
-                StatusCode::InvalidArgument,
-                format!(
-                    "batch op value {} bytes exceeds inline cap {} — use per-op PutStream",
-                    op.value_len, AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT
-                ),
-            )));
-            return;
-        }
+    if let Some(op) = batch.ops.iter().find(|op| op.value_len as usize > AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize) {
+        let _ = req.resp_tx.send(Err((
+            StatusCode::InvalidArgument,
+            format!(
+                "batch op value {} bytes exceeds inline cap {} — use per-op PutStream",
+                op.value_len, AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT
+            ),
+        )));
+        return;
     }
     let n = batch.ops.len();
     if n == 0 {
-        let resp = partition_rpc::BatchPutResp {
-            code: CODE_OK,
-            message: String::new(),
-            statuses: Vec::new(),
-        };
+        let resp = partition_rpc::BatchPutResp { code: CODE_OK, message: String::new(), statuses: Vec::new() };
         let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
         return;
     }
+    // Only a batch naming a lease, or one arriving while writes are held,
+    // builds the op list.
+    let leased = readmit.is_some() || !part.plain() || batch.ops.iter().any(|op| !op.lease_name.is_empty());
+    let (req, mut verdicts) = if leased {
+        let ops: Vec<lease::validate::Op> = batch
+            .ops
+            .iter()
+            .filter(|op| part.holds(&op.key))
+            .map(|op| lease::validate::Op { key: &op.key, name: &op.lease_name, epoch: op.lease_epoch })
+            .collect();
+        let Some(admitted) = part.admit(req, &ops, readmit) else { return };
+        admitted
+    } else {
+        (req, Vec::new())
+    };
+    let values = req.bulk_value.unwrap_or_default();
     let accum = BatchPutAccumulator::new(req.resp_tx, n);
-    let mut off = 0usize;
+    let (mut off, mut admitted) = (0usize, 0);
     for (i, op) in batch.ops.into_iter().enumerate() {
         // Slice before any early `continue`, so a skipped op still advances the
         // cursor — otherwise one rejected op would shift every value after it.
         let len = op.value_len as usize;
         let value = values.slice(off..off + len);
         off += len;
-        if let Some(rg) = part_rg {
-            if !in_range(rg, &op.key) {
-                accum.record(i, 2);
+        if !part.holds(&op.key) {
+            accum.record(i, 2);
+            continue;
+        }
+        let verdict = verdict_at(&mut verdicts, admitted);
+        admitted += 1;
+        let admit = match verdict {
+            lease::validate::Verdict::Admit(guard) => guard,
+            lease::validate::Verdict::Refuse(code, _) => {
+                accum.record(i, code);
                 continue;
             }
-        }
-        if let Some(floors_cell) = fence_floors {
-            let bump = floors_cell.check_and_bump(op.inode_hint, op.lease_epoch);
-            match bump {
-                Err(_msg) => {
-                    accum.record(i, CODE_FENCED);
-                    continue;
-                }
-                Ok(true) => {
-                    pending.push(WriteRequest {
-                        op: WriteOp::FenceBump {
-                            ino: op.inode_hint,
-                            epoch: op.lease_epoch,
-                        },
-                        resp: WriteResponder::Fence,
-                    });
-                }
-                Ok(false) => {}
-            }
-        }
+        };
         pending.push(WriteRequest {
-            op: WriteOp::Put {
-                user_key: Bytes::from(op.key),
-                value,
-                expires_at: op.expires_at,
-            },
-            resp: WriteResponder::BatchPut {
-                accum: Rc::clone(&accum),
-                idx: i,
-            },
+            op: WriteOp::Put { user_key: Bytes::from(op.key), value, expires_at: op.expires_at },
+            resp: WriteResponder::BatchPut { accum: Rc::clone(&accum), idx: i, _admit: admit },
         });
     }
 }
 
 /// `MSG_PUT` enqueue: the rkyv `PutReq` ctrl, the value the frame's tail;
-/// answers an rkyv `PutResp`.
+/// answers an rkyv `PutResp`. Admission order: region and range, size, lease.
 fn enqueue_put(
     req: PartitionRequest,
     pending: &mut PendingWrites,
-    part_region_epoch: u64,
-    part_id_for_err: u64,
-    // Admission order: range -> size -> fence.
-    fence_floors: Option<&FenceFloors>,
-    part_rg: Option<&Range>,
+    part: &impl WriteTarget,
+    readmit: Option<lease::validate::Readmit>,
 ) {
     let meta = match partition_rpc::rkyv_decode::<PutReq>(&req.payload) {
         Ok(m) => m,
@@ -9398,137 +9303,73 @@ fn enqueue_put(
             return;
         }
     };
-    let key = Bytes::from(meta.key);
-    // region-epoch + in_range admission BEFORE value-too-large + fence
-    // (a mis-routed key must not raise the floor).
-    if let Some(err) = admit_region_range(
-        meta.region_epoch,
-        &key,
-        part_region_epoch,
-        part_id_for_err,
-        part_rg,
-    ) {
+    let (region_epoch, part_id) = part.region();
+    let refused = admit_region_range(meta.region_epoch, region_epoch, part_id, part.holds(&meta.key));
+    if let Some(err) = refused {
         let _ = req.resp_tx.send(Err(err));
         return;
     }
     // The frame's tail: received into a pooled buffer when large, a slice of
     // the decoder's buffer when small, empty for an empty value.
-    let value = req.bulk_value.unwrap_or_default();
-    if value.len() > AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize {
+    let len = req.bulk_value.as_ref().map_or(0, |v| v.len());
+    if len > AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize {
         let resp = PutResp {
             code: CODE_VALUE_TOO_LARGE,
-            message: format!(
-                "value {} bytes exceeds inline cap {} — use PutStream",
-                value.len(),
-                AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT
-            ),
-            key: key.to_vec(),
+            message: format!("value {len} bytes exceeds inline cap {AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT} — use PutStream"),
+            key: meta.key,
         };
         let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
         return;
     }
-    // Fencing check AFTER value-too-large: a rejected oversized write must
-    // not poison the floor.
-    if let Some(floors_cell) = fence_floors {
-        let bump = floors_cell.check_and_bump(meta.inode_hint, meta.lease_epoch);
-        match bump {
-            Err(msg) => {
-                let resp = PutResp {
-                    code: CODE_FENCED,
-                    message: msg,
-                    key: key.to_vec(),
-                };
-                let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
-                return;
-            }
-            Ok(true) => {
-                pending.push(WriteRequest {
-                    op: WriteOp::FenceBump {
-                        ino: meta.inode_hint,
-                        epoch: meta.lease_epoch,
-                    },
-                    resp: WriteResponder::Fence,
-                });
-            }
-            Ok(false) => {}
+    let op = lease::validate::Op { key: &meta.key, name: &meta.lease_name, epoch: meta.lease_epoch };
+    let Some((req, mut verdicts)) = part.admit(req, std::slice::from_ref(&op), readmit) else { return };
+    let admit = match verdict_at(&mut verdicts, 0) {
+        lease::validate::Verdict::Admit(guard) => guard,
+        lease::validate::Verdict::Refuse(code, message) => {
+            let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&PutResp { code, message, key: meta.key })));
+            return;
         }
-    }
-    let key_vec = key.to_vec();
+    };
+    let value = req.bulk_value.unwrap_or_default();
+    let key = Bytes::from(meta.key);
     pending.push(WriteRequest {
-        op: WriteOp::Put {
-            user_key: key,
-            value,
-            expires_at: meta.expires_at,
-        },
-        resp: WriteResponder::Put {
-            outer: req.resp_tx,
-            key: key_vec,
-        },
+        op: WriteOp::Put { user_key: key.clone(), value, expires_at: meta.expires_at },
+        resp: WriteResponder::Put { outer: req.resp_tx, key: key.to_vec(), _admit: admit },
     });
 }
 
 fn enqueue_delete(
     req: PartitionRequest,
     pending: &mut PendingWrites,
-    part_region_epoch: u64,
-    part_id_for_err: u64,
-    // Deletes are fenced like puts.
-    fence_floors: Option<&FenceFloors>,
-    part_rg: Option<&Range>,
+    part: &impl WriteTarget,
+    readmit: Option<lease::validate::Readmit>,
 ) {
-    match partition_rpc::rkyv_decode::<DeleteReq>(&req.payload) {
-        Ok(del_req) => {
-            // region-epoch + in_range admission BEFORE the fence check
-            // (a mis-routed key must not raise the floor).
-            if let Some(err) = admit_region_range(
-                del_req.region_epoch,
-                &del_req.key,
-                part_region_epoch,
-                part_id_for_err,
-                part_rg,
-            ) {
-                let _ = req.resp_tx.send(Err(err));
-                return;
-            }
-            if let Some(floors_cell) = fence_floors {
-                let bump = floors_cell.check_and_bump(del_req.inode_hint, del_req.lease_epoch);
-                match bump {
-                    Err(msg) => {
-                        let resp = DeleteResp {
-                            code: CODE_FENCED,
-                            message: msg,
-                            key: del_req.key.clone(),
-                        };
-                        let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&resp)));
-                        return;
-                    }
-                    Ok(true) => {
-                        pending.push(WriteRequest {
-                            op: WriteOp::FenceBump {
-                                ino: del_req.inode_hint,
-                                epoch: del_req.lease_epoch,
-                            },
-                            resp: WriteResponder::Fence,
-                        });
-                    }
-                    Ok(false) => {}
-                }
-            }
-            let key_vec = del_req.key.clone();
-            pending.push(WriteRequest {
-                op: WriteOp::Delete {
-                    user_key: del_req.key,
-                },
-                resp: WriteResponder::Delete {
-                    outer: req.resp_tx,
-                    key: key_vec,
-                },
-            });
-        }
+    let del_req = match partition_rpc::rkyv_decode::<DeleteReq>(&req.payload) {
+        Ok(d) => d,
         Err(e) => {
             let _ = req.resp_tx.send(Err((StatusCode::InvalidArgument, e)));
+            return;
         }
+    };
+    let (region_epoch, part_id) = part.region();
+    let refused = admit_region_range(del_req.region_epoch, region_epoch, part_id, part.holds(&del_req.key));
+    if let Some(err) = refused {
+        let _ = req.resp_tx.send(Err(err));
+        return;
     }
+    let op = lease::validate::Op { key: &del_req.key, name: &del_req.lease_name, epoch: del_req.lease_epoch };
+    let Some((req, mut verdicts)) = part.admit(req, std::slice::from_ref(&op), readmit) else { return };
+    let admit = match verdict_at(&mut verdicts, 0) {
+        lease::validate::Verdict::Admit(guard) => guard,
+        lease::validate::Verdict::Refuse(code, message) => {
+            let _ = req.resp_tx.send(Ok(partition_rpc::rkyv_encode(&DeleteResp { code, message, key: del_req.key })));
+            return;
+        }
+    };
+    pending.push(WriteRequest {
+        op: WriteOp::Delete { user_key: del_req.key.clone() },
+        resp: WriteResponder::Delete { outer: req.resp_tx, key: del_req.key, _admit: admit },
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -9943,7 +9784,6 @@ async fn recover_partition(
     u64,
     bool,
     Memtable,
-    HashMap<u64, u64>,
     Option<(u64, u64)>,
     usize,
     lease::registry::Registry,
@@ -9954,11 +9794,6 @@ async fn recover_partition(
     let mut recovered_vp_eid: u64 = 0;
     let mut recovered_vp_off: u64 = 0;
     let mut detected_overlap = false;
-    // Lease write fencing: per-ino fence floors. Seeded from EVERY
-    // checkpoint record (max-merge — post-merge both sources' floors
-    // must survive; max-merge is the correct union), then the WAL
-    // replay below max-merges any later OP_FENCE_BUMP records.
-    let mut fence_floors: HashMap<u64, u64> = HashMap::new();
 
     // The newest normal record alone, or a merge's freeze records (one per
     // source) — see `select_checkpoint_records`.
@@ -9968,12 +9803,6 @@ async fn recover_partition(
             .context("read TableLocations from metaStream extents")?,
     )
     .with_context(|| format!("meta stream {meta_stream_id}"))?;
-    for r in &meta_records {
-        for &(ino, epoch) in &r.fence_floors {
-            let f = fence_floors.entry(ino).or_insert(0);
-            *f = (*f).max(epoch);
-        }
-    }
     // The lease table: every record loaded (a merge's sources hold disjoint
     // names), the names in this range (a split child keeps its half); then
     // the replay below applies the later records.
@@ -10484,32 +10313,14 @@ async fn recover_partition(
                     if ts > max_seq {
                         max_seq = ts;
                     }
-                    // Lease write fencing: fence-bump records bypass the
-                    // ts-dedup (max-merge is idempotent — re-applying a bump
-                    // already covered by the checkpoint snapshot is a no-op)
-                    // and never enter the memtable.
+                    // Lease records bypass the ts-dedup (they apply by their
+                    // own record number) and never enter the memtable.
                     if op == OP_LEASE {
                         match lease::decode(parse_key(&key), &value) {
                             Ok(r) => leases.replay(&r, |n| in_range(rg, n), lease_now),
                             // Written by this binary's own encoder and
                             // checked by the record CRC: not expected.
                             Err(e) => tracing::error!(error = %e, "replay: lease record skipped"),
-                        }
-                        continue;
-                    }
-                    if op == OP_FENCE_BUMP {
-                        let uk = parse_key(&key);
-                        if uk.len() == 8 && value.len() == 8 {
-                            let ino = u64::from_be_bytes(uk.try_into().unwrap());
-                            let epoch = u64::from_le_bytes(value.as_slice().try_into().unwrap());
-                            let f = fence_floors.entry(ino).or_insert(0);
-                            *f = (*f).max(epoch);
-                        } else {
-                            tracing::warn!(
-                                key_len = uk.len(),
-                                val_len = value.len(),
-                                "replay: malformed OP_FENCE_BUMP record skipped"
-                            );
                         }
                         continue;
                     }
@@ -10675,7 +10486,6 @@ async fn recover_partition(
         tail_off,
         detected_overlap,
         active,
-        fence_floors,
         single_ckpt_vp,
         meta_records.len(),
         leases,
@@ -10996,36 +10806,14 @@ pub(crate) fn in_range(rg: &Range, key: &[u8]) -> bool {
 // MetaStream persistence
 // ---------------------------------------------------------------------------
 
-/// Lease write fencing: snapshot the per-ino fence floors for a checkpoint,
-/// under the caller's existing `PartitionData` borrow.
-///
-/// ACCEPTED SEMANTICS (deliberately not "fixed"): this snapshots
-/// the IN-MEMORY floors, which may include a bump whose OP_FENCE_BUMP WAL
-/// record is still in flight (or whose admitted write later fails). That is
-/// safe: a floor of E only ever encodes the fact "a request stamped epoch E
-/// reached this PS", and under the manager's monotonic lease grants that
-/// fact alone proves every writer with epoch < E is already revoked —
-/// fencing them is correct whether or not E's write committed. The
-/// fail-direction is closed (over-fencing of provably-revoked writers
-/// only); the dangerous direction (floor LOSS) is what the WAL-before-ACK
-/// pairing prevents — and that pairing needs the DURABLE floor tracked
-/// separately (`FenceFloors`): a request that raised the admitted floor and
-/// failed before its record committed left a same-epoch retry with nothing to
-/// raise, so it was acknowledged with no record anywhere. The snapshot here
-/// still takes the admitted floors, for the reason above.
-/// What a checkpoint holds beside the tables: the state some log records
-/// build up (fence floors, the lease table). Captured under the same borrow
-/// as the tables.
+/// What a checkpoint holds beside the tables: the lease table, which lease
+/// records build up. Captured under the same borrow as the tables.
 pub(crate) struct LogState {
-    fence_floors: Vec<(u64, u64)>,
     leases: autumn_rpc::lease_rpc::LeaseCheckpoint,
 }
 
 pub(crate) fn snapshot_log_state(p: &PartitionData) -> LogState {
-    LogState {
-        fence_floors: p.fence_floors.admitted.borrow().iter().map(|(&ino, &epoch)| (ino, epoch)).collect(),
-        leases: p.leases.snapshot(),
-    }
+    LogState { leases: p.leases.snapshot() }
 }
 
 pub(crate) async fn save_table_locs_raw(
@@ -11051,7 +10839,6 @@ pub(crate) async fn save_table_locs_raw(
         vp_extent_id,
         vp_offset,
         kind,
-        fence_floors: state.fence_floors,
         leases: state.leases,
     };
     if kind == CHECKPOINT_KIND_FREEZE {
@@ -12925,7 +12712,6 @@ mod tests {
             locs: vec![SstLocation { extent_id: vp, offset: 0, len: 100 }],
             vp_extent_id: vp,
             kind: CHECKPOINT_KIND_NORMAL,
-            fence_floors: vec![(7, 3)],
             ..Default::default()
         }
     }
@@ -12939,7 +12725,7 @@ mod tests {
         let whole = data.len();
         let c = read_meta_copy(&data, CURRENT, decode_payload).unwrap();
         let got = c.checkpoint.unwrap();
-        assert_eq!((got.vp_extent_id, got.locs.len(), got.fence_floors), (2, 1, vec![(7, 3)]));
+        assert_eq!((got.vp_extent_id, got.locs.len()), (2, 1));
         assert_eq!((c.end, c.torn_tail), (whole, false));
         // A torn append after it: the same record, read up to the tear.
         data.extend_from_slice(&encode(&ckpt(3))[..20]);
@@ -13063,7 +12849,7 @@ mod merged_loop_tests {
             key: key.to_vec(),
             expires_at,
             region_epoch: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             evict_rank: 0,
         }, value.to_vec())
@@ -13073,7 +12859,7 @@ mod merged_loop_tests {
         key: &[u8],
     ) -> (PartitionRequest, oneshot::Receiver<HandlerResult>) {
         let req = DeleteReq {
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
             part_id: 0,
             key: key.to_vec(),
@@ -13101,7 +12887,7 @@ mod merged_loop_tests {
         let big_value = vec![0u8; AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize + 1];
         let (req, resp_rx) = build_put_partition_request(b"big-key", &big_value, 0);
         let mut pending = PendingWrites::default();
-        enqueue_put(req, &mut pending, 0, 0, None, None);
+        enqueue_put(req, &mut pending, &PlainTarget(0), None);
 
         // No WriteRequest queued — the cap fires before pipeline insert.
         assert_eq!(pending.len(), 0, "oversized Put must not enter pipeline");
@@ -13116,38 +12902,6 @@ mod merged_loop_tests {
         assert_eq!(decoded.key.as_slice(), b"big-key");
     }
 
-    /// A refused oversized Put must not raise its inode's fence floor: the
-    /// same writer's next, smaller write at an older epoch is still admitted.
-    #[test]
-    fn oversized_put_does_not_raise_the_fence_floor() {
-        let put = |value: Vec<u8>, lease_epoch: u64| {
-            let (resp_tx, resp_rx) = oneshot::channel();
-            let req = PartitionRequest {
-                msg_type: MSG_PUT,
-                payload: partition_rpc::rkyv_encode(&PutReq { part_id: 0, region_epoch: 0, expires_at: 0, key: b"f/7".to_vec(), inode_hint: 7, lease_epoch, evict_rank: 0 }),
-                resp_tx,
-                bulk_value: Some(Bytes::from(value).into()),
-            };
-            (req, resp_rx)
-        };
-        let floors = FenceFloors::recovered(HashMap::new());
-        let mut pending = PendingWrites::default();
-
-        let (big, big_rx) = put(vec![0u8; AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize + 1], 5);
-        enqueue_put(big, &mut pending, 0, 0, Some(&floors), None);
-        let frame = compio::runtime::Runtime::new().unwrap().block_on(big_rx);
-        let resp: PutResp = partition_rpc::rkyv_decode(&frame.unwrap().unwrap()).unwrap();
-        assert_eq!(resp.code, CODE_VALUE_TOO_LARGE);
-        assert!(pending.is_empty());
-
-        let (small, _small_rx) = put(b"v".to_vec(), 3);
-        enqueue_put(small, &mut pending, 0, 0, Some(&floors), None);
-        assert!(
-            pending.iter().any(|w| matches!(w.op, WriteOp::Put { .. })),
-            "epoch 3 must not be fenced by the refused epoch-5 write"
-        );
-    }
-
     /// regular Put at exactly the inline cap goes through normally.
     /// Cap is `> AUTUMN_PS_MAX_INLINE_BYTES`, so equality is allowed.
     #[test]
@@ -13155,7 +12909,7 @@ mod merged_loop_tests {
         let exact_cap_value = vec![0u8; AUTUMN_PS_MAX_INLINE_BYTES_DEFAULT as usize];
         let (req, _resp_rx) = build_put_partition_request(b"k", &exact_cap_value, 0);
         let mut pending = PendingWrites::default();
-        enqueue_put(req, &mut pending, 0, 0, None, None);
+        enqueue_put(req, &mut pending, &PlainTarget(0), None);
         assert_eq!(pending.len(), 1, "value at exact cap must enqueue normally");
     }
 
@@ -13170,9 +12924,9 @@ mod merged_loop_tests {
         let (d1, rx3) = build_delete_partition_request(b"k3");
 
         let mut pending = PendingWrites::default();
-        enqueue_put(p1, &mut pending, 0, 0, None, None);
-        enqueue_put(p2, &mut pending, 0, 0, None, None);
-        enqueue_delete(d1, &mut pending, 0, 0, None, None);
+        enqueue_put(p1, &mut pending, &PlainTarget(0), None);
+        enqueue_put(p2, &mut pending, &PlainTarget(0), None);
+        enqueue_delete(d1, &mut pending, &PlainTarget(0), None);
 
         assert_eq!(pending.len(), 3);
         // Order preserved (FIFO).
@@ -13208,6 +12962,7 @@ mod merged_loop_tests {
         let resp = WriteResponder::Put {
             outer,
             key: b"x".to_vec(),
+            _admit: None,
         };
         resp.send_err("key is out of range".to_string());
         let got = compio::runtime::Runtime::new().unwrap().block_on(rx);
@@ -13220,6 +12975,7 @@ mod merged_loop_tests {
         let resp2 = WriteResponder::Delete {
             outer: outer2,
             key: b"y".to_vec(),
+            _admit: None,
         };
         resp2.send_err("log_stream append_segments: boom".to_string());
         let got2 = compio::runtime::Runtime::new().unwrap().block_on(rx2);
@@ -13311,7 +13067,7 @@ mod single_thread_write_tests {
                     key: key.clone(),
                     expires_at: 0,
                     region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
                 };
@@ -13546,7 +13302,7 @@ mod partition_listener_tests {
                             key: format!("k-{o}").into_bytes(),
                             expires_at: 0,
                             region_epoch: 0,
-                        inode_hint: 0,
+                        lease_name: Vec::new(),
                         lease_epoch: 0,
                         evict_rank: 0,
                         };
@@ -13584,7 +13340,7 @@ mod partition_listener_tests {
                             key: b"bogus".to_vec(),
                             expires_at: 0,
                             region_epoch: 0,
-                        inode_hint: 0,
+                        lease_name: Vec::new(),
                         lease_epoch: 0,
                         evict_rank: 0,
                         };
@@ -13808,7 +13564,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                     key: format!("batch-{i}").into_bytes(),
                     expires_at: 0,
                     region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
                 };
@@ -14034,7 +13790,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                             key: format!("bp-{i:03}").into_bytes(),
                             expires_at: 0,
                             region_epoch: 0,
-                        inode_hint: 0,
+                        lease_name: Vec::new(),
                         lease_epoch: 0,
                         evict_rank: 0,
                         };
@@ -14129,7 +13885,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                     let frame = Frame::request_zc(
                         id,
                         MSG_PUT,
-                        partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), inode_hint: 0, lease_epoch: 0, evict_rank: 0 }),
+                        partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), lease_name: Vec::new(), lease_epoch: 0, evict_rank: 0 }),
                         Bytes::from(vec![id as u8; len]),
                     );
                     client.write_all(frame.encode()).await.0.unwrap();
@@ -14180,7 +13936,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                 let frame = Frame::request_zc(
                     id,
                     MSG_PUT,
-                    partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: key.to_vec(), inode_hint: 0, lease_epoch: 0, evict_rank: 0 }),
+                    partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: key.to_vec(), lease_name: Vec::new(), lease_epoch: 0, evict_rank: 0 }),
                     Bytes::from(vec![id as u8; 128 * 1024]),
                 );
                 client.write_all(frame.encode()).await.0.unwrap();
@@ -14232,7 +13988,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                 Frame::request_zc(
                     id,
                     MSG_PUT,
-                    partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), inode_hint: 0, lease_epoch: 0, evict_rank: 0 }),
+                    partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), lease_name: Vec::new(), lease_epoch: 0, evict_rank: 0 }),
                     Bytes::from(vec![id as u8; 128 * 1024]),
                 )
                 .encode()
@@ -14278,7 +14034,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
             let (server, _) = listener.accept().await.unwrap();
             let (mut reader, _writer) = autumn_transport::Conn::Tcp(server).into_split();
             let authz = namespace_authz();
-            let ctrl = partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), inode_hint: 0, lease_epoch: 0, evict_rank: 0 });
+            let ctrl = partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), lease_name: Vec::new(), lease_epoch: 0, evict_rank: 0 });
             let value = Bytes::from(vec![0xa5; 128 * 1024]);
             let wire = Frame::request_zc(1, MSG_PUT, ctrl, value.clone()).encode();
             let mut decoder = FrameDecoder::new();
@@ -14394,7 +14150,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                     key: format!("fast-{i:02}").into_bytes(),
                     expires_at: 0,
                     region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
                 };
@@ -14461,7 +14217,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
             .iter()
             .enumerate()
             .map(|(i, v)| partition_rpc::BatchPutOp {
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 key: format!("fs/bpb-{i:03}").into_bytes(),
                 value_len: v.len() as u32,
@@ -14487,7 +14243,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
             expected: None,
             delete: false,
             expires_at: 0,
-            inode_hint: 0,
+            lease_name: Vec::new(),
             lease_epoch: 0,
         });
         let tail: Vec<u8> = (0..1u32 << 20).map(|i| (i % 251) as u8).collect();
@@ -14629,7 +14385,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                     key: format!("batch-{i}").into_bytes(),
                     expires_at: 0,
                     region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
                 };
@@ -14715,135 +14471,6 @@ mod invalidate_plumbing_tests {
                 "a failed seal/roll must never be acknowledged as success"
             );
         });
-    }
-}
-
-#[cfg(test)]
-mod bug_lease_2_fence_tests {
-    //! Lease write fencing — pure-fn unit
-    //! tests for `check_and_bump_fence`. Verifies the floor semantics
-    //! WITHOUT booting a partition server: in-memory map mutation
-    //! against synthetic inputs.
-
-    use super::FenceFloors;
-
-    /// The admission half: judged against an empty durable map.
-    fn check_and_bump_fence(
-        hint: u64,
-        epoch: u64,
-        floors: &mut HashMap<u64, u64>,
-    ) -> Result<bool, String> {
-        super::check_and_bump_fence(hint, epoch, floors, &HashMap::new())
-    }
-    use std::collections::HashMap;
-
-    #[test]
-    fn inode_hint_zero_skips_fencing_entirely() {
-        // Anonymous KV CLI / non-lease-aware writes pass through
-        // even with insanely high lease_epoch values. The
-        // fence_floors map MUST not be mutated.
-        let mut floors = HashMap::new();
-        floors.insert(99u64, 1000u64);
-        let r = check_and_bump_fence(0, 999_999, &mut floors);
-        assert!(r.is_ok());
-        assert_eq!(floors.get(&99).copied(), Some(1000), "untouched ino preserved");
-        assert!(!floors.contains_key(&0), "ino=0 MUST NOT be inserted");
-    }
-
-    #[test]
-    fn first_write_for_new_inode_seeds_floor() {
-        let mut floors = HashMap::new();
-        let r = check_and_bump_fence(42, 5, &mut floors);
-        assert!(r.is_ok());
-        assert_eq!(floors.get(&42).copied(), Some(5));
-    }
-
-    #[test]
-    fn higher_epoch_bumps_floor() {
-        let mut floors = HashMap::new();
-        floors.insert(42, 5);
-        let r = check_and_bump_fence(42, 8, &mut floors);
-        assert!(r.is_ok());
-        assert_eq!(floors.get(&42).copied(), Some(8));
-    }
-
-    #[test]
-    fn equal_epoch_passes_without_bumping() {
-        let mut floors = HashMap::new();
-        floors.insert(42, 5);
-        let r = check_and_bump_fence(42, 5, &mut floors);
-        assert!(r.is_ok());
-        assert_eq!(floors.get(&42).copied(), Some(5));
-    }
-
-    #[test]
-    fn lower_epoch_is_fenced() {
-        // The stale-writer scenario: a writer was force-revoked
-        // and a new writer's epoch was higher. The old writer's
-        // late RPC stamped with the old epoch MUST be rejected.
-        let mut floors = HashMap::new();
-        floors.insert(42, 10);
-        let r = check_and_bump_fence(42, 8, &mut floors);
-        match r {
-            Err(msg) => {
-                assert!(msg.contains("fenced"), "msg={msg}");
-                assert!(msg.contains("ino=42"));
-                assert!(msg.contains("stamped_epoch=8"));
-                assert!(msg.contains("floor=10"));
-            }
-            Ok(_) => panic!("BUG-LEASE-2: stamped_epoch < floor MUST fence"),
-        }
-        // Floor MUST NOT be bumped on a rejected write.
-        assert_eq!(floors.get(&42).copied(), Some(10));
-    }
-
-    #[test]
-    fn multiple_inos_have_independent_floors() {
-        let mut floors = HashMap::new();
-        check_and_bump_fence(42, 5, &mut floors).unwrap();
-        check_and_bump_fence(43, 100, &mut floors).unwrap();
-        check_and_bump_fence(44, 1, &mut floors).unwrap();
-        // ino 42 + 44 still low; ino 43 high. Fencing on ino 43
-        // doesn't leak across.
-        assert!(check_and_bump_fence(42, 3, &mut floors).is_err());
-        assert!(check_and_bump_fence(43, 50, &mut floors).is_err());
-        assert!(check_and_bump_fence(44, 1, &mut floors).is_ok());
-    }
-
-    #[test]
-    fn floor_is_monotonic_under_interleaved_acceptances() {
-        // A common reorder under concurrency: writer A's RPC
-        // arrives, writer B's higher-epoch RPC arrives next, then
-        // A's late RPC arrives. The late A MUST be fenced.
-        let mut floors = HashMap::new();
-        check_and_bump_fence(7, 1, &mut floors).unwrap();
-        check_and_bump_fence(7, 2, &mut floors).unwrap();
-        // Late A:
-        assert!(check_and_bump_fence(7, 1, &mut floors).is_err());
-    }
-
-    /// A request raises the admitted floor and fails before its record
-    /// commits; the client retries at the SAME epoch. The retry must still
-    /// queue a record — the admitted floor is not durable. Before the durable
-    /// floor existed this returned `false`, and the retry's write was
-    /// acknowledged with no record at all.
-    #[test]
-    fn a_retry_after_a_lost_record_queues_another() {
-        let floors = FenceFloors::default();
-        assert_eq!(floors.check_and_bump(42, 10), Ok(true));
-        // ... the record never commits ...
-        assert_eq!(floors.check_and_bump(42, 10), Ok(true), "retry must re-queue the record");
-        floors.mark_durable(42, 10);
-        assert_eq!(floors.check_and_bump(42, 10), Ok(false));
-        assert!(floors.check_and_bump(42, 9).is_err());
-    }
-
-    #[test]
-    fn recovered_floors_are_durable() {
-        let floors = FenceFloors::recovered(HashMap::from([(42, 10)]));
-        assert_eq!(floors.check_and_bump(42, 10), Ok(false));
-        assert_eq!(floors.check_and_bump(42, 11), Ok(true));
-        assert!(floors.check_and_bump(42, 9).is_err());
     }
 }
 
@@ -15148,7 +14775,7 @@ mod authz_enforcement_tests {
                     }
                 });
                 let put = || partition_rpc::rkyv_encode(&PutReq { part_id: 7, key: b"t/k".to_vec(), region_epoch: 0, expires_at: 0,
-                    inode_hint: 0, lease_epoch: 0,
+                    lease_name: Vec::new(), lease_epoch: 0,
                     evict_rank: 0, });
                 let hello = Hello { role: Role::Client, wire_version: version, client_version: version };
                 let (mut rd, mut wr) = autumn_transport::Conn::Tcp(client).into_split();
@@ -15285,7 +14912,7 @@ mod authz_enforcement_tests {
                 key: b"mem/acme/x".to_vec(),
                 expires_at: 0,
                 region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             });
@@ -15298,7 +14925,7 @@ mod authz_enforcement_tests {
                 key: b"mem/other/x".to_vec(),
                 expires_at: 0,
                 region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             });
@@ -15396,7 +15023,7 @@ mod batch_delete_tests {
                 .iter()
                 .map(|k| partition_rpc::BatchDeleteOp {
                     key: k.to_vec(),
-                    inode_hint: 0,
+                    lease_name: Vec::new(),
                     lease_epoch: 0,
                 })
                 .collect(),
@@ -15429,7 +15056,7 @@ mod batch_delete_tests {
         let (req, _rx) = batch_delete_request(&keys, 0);
         let mut pending = PendingWrites::default();
 
-        enqueue_batch_delete(req, &mut pending, 0, 0, None, None);
+        enqueue_batch_delete(req, &mut pending, &PlainTarget(0), None);
 
         assert_eq!(
             pending.len(),
@@ -15453,7 +15080,7 @@ mod batch_delete_tests {
         let (req, rx) = batch_delete_request(&[], 0);
         let mut pending = PendingWrites::default();
 
-        enqueue_batch_delete(req, &mut pending, 0, 0, None, None);
+        enqueue_batch_delete(req, &mut pending, &PlainTarget(0), None);
 
         assert!(pending.is_empty());
         let bytes = rx.await.expect("responder dropped").expect("batch-level ok");
@@ -15473,7 +15100,7 @@ mod batch_delete_tests {
         let mut pending = PendingWrites::default();
 
         // Partition is at epoch 9; the request claims 7.
-        enqueue_batch_delete(req, &mut pending, 9, 0, None, None);
+        enqueue_batch_delete(req, &mut pending, &PlainTarget(9), None);
 
         assert!(pending.is_empty(), "nothing may be enqueued on a stale epoch");
         let err = rx.await.expect("responder dropped").expect_err("must refuse");
@@ -15487,7 +15114,7 @@ mod batch_delete_tests {
         let keys: Vec<&[u8]> = vec![b"k1"];
         let (req, _rx) = batch_delete_request(&keys, 0);
         let mut pending = PendingWrites::default();
-        enqueue_batch_delete(req, &mut pending, 42, 0, None, None);
+        enqueue_batch_delete(req, &mut pending, &PlainTarget(42), None);
         assert_eq!(pending.len(), 1);
     }
 }
@@ -15507,8 +15134,14 @@ mod write_batch_ceiling_tests {
             resp: WriteResponder::Put {
                 outer,
                 key: b"k".to_vec(),
+                _admit: None,
             },
         }
+    }
+
+    fn unanswered() -> WriteResponder {
+        let (outer, _rx) = oneshot::channel();
+        WriteResponder::Put { outer, key: Vec::new(), _admit: None }
     }
 
     /// The queued-key count follows pushes and taken batches, a key queued
@@ -15517,10 +15150,10 @@ mod write_batch_ceiling_tests {
     fn pending_writes_counts_the_keys_it_queues() {
         let put = |k: &'static [u8]| WriteRequest {
             op: WriteOp::Put { user_key: Bytes::from_static(k), value: Bytes::from_static(b"v").into(), expires_at: 0 },
-            resp: WriteResponder::Fence,
+            resp: unanswered(),
         };
         let mut p: PendingWrites = [put(b"a"), put(b"b"), put(b"a")].into_iter().collect();
-        p.push(WriteRequest { op: WriteOp::Delete { user_key: b"c".to_vec() }, resp: WriteResponder::Fence });
+        p.push(WriteRequest { op: WriteOp::Delete { user_key: b"c".to_vec() }, resp: unanswered() });
         assert!(p.queues(b"a") && p.queues(b"b") && p.queues(b"c") && !p.queues(b"d"));
         assert_eq!(p.take_front(2).len(), 2);
         assert!(p.queues(b"a"), "its second write is still queued");
@@ -15616,15 +15249,13 @@ mod write_batch_ceiling_tests {
     }
 
     /// What the window counts is client frames answered, because that is what
-    /// releases admission slots: a Put is one, a fence record is none, and a
-    /// batch frame's N ops are one — on the last op. Counting ops instead
-    /// made a batch-put writer's next, smaller frame wait, and a fenced
-    /// writer's first op after each lease wait, for refills that were whole.
+    /// releases admission slots: a Put is one, and a batch frame's N ops are
+    /// one — on the last op. Counting ops instead made a batch-put writer's
+    /// next, smaller frame wait for a refill that was whole.
     #[test]
     fn a_reply_is_counted_per_client_frame_not_per_op() {
         let (outer, _rx) = oneshot::channel();
-        assert!(WriteResponder::Put { outer, key: b"k".to_vec() }.send_ok());
-        assert!(!WriteResponder::Fence.send_ok());
+        assert!(WriteResponder::Put { outer, key: b"k".to_vec(), _admit: None }.send_ok());
 
         let (outer, _rx) = oneshot::channel();
         let accum = BatchPutAccumulator::new(outer, 3);
@@ -15633,6 +15264,7 @@ mod write_batch_ceiling_tests {
                 WriteResponder::BatchPut {
                     accum: accum.clone(),
                     idx,
+                    _admit: None,
                 }
                 .send_ok()
             })
@@ -15672,40 +15304,6 @@ mod write_batch_ceiling_tests {
         let batch = take_byte_bounded_batch(&mut pending);
         assert_eq!(batch.len(), 256);
         assert!(pending.is_empty());
-    }
-
-    fn fence_bump() -> WriteRequest {
-        WriteRequest {
-            op: WriteOp::FenceBump { ino: 7, epoch: 3 },
-            resp: WriteResponder::Fence,
-        }
-    }
-
-    /// A fence record never ends a batch that leaves its write behind: if
-    /// the two were split, the record's batch could fail while the write's
-    /// commits, acknowledging the write with no durable floor.
-    #[test]
-    fn a_fence_record_rides_with_its_write() {
-        let big = MAX_WRITE_BATCH_BYTES / 4;
-        // Three writes fill the batch to just under the cap, the fence fits
-        // after them, its write does not.
-        let mut pending: PendingWrites = [
-            put_of(big),
-            put_of(big),
-            put_of(big),
-            fence_bump(),
-            put_of(big),
-        ].into_iter().collect();
-        let batch = take_byte_bounded_batch(&mut pending);
-        assert!(!matches!(batch.last().unwrap().op, WriteOp::FenceBump { .. }));
-        assert_eq!(batch.len(), 3);
-        assert!(matches!(pending[0].op, WriteOp::FenceBump { .. }));
-        assert_eq!(pending.len(), 2);
-        // A batch holding only the record takes its write along.
-        let mut pending: PendingWrites = [fence_bump(), put_of(MAX_WRITE_BATCH_BYTES + 1), put_of(1)].into_iter().collect();
-        let batch = take_byte_bounded_batch(&mut pending);
-        assert_eq!(batch.len(), 2);
-        assert_eq!(pending.len(), 1);
     }
 
     /// A single request larger than the cap still moves, or the queue would

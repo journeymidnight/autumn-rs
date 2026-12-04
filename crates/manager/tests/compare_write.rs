@@ -2,10 +2,9 @@
 //! publishes objects with.
 //!
 //! Through the SDK against a real partition server: create-if-absent,
-//! replace-on-match, conditional delete, a stale epoch refused, and the
-//! property recovery depends on — a comparison that FAILS still raises and
-//! persists the fence floor, so a dead owner's late writes stay refused
-//! across a partition-server crash.
+//! replace-on-match, conditional delete, an epoch that is not the writer
+//! slot's refused, and a writer slot that survives a partition-server crash
+//! (its epoch still writes, another is refused).
 //!
 //! The PS runs as a real `autumn-ps` subprocess so it can be killed -9 and
 //! restarted with the same psid (`bug_lease_2_phase2_persistence.rs` pattern).
@@ -51,8 +50,18 @@ fn spawn_ps(psid: u64, mgr: std::net::SocketAddr, ps: std::net::SocketAddr) -> C
         .expect("spawn autumn-ps")
 }
 
-fn lease(inode_hint: u64, lease_epoch: u64) -> WriteLease {
-    WriteLease { inode_hint, lease_epoch }
+/// A writer slot on `name`, held by a fresh holder.
+async fn writer(c: &ClusterClient, name: &[u8]) -> u64 {
+    let holder = autumn_client::lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "test");
+    let want = autumn_client::lease::Want::new(name.to_vec(), autumn_rpc::lease_rpc::MODE_WRITE);
+    match c.lease_acquire_waiting(&holder, &[want], Duration::from_secs(20)).await.pop().unwrap() {
+        Ok(autumn_client::lease::Grant::Granted { version, .. }) => version,
+        other => panic!("writer slot on {name:?}: {other:?}"),
+    }
+}
+
+fn lease(name: &[u8], lease_epoch: u64) -> WriteLease {
+    WriteLease::new(name.to_vec(), lease_epoch)
 }
 
 async fn get(c: &ClusterClient, k: &[u8]) -> Option<Vec<u8>> {
@@ -60,7 +69,7 @@ async fn get(c: &ClusterClient, k: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn compare_write_conditions_fences_and_persists_a_bump_from_a_failed_compare() {
+fn compare_write_conditions_and_fences_and_the_writer_slot_survives_a_crash() {
     let mgr_addr = pick_addr();
     start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
@@ -85,49 +94,47 @@ fn compare_write_conditions_fences_and_persists_a_bump_from_a_failed_compare() {
         let anon = WriteLease::ANON;
 
         // Create-if-absent, and only once.
-        assert!(c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v1")), autumn_client::WriteOptions::fenced(anon)).await.unwrap());
-        assert!(!c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v2")), autumn_client::WriteOptions::fenced(anon)).await.unwrap());
+        assert!(c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v1")), autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
+        assert!(!c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v2")), autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
         assert_eq!(get(&c, b"cw/a").await.as_deref(), Some(&b"v1"[..]));
 
         // Replace only on an exact match.
-        assert!(!c.compare_put(b"cw/a", Some(b"zz"), Some(bytes::Bytes::copy_from_slice(b"v3")), autumn_client::WriteOptions::fenced(anon)).await.unwrap());
-        assert!(c.compare_put(b"cw/a", Some(b"v1"), Some(bytes::Bytes::copy_from_slice(b"v3")), autumn_client::WriteOptions::fenced(anon)).await.unwrap());
+        assert!(!c.compare_put(b"cw/a", Some(b"zz"), Some(bytes::Bytes::copy_from_slice(b"v3")), autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
+        assert!(c.compare_put(b"cw/a", Some(b"v1"), Some(bytes::Bytes::copy_from_slice(b"v3")), autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
         assert_eq!(get(&c, b"cw/a").await.as_deref(), Some(&b"v3"[..]));
 
         // Conditional delete.
-        assert!(!c.compare_put(b"cw/a", Some(b"v1"), None, autumn_client::WriteOptions::fenced(anon)).await.unwrap());
+        assert!(!c.compare_put(b"cw/a", Some(b"v1"), None, autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
         assert_eq!(get(&c, b"cw/a").await.as_deref(), Some(&b"v3"[..]));
-        assert!(c.compare_put(b"cw/a", Some(b"v3"), None, autumn_client::WriteOptions::fenced(anon)).await.unwrap());
+        assert!(c.compare_put(b"cw/a", Some(b"v3"), None, autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
         assert_eq!(get(&c, b"cw/a").await, None);
         // A tombstone reads as absent, so create-if-absent succeeds over it.
-        assert!(c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v4")), autumn_client::WriteOptions::fenced(anon)).await.unwrap());
+        assert!(c.compare_put(b"cw/a", None, Some(bytes::Bytes::copy_from_slice(b"v4")), autumn_client::WriteOptions::fenced(anon.clone())).await.unwrap());
         assert_eq!(get(&c, b"cw/a").await.as_deref(), Some(&b"v4"[..]));
 
-        // A stale epoch is refused before the comparison is even looked at.
-        assert!(c.compare_put(b"cw/f", None, Some(bytes::Bytes::copy_from_slice(b"x")), autumn_client::WriteOptions::fenced(lease(77, 5))).await.unwrap());
-        match c.compare_put(b"cw/g", None, Some(bytes::Bytes::copy_from_slice(b"y")), autumn_client::WriteOptions::fenced(lease(77, 4))).await {
+        // An epoch that is not the writer slot's is refused before the
+        // comparison is even looked at.
+        let v = writer(&c, b"cw/lease").await;
+        assert!(c.compare_put(b"cw/f", None, Some(bytes::Bytes::copy_from_slice(b"x")), autumn_client::WriteOptions::fenced(lease(b"cw/lease", v))).await.unwrap());
+        match c.compare_put(b"cw/g", None, Some(bytes::Bytes::copy_from_slice(b"y")), autumn_client::WriteOptions::fenced(lease(b"cw/lease", v + 1))).await {
             Err(AutumnError::Fenced(_)) => {}
-            other => panic!("stale epoch must be fenced, got {other:?}"),
+            other => panic!("another epoch must be fenced, got {other:?}"),
         }
         assert_eq!(get(&c, b"cw/g").await, None);
 
-        // A comparison that cannot hold is a pure floor bump: nothing is
-        // written, and the raised floor is durable. No other write for ino 88
-        // precedes the crash, so only the fence-only record can carry it.
-        assert!(!c.compare_put(b"cw/h", Some(b"never"), None, autumn_client::WriteOptions::fenced(lease(88, 10))).await.unwrap());
-        assert_eq!(get(&c, b"cw/h").await, None);
-
+        // The writer slot is durable: after a crash the same epoch writes and
+        // another is refused.
         child.kill().expect("kill -9 PS");
         let _ = child.wait();
         let mut child = spawn_ps(171, mgr_addr, ps_addr);
         compio::time::sleep(Duration::from_millis(3000)).await;
 
-        match c.put(b"cw/i", b"late", autumn_client::WriteOptions::fenced(lease(88, 9))).await {
+        match c.put(b"cw/i", b"late", autumn_client::WriteOptions::fenced(lease(b"cw/lease", v + 1))).await {
             Err(AutumnError::Fenced(_)) => {}
-            other => panic!("the bump from a failed compare must survive a PS crash, got {other:?}"),
+            other => panic!("another epoch must be fenced after the crash, got {other:?}"),
         }
         assert_eq!(get(&c, b"cw/i").await, None);
-        c.put(b"cw/i", b"current", autumn_client::WriteOptions::fenced(lease(88, 10))).await.expect("current epoch writes");
+        c.put(b"cw/i", b"current", autumn_client::WriteOptions::fenced(lease(b"cw/lease", v))).await.expect("the writer's epoch writes");
 
         child.kill().ok();
         let _ = child.wait();

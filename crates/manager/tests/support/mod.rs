@@ -4,6 +4,7 @@
 //! Provides helper functions for starting components, RPC helpers,
 //! and a ShutdownHandle for controlled node lifecycle management.
 
+pub mod ino_leases;
 pub mod leases;
 
 use std::net::SocketAddr;
@@ -471,7 +472,7 @@ pub async fn ps_put(ps: &RpcClient, part_id: u64, key: &[u8], value: &[u8]) {
         key: key.to_vec(),
         expires_at: 0,
         region_epoch: 0, // test helper: skip epoch check
-        inode_hint: 0,
+        lease_name: Vec::new(),
         lease_epoch: 0,
         evict_rank: 0,
     };
@@ -578,7 +579,7 @@ pub async fn ps_put_ttl(ps: &RpcClient, part_id: u64, key: &[u8], value: &[u8], 
         key: key.to_vec(),
         expires_at,
         region_epoch: 0,
-        inode_hint: 0,
+        lease_name: Vec::new(),
         lease_epoch: 0,
         evict_rank: 0,
     };
@@ -661,7 +662,7 @@ pub async fn ps_delete(ps: &RpcClient, part_id: u64, key: &[u8]) -> partition_rp
         .call(
             partition_rpc::MSG_DELETE,
             partition_rpc::rkyv_encode(&partition_rpc::DeleteReq {
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 part_id,
                 key: key.to_vec(),

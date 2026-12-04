@@ -118,7 +118,7 @@ async fn put(router: &PsRouter, part: u64, want: &mut Expected, key: String, val
                 key: key.as_bytes().to_vec(),
                 expires_at: 0,
                 region_epoch: 0,
-                inode_hint: 0,
+                lease_name: Vec::new(),
                 lease_epoch: 0,
                 evict_rank: 0,
             }, value.to_vec(),

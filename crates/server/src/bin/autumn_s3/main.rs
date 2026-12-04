@@ -374,9 +374,9 @@ fn serve_worker(
 ) -> Result<()> {
     let rt = compio::runtime::Runtime::new().context("compio runtime")?;
     rt.block_on(async move {
-        // A distinct daemon identity per worker: the manager keys its lease
-        // registry on it, and two workers sharing one would look like a single
-        // client reconnecting.
+        // A distinct lease holder per worker: the partitions key their lease
+        // registries on it, and two workers sharing one would look like a
+        // single client reconnecting.
         let mut state = connect_state(format!("{}-{idx}", params().host.get()), credential).await?;
         state.reclaim_later = Some(Box::new(move |r| {
             if reclaims.unbounded_send(r).is_err() {

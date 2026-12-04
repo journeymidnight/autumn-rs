@@ -651,7 +651,7 @@ pub async fn flush_inode(state: &mut FsState, ino: u64, report: FlushReport) -> 
 /// One inode's part of a `flush_many` batch: its buffered bytes as new extents.
 struct Planned {
     ino: u64,
-    lease: autumn_client::WriteLease,
+    lease: crate::ino_lease::InoLease,
     /// `(key, start, bytes)` per extent.
     chunks: Vec<(Vec<u8>, u64, bytes::Bytes)>,
 }
@@ -684,7 +684,7 @@ pub async fn flush_many(state: &mut FsState, inos: &[u64]) -> Vec<(u64, Result<(
         for (k, _, v) in &p.chunks {
             keys.push(k.clone());
             values.push(v.clone());
-            leases.push(p.lease);
+            leases.push(autumn_client::WriteLease::from(p.lease));
         }
     }
     let items: Vec<(&[u8], bytes::Bytes)> = keys.iter().map(|k| k.as_slice()).zip(values).collect();

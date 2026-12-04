@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anyhow::{anyhow, Context, Result};
 
-use autumn_client::mgr_lease::{DaemonClientId, InvalidationMap};
+use crate::ino_lease::LeaseHolder;
 use autumn_client::ClusterClient;
 
 use crate::schema::{InodeState, ROOT_INO};
@@ -46,22 +46,20 @@ pub struct FuseLease {
     /// downgrade) or the inode goes fully unopened (release).
     pub writer_refs: u32,
     pub reader_refs: u32,
-    /// The strongest lease this mount still HOLDS AT THE MANAGER. It is not a
+    /// The strongest lease this mount still HOLDS AT ITS PARTITION. It is not a
     /// restatement of the refcounts: it stays `LEASE_MODE_WRITE` after the last
     /// write fd closes if the write lease was deliberately kept (a failed
     /// last-writer flush), and it drops to `LEASE_MODE_READ` the moment the
     /// writer slot is actually handed back. `write_lease_for` stamps the
-    /// fencing epoch off THIS field, so it must never claim a lease the manager
-    /// has taken away.
+    /// fencing epoch off THIS field, so it must never claim a lease its
+    /// partition has taken away.
     pub mode: u8,
-    /// The lease's fencing epoch — `MgrInodeLeaseInfo.version` handed
-    /// back at AcquireLease (the manager wire keeps the name `version`;
-    /// every client-side cache + stamp uses `lease_epoch` uniformly:
-    /// here, `OpenedExtents.lease_epoch`, `WriteLease.lease_epoch`).
+    /// The lease's fencing epoch — the version its grant returned (the
+    /// lease wire keeps the name `version`; every client-side cache + stamp
+    /// uses `lease_epoch`: here, `InoLease`, `WriteLease`).
     pub lease_epoch: u64,
-    /// Sticky flag set when the manager's
-    /// invalidation poll observes `LEASE_INVAL_LEASE_REVOKED` for
-    /// this ino. The entry is intentionally KEPT in the map (not
+    /// Sticky flag set when the invalidation poll observes
+    /// `LeaseRevoked` for this ino. The entry is intentionally KEPT in the map (not
     /// removed) so:
     ///   - `Write` can fast-fail with EIO on a revoked lease (the
     ///     stale fd's bytes must not reach the new writer's view —
@@ -71,21 +69,21 @@ pub struct FuseLease {
     ///     open, because the lease is gone server-side and the dirty
     ///     buffer would otherwise be silently dropped on the last
     ///     release (no entry, no `release_now_pred`, no flush).
-    /// Cleared on the next successful `AcquireLease` for the same
+    /// Cleared on the next successful acquire for the same
     /// ino (Open path drops the revoked entry and re-acquires).
     pub revoked: bool,
 }
 
 impl FuseLease {
     /// Open fds in both roles. Zero means the inode is fully closed on this
-    /// mount and the manager-side lease can go.
+    /// mount and the lease can go.
     pub fn total_refs(&self) -> u32 {
         self.writer_refs.saturating_add(self.reader_refs)
     }
 
     /// Count one more open fd in `role` (`LEASE_MODE_WRITE` / `LEASE_MODE_READ`).
     pub fn add_ref(&mut self, role: u8) {
-        if role == autumn_rpc::manager_rpc::LEASE_MODE_WRITE {
+        if role == autumn_rpc::lease_rpc::MODE_WRITE {
             self.writer_refs = self.writer_refs.saturating_add(1);
         } else {
             self.reader_refs = self.reader_refs.saturating_add(1);
@@ -94,7 +92,7 @@ impl FuseLease {
 
     /// Drop one open fd in `role`.
     pub fn drop_ref(&mut self, role: u8) {
-        if role == autumn_rpc::manager_rpc::LEASE_MODE_WRITE {
+        if role == autumn_rpc::lease_rpc::MODE_WRITE {
             self.writer_refs = self.writer_refs.saturating_sub(1);
         } else {
             self.reader_refs = self.reader_refs.saturating_sub(1);
@@ -120,22 +118,14 @@ pub struct FsState {
     pub known_dirs: HashSet<u64>,
 
     // ── inode leases ──────────────────────────────────────────────────
-    /// Per-mount daemon identity (kind = `LEASE_CLIENT_KIND_FUSE`,
-    /// fresh UUID at mount). Reused for every lease RPC so the
-    /// manager's lease-registry state stays stable for this mount.
-    /// `Rc` so the per-mount heartbeat / invalidation poll tasks can
-    /// hold clones without borrowing `FsState`.
-    pub client_id: Rc<DaemonClientId>,
+    /// This session as a lease holder (kind `CLIENT_KIND_FUSE`, a fresh
+    /// uuid). Reused for every lease request, so the partitions see one
+    /// holder. `Rc` so the heartbeat and poll tasks can hold clones without
+    /// borrowing `FsState`.
+    pub client_id: Rc<LeaseHolder>,
     /// Per-inode lease refcount + mode + version. Open allocates;
-    /// Release decrements; 1→0 fires `ReleaseLease`.
+    /// Release decrements; 1→0 releases the lease.
     pub held_leases: Rc<RefCell<HashMap<u64, FuseLease>>>,
-    /// Per-inode minimum-valid-version. Updated by the per-mount
-    /// `session_invalidation_poll_loop` from the manager's
-    /// `WriterClosed` / `LeaseRevoked` push events; the read path
-    /// will use `cache_is_stale` against it for close-to-open
-    /// coherence (full path eviction wires in the
-    /// `notify_inval_inode` work).
-    pub invalidations: Rc<RefCell<InvalidationMap>>,
 
     /// Sticky set of inos whose
     /// most recent `notify_inval_inode` kernel call FAILED. The
@@ -171,7 +161,7 @@ pub struct FsState {
     /// when the kernel forgets the inode (its pages go with it). FUSE only.
     pub page_cache_generation: HashMap<u64, u64>,
 
-    /// Inodes whose cached `InodeState.meta` a manager invalidation has
+    /// Inodes whose cached `InodeState.meta` a lease invalidation has
     /// overtaken (another client's writer closed, or this session's lease
     /// state was lost), filled by the invalidation poll loop and consumed by
     /// `meta::get_inode`, which re-reads the meta from KV once. Without it a
@@ -341,8 +331,8 @@ impl FsState {
     }
 
     /// Connect with an explicit daemon-identity host (no env read). The
-    /// `host` seeds `DaemonClientId::new_fuse` — the per-mount/per-client
-    /// lease identity the manager keys its lease registry on.
+    /// `host` names the lease holder (`LeaseHolder`); the holder's identity
+    /// is its random uuid.
     ///
     /// this mount is scoped to the WHOLE `fs/` namespace (one global tree;
     /// multi-tree isolation is by distinct namespaces, §8.9). The client `connect(mgr, "fs")`
@@ -380,10 +370,11 @@ impl FsState {
     /// Wrap an already-connected client (scoped to `fs`). `host` seeds the
     /// lease identity. For tools that connect themselves, like `autumnfs`.
     pub fn from_client(client: ClusterClient, host: String) -> Self {
-        Self::from_parts(Rc::new(client), Rc::new(DaemonClientId::new_fuse(host)))
+        let holder = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_FUSE, host);
+        Self::from_parts(Rc::new(client), Rc::new(holder))
     }
 
-    fn from_parts(client: Rc<ClusterClient>, client_id: Rc<DaemonClientId>) -> Self {
+    fn from_parts(client: Rc<ClusterClient>, client_id: Rc<LeaseHolder>) -> Self {
         Self {
             client,
             inodes: HashMap::new(),
@@ -394,7 +385,6 @@ impl FsState {
             known_dirs: HashSet::new(),
             client_id,
             held_leases: Rc::new(RefCell::new(HashMap::new())),
-            invalidations: Rc::new(RefCell::new(InvalidationMap::new())),
             notify_inval_failed: Rc::new(RefCell::new(HashSet::new())),
             kernel_invalidator: RefCell::new(None),
             page_cache_generation: HashMap::new(),
@@ -422,7 +412,6 @@ impl FsState {
             client: self.client.clone(),
             client_id: self.client_id.clone(),
             held_leases: self.held_leases.clone(),
-            invalidations: self.invalidations.clone(),
             notify_inval_failed: self.notify_inval_failed.clone(),
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
             meta_invalidated: self.meta_invalidated.clone(),
@@ -505,7 +494,7 @@ impl FsState {
         &mut self,
         k: &[u8],
         v: &[u8],
-        lease: autumn_client::WriteLease,
+        lease: crate::ino_lease::InoLease,
     ) -> Result<()> {
         // The chain is kept: `write::flush_inode` asks whether the refusal
         // was the fence.
@@ -526,30 +515,24 @@ impl FsState {
     /// questions and only `mode` answers this one. `writer_refs > 0` asks "does
     /// this mount have an open write fd", which is what `check_write_allowed`
     /// needs; the fencing stamp asks "does this mount still hold the WRITE
-    /// LEASE at the manager", and those diverge exactly when it matters. When a
+    /// LEASE", and those diverge exactly when it matters. When a
     /// last-writer flush FAILS, the fd is gone (`writer_refs == 0`) but the
     /// write lease is deliberately kept (see the Release arm), and the leftover
     /// dirty meta is retried later: keyed on `writer_refs` that retry would
     /// stamp ANON, which tells the PS to skip fencing — an unfenced write of a
     /// stale size, from a mount whose exclusivity nothing is checking.
-    pub fn write_lease_for(&self, ino: u64) -> autumn_client::WriteLease {
+    pub fn write_lease_for(&self, ino: u64) -> crate::ino_lease::InoLease {
         match self.held_leases.borrow().get(&ino) {
-            Some(l) if l.mode == autumn_rpc::manager_rpc::LEASE_MODE_WRITE && l.lease_epoch != 0 => {
-                autumn_client::WriteLease {
-                    inode_hint: ino,
-                    lease_epoch: l.lease_epoch,
-                }
+            Some(l) if l.mode == autumn_rpc::lease_rpc::MODE_WRITE && l.lease_epoch != 0 => {
+                crate::ino_lease::InoLease { ino, lease_epoch: l.lease_epoch }
             }
             // No entry any more, but unpublished state made under one: it goes
             // out under that epoch and is refused once the lease moved on. An
             // anonymous put here wrote a lost writer's bytes over the current
             // writer's (`fuse_lease_loss`).
             _ => match self.inodes.get(&ino) {
-                Some(is) if is.write_epoch != 0 => autumn_client::WriteLease {
-                    inode_hint: ino,
-                    lease_epoch: is.write_epoch,
-                },
-                _ => autumn_client::WriteLease::ANON,
+                Some(is) if is.write_epoch != 0 => crate::ino_lease::InoLease { ino, lease_epoch: is.write_epoch },
+                _ => crate::ino_lease::InoLease::ANON,
             },
         }
     }
@@ -568,7 +551,7 @@ impl FsState {
     pub async fn kv_delete_fenced(
         &mut self,
         k: &[u8],
-        lease: autumn_client::WriteLease,
+        lease: crate::ino_lease::InoLease,
     ) -> Result<()> {
         self.client
             .delete(k, WriteOptions::fenced(lease))

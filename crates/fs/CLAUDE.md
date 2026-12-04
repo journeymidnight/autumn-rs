@@ -31,9 +31,10 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `extent.rs` | variable-length extent addressing/write/RMW/truncate/delete/`clean_beyond_eof`/`remove_unreachable_inode` |
 | `read.rs` / `write.rs` | chunked read assembly / write buffer + flush |
 | `segment.rs` | segmented files: map splice/clip/read planning (pure functions), data object and map page read/write, `reclaim` |
-| `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery, `fence_all` |
+| `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery |
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
-| `lease_tasks.rs` | per-session lease background tasks (heartbeat + invalidation poll + revoked eviction) |
+| `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease` |
+| `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction) |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
 | `convert_v7.rs` | schema 5 → 7, run by `autumn-convert fs-v7` |
 
@@ -402,7 +403,7 @@ binary that embeds the fs layer):
 | `--segment-stream-inflight` | 8 | unit puts in flight for a streamed data object (S3 PUT / UploadPart); see "Data objects are a continuous pipeline" |
 | `--inode-alloc-batch` | 1000 | inodes taken from the manager per batch |
 | `--segment-page-cache-cap` | 256 | segment map page cache cap |
-| `--lease-heartbeat-secs` | 5 | write lease heartbeat period (manager lease TTL defaults to 30 s) |
+| `--lease-heartbeat-secs` | 5 | lease heartbeat period (the partitions' lease TTL defaults to 30 s) |
 | `--multipart-completed-retention-secs` | 3600 | how long the answer for a completed multipart is retained |
 
 ## Core data structures
@@ -437,8 +438,8 @@ struct InodeState {
 }
 ```
 
-`cached_version`: at Open it is compared with the version AcquireLease returns; on mismatch the cached InodeState is dropped and rebuilt from
-`get_inode` (+ the extents are rescanned next time). This keeps close-to-open consistency (a second mount's
+`cached_version`: at Open it is compared with the version the lease grant returns; on mismatch the cached InodeState is dropped and rebuilt from
+`get_inode` (+ the extents are rescanned next time); an Open that held no lease also takes the inode its grant returned (`with_value`). This keeps close-to-open consistency (a second mount's
 Open of an inode the first mount wrote and closed does not read a stale `meta`).
 
 ## Operation paths
@@ -680,21 +681,28 @@ overwrite the sub-range, write back). Then `InodeMeta.size` is updated.
 
 ## Per-session lease + cross-frontend fencing
 
-The per-session lease background tasks (5s heartbeat renewing every held lease + a persistent invalidation
-long-poll + `LeaseRevoked` eviction) are in `lease_tasks.rs` (core); the mount passes a real kernel
-invalidator, the binding passes None (headless, no kernel page cache eviction).
+A file's lease is named by its inode key and issued by the partition holding that key (`ino_lease.rs` over `autumn_client::lease`;
+`InoLease { ino, lease_epoch }` is what fs code passes around, its `WriteLease` names the inode key). A file of up to one unit has its data in
+the same partition as its inode, so its writes are compared there; a larger file's lane units are confirmed by asking that partition
+(partition-server CLAUDE.md, "Writes under a lease"). Asking waits out what the partition says to wait for (a forced take-over's grace, a
+reopen's grace and broadcast) within the client's RPC timeout; a conflict is answered at once.
+
+The per-session lease background tasks are in `lease_tasks.rs` (core): a heartbeat every `--lease-heartbeat-secs` (5 s) renewing every held
+lease (the SDK sends one request per partition), and one long poll per partition this session holds leases in (a supervisor groups the held
+inodes by partition once a second and the polls follow that grouping; a lost poll groups again for the inodes it drops); the mount passes a real kernel invalidator, the binding passes None (headless, no kernel page cache eviction).
 `FsState.page_cache_generation` is used only by the mount: the mount keeps the kernel page cache across opens; an Open without a lease
-uses `meta::fetch_inode` (reads the KV directly, does not touch `state.inodes`) to get `generation` and compares it with this table to decide whether to keep it
+takes the inode its lease grant returned (`with_value`) and compares its `generation` with this table to decide whether to keep it
 (see "Page cache" in `crates/fuse/CLAUDE.md`).
-`FsState.meta_invalidated`: when the poll loop receives an invalidation event for an ino (or the poll fails / overflows, in which case every
-held ino is marked) it marks that ino, and `meta::get_inode` re-reads from the KV once on seeing the mark — cached meta no longer outlives
-a writer closing elsewhere. A heartbeat getting `NotHeld` for an ino is handled the same way: the manager has forgotten the lease, and later writer closes
-elsewhere will no longer be pushed to this session, so it forgets the invalidation version, marks, calls the kernel invalidator, and deletes the READ slot;
-the WRITE slot stays and is set `revoked` (the same shape as a manager-initiated revoke): later writes get EIO, and flush still carries the original epoch and is
-refused by the fence. If it were deleted, `write_lease_for` would fall back to ANON and dirty data would overwrite the current lease-holding writer without a fence
-(the two cases in `crates/manager/tests/fuse_lease_loss.rs`). This handling is in `lease_tasks::lease_not_held`,
-shared by the background heartbeat and the binding's manual `heartbeat()`. No re-read while this session holds the write lease or the inode is dirty (the cached size may be ahead of the KV; accepting a smaller one
-is the data deletion `get_inode_uncached` describes). Both the mount and the binding go through here.
+`FsState.meta_invalidated`: when a poll receives an event for an ino (or a partition's poll fails / overflows, in which case every ino held
+in that partition is marked) it marks that ino, and `meta::get_inode` re-reads from the KV once on seeing the mark — cached meta no longer
+outlives a writer closing elsewhere. A heartbeat answering "not held" for an ino is handled the same way: the partition has forgotten the
+lease (its TTL ran out, or it reopened and this was a reader), and later writer closes elsewhere will no longer be pushed to this session,
+so it marks, calls the kernel invalidator, and deletes the READ slot; the WRITE slot stays and is set `revoked` (the same shape as a revoke
+pushed to it): later writes get EIO, and flush still carries the original epoch and is refused. If it were deleted, `write_lease_for` would
+fall back to ANON and dirty data would overwrite the current lease-holding writer unchecked (the two cases in
+`crates/manager/tests/fuse_lease_loss.rs`). This handling is in `lease_tasks::lease_not_held`, shared by the background heartbeat and the
+binding's manual `heartbeat()`. No re-read while this session holds the write lease or the inode is dirty (the cached size may be ahead of
+the KV; accepting a smaller one is the data deletion `get_inode_uncached` describes). Both the mount and the binding go through here.
 
 Events reach a session only while it holds a lease on the ino, and an inode stays cached after the last close while the kernel still
 references it. So `get_inode` uses the cached meta only under a held (not revoked) lease that is not marked, its own write lease, or a
@@ -702,24 +710,25 @@ dirty inode (`meta::cache_trusted`), and otherwise reads the KV. `write::truncat
 (`open(O_TRUNC)`) starts from KV's size; a plain write does not (a FUSE write always holds the write lease). A re-read that finds size
 and generation unchanged keeps the extent map (see "Page cache" in `crates/fuse/CLAUDE.md` for what the stale copy broke and the cost).
 
-Poll failure or overflow (`lease_tasks::drop_after_lost_poll`): invalidation events may have been missed, so every cache is invalidated and
-READ slots are deleted and released; WRITE slots stay and are not released — a poll failure says nothing about whether the write lease was lost; the heartbeat keeps renewing,
-and if it really was lost, `NotHeld` → revoked. They used to be deleted and released together, which handed the write lease to the next mount that asked, and every later write
-on this mount's open write fd got EIO (`crates/manager/tests/fuse_lease_drain.rs`, toxiproxy cuts the manager connection).
+Poll failure or overflow in a partition (`lease_tasks::drop_after_lost_poll`): its invalidation events may have been missed, so the caches
+of the inodes held there are invalidated and their READ slots deleted and released; WRITE slots stay and are not released — a poll failure
+says nothing about whether the write lease was lost; the heartbeat keeps renewing, and if it really was lost, "not held" → revoked. They
+used to be deleted and released together, which handed the write lease to the next mount that asked, and every later write on this mount's
+open write fd got EIO (`crates/manager/tests/fuse_lease_drain.rs`, the partition server killed under a parked poll).
 
 A WRITE slot's epoch comes only from its grant; the heartbeat does not change it (it refreshes only non-write slots' versions): a writer's version does not change while it holds the lease, but
-a session that read before writing is also a reader at the manager; after a forced preemption the heartbeat renews it as a reader and brings back the new writer's version; copying that into
-the write slot would pass the PS fence and overwrite bytes the new writer has acknowledged (`fuse_lease_deposed_writer.rs`: during a disconnect the inbox overflowed
-and dropped `LeaseRevoked`). `LeaseRevoked` can be dropped when the inbox overflows (>1024 entries), or lost when the connection drops after the manager has taken it
-but before the reply arrives. Once missed, the old writer keeps writing with the original epoch; if it read first, the heartbeat keeps renewing it as a reader and it never gets
-`NotHeld`; the only thing stopping it is the PS inode fence: per partition, raised when the new writer first writes that partition, so the old writer's writes cannot get into
-partitions the new writer has already written and cannot overwrite its acknowledged bytes.
+a session that read before writing is also a reader of the lease; after a forced preemption the heartbeat renews it as a reader and brings back the new writer's version; copying that into
+the write slot would pass the partitions' check and overwrite bytes the new writer has acknowledged (`fuse_lease_deposed_writer.rs`: the inbox overflowed while the
+session was not polling and dropped `LeaseRevoked`). `LeaseRevoked` can be dropped when the inbox overflows (>1024 entries), or lost when a poll's reply is lost after the
+partition drained it. Once missed, the old writer keeps writing with the original epoch; if it read first, the heartbeat keeps renewing it as a reader and it never hears
+"not held"; what stops it is the partitions' check: the issuing partition compares the epoch with the writer slot, and every other partition took back its word before
+the new writer was granted, so the old writer's writes land nowhere after that.
 
 `InodeState.write_epoch`: the WRITE lease epoch under which the dirty state (`write_buf`, `dirty`) was produced, stamped on write
 (the write path in `write.rs`, the splice in `segment.rs`), cleared after a successful flush. When `write_lease_for` has no WRITE
-entry it falls back to this: dirty data whose lease was lost is written with the original epoch and refused by the fence, rather than falling back to ANON and overwriting the current lease-holding
+entry it falls back to this: dirty data whose lease was lost is written with the original epoch and refused, rather than falling back to ANON and overwriting the current lease-holding
 writer — there is more than one path that deletes the entry (Release drops a revoked entry, Open deletes before re-acquiring, poll-failure drain),
-so deciding the flush's identity by whether the entry exists breaks whenever one of them runs. `flush_inode` treats a fence refusal as final: it drops the unpublished state and records a
+so deciding the flush's identity by whether the entry exists breaks whenever one of them runs. `flush_inode` treats a lease refusal as final: it drops the unpublished state and records a
 sticky `flush_error` (the next fsync/close reports EIO); other failures also record a sticky error and keep `dirty` — while the record exists
 flush only returns it and does not put; the flush after it has been reported retries (which is why the binding needs two `flush()` calls). `dirty` is cleared only after the put
 lands (it used to be cleared before the put, so a failed put left nothing to retry and nothing to report).
@@ -797,16 +806,15 @@ dirent over — `If-None-Match: *` (expect absent) and `If-Match` (expect it to 
 not by read-then-write. Readers see only all of the old file or all of the new one. ETag = hex(ino) ++ hex(generation).
 
 - **Session**: every write carries the epoch of the WRITE lease on the session inode; each operation records
-  `[0x04]pend/[S][obj]` before writing anything. After a session dies, `recover_dead_sessions` seizes its lease (epoch raised),
-  `fence_all` raises the fence for that session on every fs partition to the new epoch (first `refresh_regions`, repeated until
-  a round finds no new partition: a long-lived client's cache may predate a split, and child partitions created after the split lack
-  the floor raised afterwards), and then completes or undoes each record according to where the dirent points. **The caller is the S3 gateway's sweep thread** (once every
+  `[0x04]pend/[S][obj]` before writing anything. After a session dies (its lease lapsed), `recover_dead_sessions` takes its lease
+  (a new epoch: from then on no write the dead session sends under its own lands anywhere — the session's partition compares, every other
+  one took back its word before the grant) and then completes or undoes each record according to where the dirent points. **The caller is the S3 gateway's sweep thread** (once every
   `--sweep-interval-secs`). It pages through all of `sess/`: each gateway has 9 live sessions (8 workers +
   the reclaim thread); reading only the first page (1024), a cluster of roughly 113 or more gateways would leave dead sessions sorted later never recovered
   (`system_publish::a_dead_session_behind_a_page_of_live_ones_is_recovered`, red when reading only one page).
   - **Retire decrements nlink only once**: if the replaced (or S3-deleted) old inode still has other names, `retire`
     first records its current bytes at `[0x04]rbase/[S][ino]`, then CASes nlink−1 from those bytes (both writes carry the
-    session lease; late writes after the session was recovered by someone else are blocked by the fence); then it deletes the `pend/` record first, then `rbase/`.
+    session lease; late writes after the session was recovered by someone else are refused); then it deletes the `pend/` record first, then `rbase/`.
     When recovery sees a Retire record and the name already belongs to the successor: with `rbase/` → the inode being exactly "it minus one" means already decremented;
     being exactly "it" means decrement now; neither (someone changed the inode after the crash) means leave it alone (a leak; it never deletes an inode another name still
     points at); without `rbase/` → decrementing had not started, so decrement as usual. Recovery deletes the session's remaining `rbase/` at the end. Previously
@@ -817,9 +825,9 @@ not by read-then-write. Readers see only all of the old file or all of the new o
     that recovery already decremented and write the tombstone, which is exactly what deletes data another name still points at (`system_publish::
     a_stalled_session_s_retire_is_fenced_after_its_recovery`, failpoint
     `RETIRE_TEST_HOLD`; red when the tombstone and decrement carry no lease).
-  One manager acquire per live session per round (refused → skipped). Records a live session leaves itself (swaps with unknown outcome) are handled only
+  One lease acquire per live session per round (refused → skipped). Records a live session leaves itself (swaps with unknown outcome) are handled only
   after it dies. The side holding a session must run the lease heartbeat (`spawn_lease_background_tasks`), otherwise the session lease
-  expires after 30 s and the sweeper takes over and fences everything it is still writing.
+  expires after 30 s and the sweeper takes over, after which everything it is still writing is refused.
 - **The CAS is the commit point**; nothing after it may make the publish fail: before a replace/delete it records
   `PendingOp::Retire{parent,name,ino,successor}` (`successor` = the new inode being swapped in, `None` for a
   delete); after the CAS lands it retires the old inode (`drop_name_of`) and deletes the record only on success; failures are left to recovery (previously an error retiring the old
@@ -835,7 +843,7 @@ not by read-then-write. Readers see only all of the old file or all of the new o
   definite outcomes such as PreconditionFailed / NoSuchKey / Busy / NotAFile undo.
 - **The `If-Match` generation is checked only while REPLACE is held**: it reads first and then takes the lease, and in between another writer can finish its change
   and release. The old inode no longer existing at this point (another publisher swapped it first) = PreconditionFailed. This client's own **writer** of the old
-  inode also counts as a conflict (the manager lets the same client take REPLACE over its own WRITE): only
+  inode also counts as a conflict (a partition lets the same client take REPLACE over its own WRITE): only
   `writer_refs > 0` or `mode == WRITE` count. It used to count as a conflict whenever the inode was in `held_leases`, so on the same
   gateway worker an ongoing GET (its STABLE pin is also recorded in `held_leases`) made a PUT overwriting it
   get 409, while another worker would succeed — readers and STABLE pins of other clients never blocked REPLACE in the first place.
@@ -884,7 +892,7 @@ not by read-then-write. Readers see only all of the old file or all of the new o
   overwriting an old object) only writes the tombstone (`extent::tombstone_unreachable`) and hands it over via
   `extent::reclaim_now_or_later` **after releasing REPLACE**; `multipart::abort` and Complete's `settle` hand over upload
   cleanup (`cleanup_now_or_later`). The durable state is written before the handoff (tombstone, final upload record), so a lost handoff
-  only means waiting for the next sweep. The receiver must be **a different client identity**: the manager does not let this client's STABLE block
+  only means waiting for the next sweep. The receiver must be **a different client identity**: a partition does not let this client's STABLE block
   this client's own EXCLUSIVE, so the same identity reclaiming outside the lock would delete data that a GET pinned on this worker after the name disappeared
   is still reading; with a different identity the pin blocks it as an ordinary lease conflict. For the same reason, the handoff must happen after this client releases
   its lease on that inode — otherwise its own REPLACE conflicts with the receiver's EXCLUSIVE and reclaim falls to the sweep.
@@ -971,10 +979,11 @@ deletes every part body, then runs Complete, and compares all `[0x03]` keys befo
 open → it is recorded in `FsState.unlinked_open` (shared by a mount's shards) and reclaimed at the last close (FUSE RELEASE); otherwise
 `reclaim_unreachable` takes an **EXCLUSIVE** lease — if another client still holds any lease (another mount has it open,
 an S3 GET is reading) it is a Conflict and the tombstone is left to the sweep (at mount + `periodic_sync` every 30 s).
-Only once taken is the data deleted, the deletes fenced with that lease's epoch; between delete phases the same client re-acquires
-EXCLUSIVE to confirm exclusivity again (a manager failover replays it as an ordinary WRITE and lets readers in). Inodes known not to be
-segmented files skip the segc record scan. unlink used to delete data immediately, and a file open on another mount would read
-holes. REPLACE/EXCLUSIVE is not persisted, so each unlink costs two more manager in-memory RTTs and no etcd write.
+Only once taken is the data deleted; each phase that deletes asks for EXCLUSIVE again (another client may have been granted a lease
+meanwhile) and deletes under the epoch that grant returns, so a reclaimer whose slot moved on is refused. The tombstone goes only after
+the inode did: a failed inode delete keeps it for the sweep. Inodes known not to be segmented files skip the segc record scan. unlink used
+to delete data immediately, and a file open on another mount would read holes. EXCLUSIVE is a writer slot: its grant and its release are
+each a lease record in the inode's partition's log.
 Tests `system_segmented.rs::reclaim_waits_for_other_holders` (ablation: skipping the lease, data
 is deleted while held), `unlinked_while_open_here_is_reclaimed_at_last_close`.
 

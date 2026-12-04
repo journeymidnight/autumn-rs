@@ -43,9 +43,10 @@ use std::collections::HashSet;
 
 use anyhow::{anyhow, Result};
 
-use autumn_client::mgr_lease::{self as lease, AcquireResult};
-use autumn_client::{ClusterClient, WriteLease};
-use autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
+use crate::ino_lease::{self as lease, AcquireResult};
+use autumn_client::ClusterClient;
+use crate::ino_lease::InoLease;
+use autumn_rpc::lease_rpc::MODE_WRITE;
 
 use crate::key;
 use crate::meta;
@@ -157,7 +158,7 @@ fn not_open(state: Option<&UploadState>) -> MultipartError {
 pub struct PartWriter {
     upload: u64,
     part: u32,
-    lease: WriteLease,
+    lease: InoLease,
     stream: segment::ObjectStream,
 }
 
@@ -179,7 +180,7 @@ impl PartWriter {
             Some((_, r)) if r.state == UploadState::Open => {}
             other => return Err(not_open(other.as_ref().map(|(_, r)| &r.state))),
         }
-        let s = lease.inode_hint;
+        let s = lease.ino;
         let mut stream = segment::ObjectStream::new(state, |d| key::upload_alloc_key(upload, s, d), lease).await?;
         let op = PendingOp::Part { upload, part, data_ino: stream.data_ino };
         state
@@ -214,12 +215,12 @@ impl PartWriter {
         let now = load(client, self.upload).await?;
         if now.as_ref().is_some_and(|(_, r)| owns(&r.state, d, true)) {
             client
-                .delete(&key::pending_key(self.lease.inode_hint, d), WriteOptions::fenced(self.lease))
+                .delete(&key::pending_key(self.lease.ino, d), WriteOptions::fenced(self.lease))
                 .await
                 .map_err(|e| anyhow!("KV delete: {e}"))?;
             return Ok((part_etag(d, crc32c), size));
         }
-        drop_part_object(client, self.upload, self.part, self.lease.inode_hint, d, self.lease).await?;
+        drop_part_object(client, self.upload, self.part, self.lease.ino, d, self.lease).await?;
         Err(not_open(now.as_ref().map(|(_, r)| &r.state)))
     }
 
@@ -228,7 +229,7 @@ impl PartWriter {
     /// writes still in flight settle first, so none lands after the delete.
     pub async fn abort(mut self, client: &ClusterClient) -> Result<()> {
         self.stream.settle().await;
-        drop_part_object(client, self.upload, self.part, self.lease.inode_hint, self.stream.data_ino, self.lease).await
+        drop_part_object(client, self.upload, self.part, self.lease.ino, self.stream.data_ino, self.lease).await
     }
 }
 
@@ -246,7 +247,7 @@ fn owns(state: &UploadState, d: u64, named: bool) -> bool {
 /// Delete data object `d` written by session `s` for `part`, with its
 /// allocation record, the part record if it still names `d`, and the
 /// pending record. Idempotent.
-async fn drop_part_object(client: &ClusterClient, upload: u64, part: u32, s: u64, d: u64, lease: WriteLease) -> Result<()> {
+async fn drop_part_object(client: &ClusterClient, upload: u64, part: u32, s: u64, d: u64, lease: InoLease) -> Result<()> {
     let pk = key::upload_part_key(upload, part);
     if let Some(cur) = client.get(&pk).await.map_err(|e| anyhow!("KV get: {e}"))? {
         let r = schema::decode_part(&cur).map_err(|e| anyhow!("part {upload}/{part}: {e}"))?;
@@ -261,7 +262,7 @@ async fn drop_part_object(client: &ClusterClient, upload: u64, part: u32, s: u64
 /// Delete an upload's data object `d` (written by session `s`) and its
 /// allocation record, which says how long it can be. The record goes last,
 /// so a crash in between leaves it for a retry.
-async fn delete_allocated(client: &ClusterClient, upload: u64, s: u64, d: u64, lease: WriteLease) -> Result<()> {
+async fn delete_allocated(client: &ClusterClient, upload: u64, s: u64, d: u64, lease: InoLease) -> Result<()> {
     let ak = key::upload_alloc_key(upload, s, d);
     if let Some(bytes) = client.get(&ak).await.map_err(|e| anyhow!("KV get: {e}"))? {
         if let SegcRecord::Object { len, lanes, unit } =
@@ -304,7 +305,7 @@ pub async fn complete(
     cond: Condition,
 ) -> std::result::Result<Completed, MultipartError> {
     let lease = publish::session_lease(state).await?;
-    let s = lease.inode_hint;
+    let s = lease.ino;
     let Some((cur, rec)) = load(&state.client, upload).await? else {
         return completed_earlier(state, upload, s3_key).await;
     };
@@ -415,7 +416,7 @@ async fn write_and_publish(
     new_ino: u64,
     parts: &[PartRecord],
     cond: Condition,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> std::result::Result<(), MultipartError> {
     // The file owns the objects from here: a later overwrite or unlink of it
     // reclaims them through these records.
@@ -471,13 +472,13 @@ async fn settle(
     completing: &UploadRecord,
     new_ino: u64,
     frozen: Vec<u64>,
-    lease: WriteLease,
+    lease: InoLease,
 ) {
     if let Err(e) = finish_completed(state, upload, completing, new_ino, frozen, lease).await {
         tracing::warn!(upload, error = %e, "marking a published upload completed failed; left for a retry or recovery");
         return;
     }
-    if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.inode_hint, new_ino), lease).await {
+    if let Err(e) = state.kv_delete_fenced(&key::pending_key(lease.ino, new_ino), lease).await {
         tracing::warn!(upload, error = %e, "dropping a Complete's pending record failed; recovery drops it");
     }
     cleanup_now_or_later(state, upload, lease).await;
@@ -485,7 +486,7 @@ async fn settle(
 
 /// Reclaim a terminal upload: through the background reclaimer if the state
 /// has one, else here. Failures are left to the sweep.
-async fn cleanup_now_or_later(state: &mut FsState, upload: u64, lease: WriteLease) {
+async fn cleanup_now_or_later(state: &mut FsState, upload: u64, lease: InoLease) {
     if state.defer_reclaim(Reclaim::Upload(upload)) {
         return;
     }
@@ -500,7 +501,7 @@ async fn finish_completed(
     completing: &UploadRecord,
     new_ino: u64,
     frozen: Vec<u64>,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<()> {
     let done = UploadRecord { state: UploadState::Completed { new_ino, frozen }, ..completing.clone() };
     let swapped = state
@@ -536,7 +537,7 @@ async fn completed_earlier(state: &mut FsState, upload: u64, s3_key: &[u8]) -> s
 
 /// Undo an unpublished Complete: the file's records, map pages and inode go
 /// (the objects stay: they are the upload's again), and the upload reopens.
-async fn undo_complete(state: &mut FsState, upload: u64, new_ino: u64, lease: WriteLease) -> Result<()> {
+async fn undo_complete(state: &mut FsState, upload: u64, new_ino: u64, lease: InoLease) -> Result<()> {
     let prefix = key::segc_prefix(new_ino);
     loop {
         let (keys, has_more) = state.kv_range_page(&prefix, &prefix, 1024).await?;
@@ -602,7 +603,7 @@ pub async fn abort(state: &mut FsState, upload: u64) -> std::result::Result<(), 
             UploadState::Completing { session, .. } => {
                 // Its Complete decides unless its session is dead; then
                 // recover that session and look again.
-                if *session == lease.inode_hint || !take_over_dead(state, *session).await? {
+                if *session == lease.ino || !take_over_dead(state, *session).await? {
                     return Err(MultipartError::Busy("the upload is being completed".into()));
                 }
                 continue;
@@ -617,14 +618,14 @@ pub async fn abort(state: &mut FsState, upload: u64) -> std::result::Result<(), 
 async fn take_over_dead(state: &mut FsState, s: u64) -> Result<bool> {
     let cluster = state.client.clone();
     let id = state.client_id.clone();
-    let epoch = match lease::acquire(&cluster, &id, s, LEASE_MODE_WRITE)
+    let epoch = match lease::acquire(&cluster, &id, s, MODE_WRITE)
         .await
         .map_err(|e| anyhow!("session {s}: {e}"))?
     {
         AcquireResult::Granted(info) => info.version,
         _ => return Ok(false),
     };
-    let r = publish::recover_session(state, s, WriteLease { inode_hint: s, lease_epoch: epoch }).await;
+    let r = publish::recover_session(state, s, InoLease { ino: s, lease_epoch: epoch }).await;
     let _ = lease::release(&cluster, &id, s).await;
     r.map(|_| true)
 }
@@ -637,7 +638,7 @@ async fn take_over_dead(state: &mut FsState, s: u64) -> Result<bool> {
 /// that session, and so is the upload record, for a later sweep. A completed
 /// upload leaves what its Complete answered behind (`remember_completed`).
 /// Returns whether the upload is gone.
-pub async fn cleanup(state: &mut FsState, upload: u64, lease: WriteLease) -> Result<bool> {
+pub async fn cleanup(state: &mut FsState, upload: u64, lease: InoLease) -> Result<bool> {
     let Some((cur, rec)) = load(&state.client, upload).await? else {
         return Ok(true);
     };
@@ -698,7 +699,7 @@ fn now_secs() -> u64 {
 /// Keep a completed upload's answer for [`completed_retention_secs`] after
 /// its record goes. The expiry entry is written first, so no answer is ever
 /// left without one.
-async fn remember_completed(state: &mut FsState, upload: u64, s3_key: &[u8], new_ino: u64, lease: WriteLease) -> Result<()> {
+async fn remember_completed(state: &mut FsState, upload: u64, s3_key: &[u8], new_ino: u64, lease: InoLease) -> Result<()> {
     let deadline = now_secs() + completed_retention_secs();
     state.kv_put_fenced(&key::completed_expiry_key(deadline, upload), b"", lease).await?;
     let c = schema::CompletedUpload { key: s3_key.to_vec(), new_ino };
@@ -780,7 +781,7 @@ pub(crate) async fn recover_part(
     upload: u64,
     part: u32,
     d: u64,
-    lease: WriteLease,
+    lease: InoLease,
 ) -> Result<()> {
     let keep = match load(&state.client, upload).await? {
         Some((_, r)) => {
@@ -800,7 +801,7 @@ pub(crate) async fn recover_part(
 
 /// A dead session was completing `upload` into `new_ino`: finish it if the
 /// name was published, else undo it and reopen the upload.
-pub(crate) async fn recover_complete(state: &mut FsState, s: u64, upload: u64, new_ino: u64, lease: WriteLease) -> Result<()> {
+pub(crate) async fn recover_complete(state: &mut FsState, s: u64, upload: u64, new_ino: u64, lease: InoLease) -> Result<()> {
     let Some((_, rec)) = load(&state.client, upload).await? else { return Ok(()) };
     let UploadState::Completing { new_ino: n, session, frozen } = &rec.state else {
         return Ok(());

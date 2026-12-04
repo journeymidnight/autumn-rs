@@ -704,10 +704,10 @@ pub struct InodeState {
     /// keys themselves (the implicit-key design: no extent list in InodeMeta).
     /// Invalidated (set `None`) on truncate; maintained incrementally on write.
     pub extents: Option<Vec<(u64, u32)>>,
-    /// The manager-side lease
+    /// The lease
     /// version that was current when `meta` / `extents` were
     /// LAST refetched from KV. On Open the dispatcher compares
-    /// this against the version returned by AcquireLease; on
+    /// this against the version the lease grant returns; on
     /// mismatch the cached InodeState is dropped and rebuilt
     /// from `get_inode` (and a fresh extent rescan on next
     /// `ensure_extents_loaded`). Without this a second mount

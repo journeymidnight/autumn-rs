@@ -1,5 +1,5 @@
 //! autumn-fuse mount Open/Release acquires +
-//! releases an inode lease via the manager. End-to-end:
+//! releases an inode lease at the inode's partition. End-to-end:
 //!
 //! 1. Two `FsState` instances (representing two mounts) acquire
 //!    leases via the fuse `Open` dispatch path. A WRITE-mode Open
@@ -19,12 +19,9 @@ mod support;
 
 use std::time::Duration;
 
-use autumn_client::mgr_lease::{self as lease, HeartbeatResult};
 use autumn_client::ClusterClient;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::manager_rpc::{
-    LEASE_CLIENT_KIND_FUSE, LEASE_MODE_READ, LEASE_MODE_WRITE,
-};
+use autumn_rpc::lease_rpc::{CLIENT_KIND_FUSE, MODE_READ as LEASE_MODE_READ, MODE_WRITE as LEASE_MODE_WRITE};
 
 use autumn_fs::schema::{self, DirentValue, DT_REG, ROOT_INO};
 use autumn_fs::state::FsState;
@@ -116,8 +113,8 @@ fn fuse_two_mounts_write_lease_conflict_and_release_unblocks() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let _admin = boot_cluster(mgr_addr, n1_addr, n2_addr, 139, 13901).await;
 
-        // Each "mount" is its own FsState (own ClusterClient + own
-        // DaemonClientId UUID). Mirrors two daemons on different
+        // Each "mount" is its own FsState (own ClusterClient + own lease
+        // holder uuid). Mirrors two daemons on different
         // hosts mounting the same partition layer.
         let mut mount_a = FsState::new(&mgr_addr.to_string())
             .await
@@ -126,13 +123,13 @@ fn fuse_two_mounts_write_lease_conflict_and_release_unblocks() {
             .await
             .expect("mount B");
         assert_ne!(
-            mount_a.client_id.as_wire().uuid,
-            mount_b.client_id.as_wire().uuid,
+            mount_a.client_id.id().uuid,
+            mount_b.client_id.id().uuid,
             "mounts must have distinct UUIDs"
         );
         assert_eq!(
-            mount_a.client_id.as_wire().kind,
-            LEASE_CLIENT_KIND_FUSE,
+            mount_a.client_id.id().kind,
+            CLIENT_KIND_FUSE,
             "mount uses FUSE kind"
         );
 
@@ -275,10 +272,7 @@ fn fuse_refcount_only_last_release_fires_releaselease() {
             "first release → refcount=1, lease still held"
         );
         // Manager still recognises the writer (heartbeat Renewed).
-        let hb = lease::heartbeat(&mount.client, &mount.client_id, ino)
-            .await
-            .unwrap();
-        assert!(matches!(hb, HeartbeatResult::Renewed(_)));
+        assert!(ino_leases::held(&mount.client, &mount.client_id, ino).await, "still held");
 
         // Second release → refcount→0 → ReleaseLease fires.
         dispatch_release(&mut mount, ino, /* O_RDWR = */ 2)
@@ -287,10 +281,7 @@ fn fuse_refcount_only_last_release_fires_releaselease() {
         assert!(mount.held_leases.borrow().get(&ino).is_none());
 
         // Manager now NotHeld.
-        let hb = lease::heartbeat(&mount.client, &mount.client_id, ino)
-            .await
-            .unwrap();
-        assert!(matches!(hb, HeartbeatResult::NotHeld));
+        assert!(!ino_leases::held(&mount.client, &mount.client_id, ino).await, "not held");
     });
 }
 
@@ -300,7 +291,7 @@ fn fuse_refcount_only_last_release_fires_releaselease() {
 /// the file `O_RDONLY` to move the moov atom to the front. The mount used to
 /// refuse that second open with EBUSY — one `mode` slot per inode could not
 /// describe a writer and a reader at once — so every ComfyUI SaveVideo failed
-/// with "Device or resource busy". The manager never had that limit: readers
+/// with "Device or resource busy". The lease never had that limit: readers
 /// coexist with a writer, and only a DIFFERENT client's writer conflicts.
 ///
 /// Ablation: restore the `slot.mode != req_mode` refusal in `dispatch`'s Open
@@ -359,11 +350,8 @@ fn fuse_write_open_then_read_open_in_same_mount_coexist() {
             mount.held_leases.borrow().get(&ino).map(|s| (s.writer_refs, s.reader_refs)),
             Some((1, 0))
         );
-        let hb = lease::heartbeat(&mount.client, &mount.client_id, ino)
-            .await
-            .unwrap();
         assert!(
-            matches!(hb, HeartbeatResult::Renewed(_)),
+            ino_leases::held(&mount.client, &mount.client_id, ino).await,
             "closing the reader must not release the mount's lease"
         );
 
@@ -372,15 +360,12 @@ fn fuse_write_open_then_read_open_in_same_mount_coexist() {
             .await
             .expect("release writer");
         assert!(mount.held_leases.borrow().get(&ino).is_none());
-        let hb = lease::heartbeat(&mount.client, &mount.client_id, ino)
-            .await
-            .unwrap();
-        assert!(matches!(hb, HeartbeatResult::NotHeld));
+        assert!(!ino_leases::held(&mount.client, &mount.client_id, ino).await, "not held");
     });
 }
 
 /// Closing the last WRITE fd while a read fd stays open hands the writer slot
-/// back to the manager. Without that downgrade a `tail -f` outliving the
+/// back to its partition. Without that downgrade a `tail -f` outliving the
 /// writing process would hold the inode's single writer slot for as long as it
 /// stayed open, and every other mount's writer would get EBUSY.
 #[test]
@@ -444,7 +429,7 @@ fn fuse_last_writer_close_downgrades_and_frees_the_writer_slot() {
 
 /// A read-only opener on ANOTHER machine is a separate client with its own
 /// lease, so the two mounts must not interfere: the remote reader neither
-/// blocks this mount's writer (the manager conflicts writers only with a
+/// blocks this mount's writer (a partition conflicts writers only with a
 /// DIFFERENT client's writer, never with readers) nor loses its close-to-open
 /// signal when this mount's writer closes while a local reader keeps the inode
 /// open — that downgrade goes through `lease::release`, which bumps the inode
@@ -475,9 +460,7 @@ fn fuse_remote_reader_coexists_with_a_local_dual_open_and_sees_writer_closed() {
         let _ = dispatch_open(&mut remote, ino, /* O_RDONLY = */ 0)
             .await
             .expect("remote read open");
-        let _ = lease::poll_invalidations(&remote.client, &remote.client_id)
-            .await
-            .unwrap(); // drain
+        let _ = ino_leases::events(&remote.client, &remote.client_id, ino, Duration::ZERO).await; // drain
 
         // The local mount's writer must be granted anyway: readers never take
         // the writer slot.
@@ -501,11 +484,9 @@ fn fuse_remote_reader_coexists_with_a_local_dual_open_and_sees_writer_closed() {
         );
 
         // The remote reader must learn that the writer closed.
-        let events = lease::poll_invalidations(&remote.client, &remote.client_id)
-            .await
-            .unwrap();
+        let events = ino_leases::events(&remote.client, &remote.client_id, ino, Duration::from_secs(5)).await;
         assert!(
-            events.iter().any(|e| e.ino == ino),
+            events.iter().any(|e| e.0 == ino),
             "the remote reader must get a close-to-open invalidation for ino {ino}; got {events:?}"
         );
 

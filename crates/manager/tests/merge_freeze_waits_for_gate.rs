@@ -28,7 +28,7 @@ async fn put(ps: &RpcClient, key: &[u8]) -> Result<u8, String> {
         key: key.to_vec(),
         expires_at: 0,
         region_epoch: 0,
-        inode_hint: 0,
+        lease_name: Vec::new(),
         lease_epoch: 0,
         evict_rank: 0,
     };

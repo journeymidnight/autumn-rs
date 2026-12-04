@@ -77,18 +77,20 @@ These take `&mut FsState` and return plain data (`InodeMeta`, `DirentValue`,
 `dt_to_filetype`); `dispatch.rs` + `ops.rs` are the FUSE-protocol glue and stay
 fuse-only.
 
-### 2.3 Lease library (`crates/client/src/mgr_lease.rs`)
+### 2.3 Lease library (`crates/fs/src/ino_lease.rs` over `crates/client/src/lease.rs`)
 
-Framework-agnostic, `ClusterClient`-based:
+Framework-agnostic, `ClusterClient`-based; an inode's lease is named by its
+inode key and issued by the partition holding it:
 
-- `acquire(cluster, client: &DaemonClientId, ino, mode) -> AcquireResult`
-  (+ `acquire_force`, `acquire_with_preempt_wait`)
-- `release`, `heartbeat`, `poll_invalidations`, `apply_invalidation`,
-  `cache_is_stale`
-- `DaemonClientId::new_fuse(host)`; modes `LEASE_MODE_READ` / `LEASE_MODE_WRITE`
-- One writer per inode, fenced by `lease_epoch` (manager
-  `MgrInodeLeaseInfo.version`); the manager pushes `WriterClosed` /
-  `LeaseRevoked` for close-to-open coherence.
+- `acquire(client, holder: &LeaseHolder, ino, mode) -> AcquireResult`
+  (+ `acquire_with_value`, which also returns the inode, and `acquire_force`)
+- `release`; the per-session heartbeat and per-partition polls are in
+  `lease_tasks.rs`
+- `LeaseHolder::new(CLIENT_KIND_FUSE, host)`; modes `MODE_READ` /
+  `MODE_WRITE` / `MODE_STABLE` / `MODE_REPLACE` / `MODE_EXCLUSIVE`
+- One writer per inode, its writes stamped with `InoLease { ino, lease_epoch }`
+  (`WriteLease` naming the inode key); the issuing partition pushes
+  `WriterClosed` / `LeaseRevoked` for close-to-open coherence.
 
 Full protocol: `docs/fs_lease_design.md`.
 
@@ -185,14 +187,14 @@ no Python-side reimplementation to drift.
   holder makes the second caller fail with a conflict. The write lease is held
   across the whole write and heartbeated on a timer (`lease_tasks.rs`, 5 s) so
   multi-GB uploads keep it alive, then released on close/flush.
-- **Fencing.** Writes carry `WriteLease { inode_hint, lease_epoch }`; the PS
-  keeps a fence floor per inode, so a deposed writer's late RPCs are rejected
-  server-side. Client-side, the invalidation poll marks a revoked lease and
+- **Fencing.** Writes carry `WriteLease { name, lease_epoch }`; the partition
+  issuing the lease compares the epoch with the writer slot and the others ask
+  it, so a deposed writer's late RPCs are rejected server-side. Client-side, the invalidation poll marks a revoked lease and
   `write`/`flush`/`truncate` fast-fail on it. Anonymous writes
   (`WriteLease::ANON`, `lease_epoch = 0`) bypass the fence by design.
 - **Crash safety.** A process that dies mid-write stops heartbeating; the
-  manager expires the lease after its TTL and another front-end can take over —
-  the epoch fence is what makes that safe.
+  issuing partition expires the lease after its TTL and another front-end can
+  take over — the epoch check is what makes that safe.
 
 ---
 

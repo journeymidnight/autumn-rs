@@ -1,10 +1,9 @@
 //! A failed invalidation poll drops the mount's caches, but not a WRITE lease
 //! the mount still holds: dropping and releasing the slot handed the lease to
 //! the next mount that asked, and the writer's open fd failed every write from
-//! then on. Mount A reaches the manager through toxiproxy; the
-//! proxy is cut long enough for a poll to fail, then restored. Drives
-//! `dispatch::handle_request` on two `FsState`s, no kernel. Spawns
-//! `toxiproxy-server` from `$PATH`.
+//! then on. Mount A's poll fails when its partition server is killed (the
+//! poll's reply never comes); the server restarts with A's writer slot. Drives
+//! `dispatch::handle_request` on two `FsState`s, no kernel.
 
 mod support;
 
@@ -45,11 +44,9 @@ async fn try_write(state: &mut FsState, ino: u64, data: Vec<u8>) -> anyhow::Resu
 #[test]
 fn a_failed_poll_keeps_the_write_lease() {
     let _ = tracing_subscriber::fmt().with_env_filter("autumn_fs=warn").try_init();
-    let params = autumn_params::manager::ManagerParams::default();
-    params.inode_lease_ttl_secs.set(15);
     autumn_fs::params().lease_heartbeat_secs.set(3);
     let mgr_addr = pick_addr();
-    start_manager_with(mgr_addr, params);
+    start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
     let n2_dir = tempfile::tempdir().expect("n2");
     let (n1_addr, n2_addr) = (pick_addr(), pick_addr());
@@ -61,16 +58,12 @@ fn a_failed_poll_keeps_the_write_lease() {
         let (log, row, meta_stream) = create_three_streams(&mgr).await;
         upsert_partition(&mgr, 12801, log, row, meta_stream, b"", b"\xff\xff\xff\xff").await;
         let ps_addr = pick_addr();
-        start_partition_server(128, mgr_addr, ps_addr);
+        const PS_FLAGS: &[&str] = &["--lease-ttl-secs", "15", "--lease-grace-ms", "0"];
+        let mut ps = start_partition_server_killable_with(128, mgr_addr, ps_addr, PS_FLAGS);
         compio::time::sleep(Duration::from_millis(1500)).await;
         create_namespaces(mgr_addr, &["fs"]).await;
 
-        let (_toxi_guard, toxi_admin) = start_toxiproxy().await;
-        let toxi = ToxiproxyCli::new(toxi_admin);
-        let proxy_addr = pick_addr().to_string();
-        toxi.create("mgr", &proxy_addr, &mgr_addr.to_string()).expect("create proxy");
-
-        let mut a = FsState::new(&proxy_addr).await.expect("mount a");
+        let mut a = FsState::new(&mgr_addr.to_string()).await.expect("mount a");
         dispatch::spawn_lease_background_tasks(&a, None);
         let mut b = FsState::new(&mgr_addr.to_string()).await.expect("mount b");
         seed_file(&mut a, b"drained.bin", INO).await;
@@ -81,14 +74,16 @@ fn a_failed_poll_keeps_the_write_lease() {
         flush_inode(&mut a, INO, FlushReport::ToApplication).await.expect("a fsync");
         a.meta_invalidated.borrow_mut().clear();
 
-        // Cut A off the manager until its poll fails and the drain runs.
-        toxi.set_enabled("mgr", false).expect("cut");
+        // Kill A's partition server under its parked poll; the drain runs.
+        // The server restarts with A's writer slot.
+        compio::time::sleep(Duration::from_secs(2)).await;
+        ps.kill();
         let deadline = Instant::now() + Duration::from_secs(40);
         while !a.meta_invalidated.borrow().contains(&INO) {
             assert!(Instant::now() < deadline, "the poll never failed");
             compio::time::sleep(Duration::from_millis(100)).await;
         }
-        toxi.set_enabled("mgr", true).expect("restore");
+        let _ps = start_partition_server_killable_with(128, mgr_addr, ps_addr, PS_FLAGS);
 
         // Past the lease TTL, B asks for the lease: A still holds it.
         compio::time::sleep(Duration::from_secs(20)).await;

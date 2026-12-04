@@ -1,8 +1,7 @@
-//! Across a manager restart: lease versions keep rising (each leader reserves
-//! a fresh range), so a writer after the restart is not fenced by the epoch a
-//! writer before it left in the PS; and a mount that still caches an inode it
-//! has closed (the dentry keeps it) re-opens it with the current meta. Needs
-//! `etcd` on `PATH`.
+//! Across a manager restart, which leaves the leases alone (the partitions
+//! issue them): lease versions keep rising, a writer after the restart is not
+//! refused, and a mount that still caches an inode it has closed (the dentry
+//! keeps it) re-opens it with the current meta. Needs `etcd` on `PATH`.
 
 mod support;
 
@@ -167,10 +166,8 @@ fn a_reopened_inode_takes_the_current_meta_after_a_manager_restart() {
     });
 }
 
-/// The PS's per-inode fence floor is durable; the manager's lease versions
-/// must not start below it after a restart. A writes at a version pushed up
-/// by a few open/close cycles, the manager restarts, and B, the only writer,
-/// must be able to write and fsync.
+/// A writes at a version pushed up by a few open/close cycles, the manager
+/// restarts, and B, the only writer, must be able to write and fsync.
 #[test]
 fn a_writer_after_a_manager_restart_is_not_fenced_by_an_older_epoch() {
     let _ = tracing_subscriber::fmt().with_env_filter("autumn_fs=warn,autumn_fuse=info").try_init();

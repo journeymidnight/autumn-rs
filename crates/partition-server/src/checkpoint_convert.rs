@@ -55,13 +55,14 @@ pub struct TableLocationsV1 {
 }
 
 impl TableLocationsV1 {
+    /// The fence floors go: writes are checked against leases now, and the
+    /// lease table starts empty.
     fn into_current(self) -> TableLocations {
         TableLocations {
             locs: self.locs.into_iter().map(|l| SstLocation { extent_id: l.extent_id, offset: l.offset, len: l.len }).collect(),
             vp_extent_id: self.vp_extent_id,
             vp_offset: self.vp_offset,
             kind: self.kind,
-            fence_floors: self.fence_floors,
             leases: Default::default(),
         }
     }
@@ -72,7 +73,7 @@ impl TableLocationsV1 {
             vp_extent_id: t.vp_extent_id,
             vp_offset: t.vp_offset,
             kind: t.kind,
-            fence_floors: t.fence_floors.clone(),
+            fence_floors: Vec::new(),
         }
     }
 }
@@ -133,8 +134,7 @@ async fn read_records(sc: &StreamClient, meta_stream: u64) -> Result<Vec<(u64, F
 }
 
 fn same(a: &TableLocations, b: &TableLocations) -> bool {
-    (a.vp_extent_id, a.vp_offset, a.kind, &a.fence_floors, &a.leases)
-        == (b.vp_extent_id, b.vp_offset, b.kind, &b.fence_floors, &b.leases)
+    (a.vp_extent_id, a.vp_offset, a.kind, &a.leases) == (b.vp_extent_id, b.vp_offset, b.kind, &b.leases)
         && a.locs.iter().map(|l| (l.extent_id, l.offset, l.len)).eq(b.locs.iter().map(|l| (l.extent_id, l.offset, l.len)))
 }
 
@@ -363,7 +363,8 @@ mod tests {
         assert_eq!(rec::encode_payload(rec::ACK1, &rkyv_encode(&old)), bytes);
     }
 
-    /// 0.4.x's record converts field for field, with an empty lease table.
+    /// 0.4.x's record converts field for field, without its fence floors and
+    /// with an empty lease table.
     #[test]
     fn a_0_4_record_converts_field_for_field() {
         let old = TableLocationsV1 {
@@ -377,9 +378,9 @@ mod tests {
         let payload = rec::last_record_in(rec::ACK1, &bytes).unwrap().payload.unwrap();
         let new = decode_v1(payload).unwrap().into_current();
         assert_eq!(new.locs.iter().map(|l| (l.extent_id, l.offset, l.len)).collect::<Vec<_>>(), vec![(3, 4, 5)]);
-        assert_eq!((new.vp_extent_id, new.vp_offset, new.kind, new.fence_floors.clone()), (6, 7, CHECKPOINT_KIND_FREEZE, vec![(8, 9)]));
+        assert_eq!((new.vp_extent_id, new.vp_offset, new.kind), (6, 7, CHECKPOINT_KIND_FREEZE));
         assert_eq!(new.leases, Default::default());
-        assert_eq!(TableLocationsV1::of(&new), old);
+        assert_eq!(TableLocationsV1::of(&new), TableLocationsV1 { fence_floors: Vec::new(), ..old });
         // This release refuses it and names the tool.
         let e = rec::last_checkpoint(&bytes).unwrap_err();
         assert!(e.contains("autumn-convert checkpoint"), "{e}");
