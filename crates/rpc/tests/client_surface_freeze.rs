@@ -1252,6 +1252,32 @@ fn the_numbers_a_client_interprets_are_frozen() {
         ],
         [1, 2, 1, 2, 1, 2, 3, 4, 3, 4, 5],
         "lease kinds, modes and invalidation reasons"
+    );    // The partition servers' leases: what the SDK reads in each answer, and the
+    // holder kind that checkpoints keep as part of a writer's identity.
+    assert_eq!(
+        [
+            lease::MODE_READ,
+            lease::MODE_WRITE,
+            lease::MODE_STABLE,
+            lease::MODE_REPLACE,
+            lease::MODE_EXCLUSIVE,
+            lease::LEASE_OK,
+            lease::LEASE_CONFLICT,
+            lease::LEASE_REVOKE_PENDING,
+            lease::LEASE_NOT_FOUND,
+            lease::LEASE_INVALID,
+            lease::LEASE_UNAVAILABLE,
+            lease::EVENT_WRITER_CLOSED,
+            lease::EVENT_LEASE_REVOKED,
+            lease::EVENT_META_CHANGED,
+            lease::EVENT_WILL_REVOKE_IN,
+            lease::CLIENT_KIND_FUSE,
+            lease::CLIENT_KIND_S3,
+            lease::CLIENT_KIND_PYTHON,
+            lease::CLIENT_KIND_TOOL,
+        ],
+        [1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 1, 2, 3, 4],
+        "partition lease modes, item codes, events and holder kinds"
     );
 }
 

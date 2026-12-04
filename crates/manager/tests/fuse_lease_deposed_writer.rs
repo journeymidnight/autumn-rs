@@ -15,7 +15,7 @@ use autumn_fs::write::{flush_inode, FlushReport};
 use autumn_fs::{key, meta};
 use autumn_fuse::{bridge, dispatch};
 use autumn_rpc::client::RpcClient;
-use autumn_client::lease::{self, AcquireResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult};
 use support::*;
 const INO: u64 = 80;
 const O_RDONLY: i32 = 0;

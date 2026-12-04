@@ -686,3 +686,142 @@ async fn waiters_share_a_failed_connect() {
     assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1, "one dial for all eight");
     assert!(took < Duration::from_secs(1), "they failed together, not in turn: {took:?}");
 }
+
+/// A poll the PS took and never answered may have drained the inbox: it is an
+/// error, not sent again. One refused before anything drained (a stale epoch)
+/// is sent again after a refresh. Ablation: a lost poll treated like a
+/// refusal is sent again.
+#[compio::test]
+async fn a_lost_poll_is_an_error_and_a_refused_one_is_asked_again() {
+    use autumn_rpc::lease_rpc::{LeasePollReq, LeasePollResp, MSG_LEASE_POLL};
+    for refuse_first in [false, true] {
+        let calls = Rc::new(Cell::new(0));
+        let observed = calls.clone();
+        let peer = Peer::start_as(Service::PartitionServer, move |f| {
+            assert_eq!(f.msg_type, MSG_LEASE_POLL);
+            observed.set(observed.get() + 1);
+            match (refuse_first, observed.get()) {
+                (false, _) => Reply::Close,
+                (true, 1) => Reply::Frame(autumn_rpc::Frame::error(
+                    f.req_id,
+                    f.msg_type,
+                    RpcError::encode_status(StatusCode::FailedPrecondition, "stale epoch"),
+                )),
+                (true, _) => {
+                    let req: LeasePollReq = rkyv_decode(&f.payload).unwrap();
+                    assert_eq!(req.head.region_epoch, 2, "asked again with the refreshed epoch");
+                    Reply::Frame(autumn_rpc::Frame::response(
+                        f.req_id,
+                        f.msg_type,
+                        rkyv_encode(&LeasePollResp { code: 0, message: String::new(), events: vec![] }),
+                    ))
+                }
+            }
+        })
+        .await;
+        let ps_addr = peer.addr.clone();
+        let manager = Peer::start(move |f| {
+            Reply::Frame(autumn_rpc::Frame::response(
+                f.req_id,
+                f.msg_type,
+                rkyv_encode(&ClientRegionsResp {
+                    code: 0,
+                    message: String::new(),
+                    regions: vec![(1, region(2))],
+                    ps_details: vec![],
+                    part_addrs: vec![(1, ps_addr.clone())],
+                }),
+            ))
+        })
+        .await;
+        let client = client(manager.addr.clone());
+        client.mgr_client().await.unwrap();
+        client.regions.borrow_mut().push((1, region(1)));
+        client.part_addrs.borrow_mut().insert(1, peer.addr.clone());
+        let holder = crate::lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "t");
+        let polled = client.lease_poll(&holder, 1, Duration::from_millis(100)).await;
+        match refuse_first {
+            true => assert_eq!(polled.unwrap(), vec![]),
+            false => assert!(polled.is_err(), "{polled:?}"),
+        }
+        assert_eq!(calls.get(), if refuse_first { 2 } else { 1 }, "refuse_first={refuse_first}");
+    }
+}
+
+/// Lease names missing from the routing cache are routed by one refresh in
+/// the same round, with no backoff; a group whose reply was lost is sent
+/// again (each request is idempotent for its holder). Ablations: no in-round
+/// refresh waits a backoff first; a lost reply not resent is the item's error.
+#[compio::test]
+async fn lease_names_are_routed_from_an_empty_cache_and_a_lost_reply_is_resent() {
+    use autumn_rpc::lease_rpc::{AcquireResult, LeaseAcquireReq, LeaseAcquireResp, MSG_LEASE_ACQUIRE, MODE_READ};
+    for lose_first in [false, true] {
+        let calls = Rc::new(Cell::new(0));
+        let observed = calls.clone();
+        let peer = Peer::start_as(Service::PartitionServer, move |f| {
+            assert_eq!(f.msg_type, MSG_LEASE_ACQUIRE);
+            observed.set(observed.get() + 1);
+            if lose_first && observed.get() == 1 {
+                return Reply::Close;
+            }
+            let req: LeaseAcquireReq = rkyv_decode(&f.payload).unwrap();
+            let items = req
+                .items
+                .iter()
+                .map(|_| AcquireResult {
+                    code: 0,
+                    message: String::new(),
+                    version: 7,
+                    writer_present: false,
+                    ttl_ms: 30_000,
+                    eta_ms: 0,
+                    value: None,
+                })
+                .collect();
+            Reply::Frame(autumn_rpc::Frame::response(
+                f.req_id,
+                f.msg_type,
+                rkyv_encode(&LeaseAcquireResp { code: 0, message: String::new(), items }),
+            ))
+        })
+        .await;
+        let ps_addr = peer.addr.clone();
+        let refreshes = Rc::new(Cell::new(0));
+        let count = refreshes.clone();
+        let manager = Peer::start(move |f| {
+            count.set(count.get() + 1);
+            Reply::Frame(autumn_rpc::Frame::response(
+                f.req_id,
+                f.msg_type,
+                rkyv_encode(&ClientRegionsResp {
+                    code: 0,
+                    message: String::new(),
+                    regions: vec![(1, region(1))],
+                    ps_details: vec![],
+                    part_addrs: vec![(1, ps_addr.clone())],
+                }),
+            ))
+        })
+        .await;
+        let client = client(manager.addr.clone());
+        client.mgr_client().await.unwrap();
+        if lose_first {
+            client.regions.borrow_mut().push((1, region(1)));
+            client.part_addrs.borrow_mut().insert(1, peer.addr.clone());
+        }
+        let holder = crate::lease::LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "t");
+        let wants = [crate::lease::Want::new(b"k1".to_vec(), MODE_READ), crate::lease::Want::new(b"k2".to_vec(), MODE_READ)];
+        let t0 = std::time::Instant::now();
+        let got = client.lease_acquire(&holder, &wants).await;
+        for r in &got {
+            assert!(matches!(r, Ok(crate::lease::Grant::Granted { version: 7, .. })), "{r:?}");
+        }
+        match lose_first {
+            false => {
+                assert_eq!((calls.get(), refreshes.get()), (1, 1), "one refresh routes both names");
+                assert!(t0.elapsed() < Duration::from_millis(90), "routed after {:?}", t0.elapsed());
+            }
+            true => assert_eq!(calls.get(), 2, "the lost group is sent again"),
+        }
+    }
+}

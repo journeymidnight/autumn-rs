@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
 use autumn_client::ClusterClient;
 use autumn_rpc::client::RpcClient;
 use autumn_rpc::manager_rpc::{

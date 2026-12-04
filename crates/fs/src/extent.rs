@@ -695,7 +695,7 @@ pub async fn reclaim_now_or_later(state: &mut FsState, ino: u64) {
 /// open, or an S3 GET in progress, must not have the data pulled from under
 /// it. The removal is stamped with the EXCLUSIVE lease's epoch.
 pub async fn reclaim_unreachable(state: &mut FsState, ino: u64) -> Result<bool> {
-    use autumn_client::lease::{self, AcquireResult};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
     let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE)

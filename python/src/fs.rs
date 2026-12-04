@@ -2,7 +2,7 @@
 //!
 //! A SYNCHRONOUS, blocking façade over `autumn-fs`: meta/dir/extent/read/
 //! write ops on the shared inode layout (inode and dirent under `0x06`, extents
-//! under `0x03`), plus the reusable `autumn_client::lease` primitives. This is the
+//! under `0x03`), plus the reusable `autumn_client::mgr_lease` primitives. This is the
 //! SAME Rust code the `autumn-fuse` kernel mount runs on — the logic is NOT reimplemented
 //! in Python, so a file created through `Fs` is byte-identical through the mount
 //! (and vice versa), with no drift.
@@ -28,7 +28,7 @@
 
 use std::sync::Mutex;
 
-use autumn_client::lease::{self, AcquireResult, HeartbeatResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, HeartbeatResult};
 use autumn_fs::meta::{S_IFDIR, S_IFLNK, S_IFMT};
 use autumn_fs::schema::{DT_DIR, DT_LNK, DT_REG};
 use autumn_fs::state::{FsState, FuseLease};

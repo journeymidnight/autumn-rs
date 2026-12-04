@@ -95,6 +95,12 @@ pub const EVENT_META_CHANGED: u8 = 3;
 /// To a writer a forced acquire will depose; `version` carries the grace in ms.
 pub const EVENT_WILL_REVOKE_IN: u8 = 4;
 
+/// What kind of client a `ClientId` is; part of the holder's identity.
+pub const CLIENT_KIND_FUSE: u8 = 1;
+pub const CLIENT_KIND_S3: u8 = 2;
+pub const CLIENT_KIND_PYTHON: u8 = 3;
+pub const CLIENT_KIND_TOOL: u8 = 4;
+
 /// Who holds a lease: a client process. `host` is for diagnostics only.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct ClientId {

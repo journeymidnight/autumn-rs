@@ -3,7 +3,7 @@
 
 use anyhow::{anyhow, Result};
 
-use autumn_client::lease;
+use autumn_client::mgr_lease as lease;
 use autumn_rpc::manager_rpc::{LEASE_MODE_READ, LEASE_MODE_WRITE};
 
 use crate::attr::inode_to_attr;

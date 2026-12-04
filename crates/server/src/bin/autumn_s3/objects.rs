@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use bytes::Bytes;
-use autumn_client::lease::{self, AcquireResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult};
 use autumn_client::ClusterClient;
 use autumn_fs::dir::DirChild;
 use autumn_fs::read::{self, ReadPlan};

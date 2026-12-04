@@ -16,7 +16,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use autumn_fs::state::FsState;
-use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
 use autumn_fs::{dir, meta};
 use autumn_rpc::client::RpcClient;
 use autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE;

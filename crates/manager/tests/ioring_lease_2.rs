@@ -1,5 +1,5 @@
 //! Daemon-side client surface end-to-end. Drives
-//! the `autumn_client::lease` helpers (used inside the daemon's
+//! the `autumn_client::mgr_lease` helpers (used inside the daemon's
 //! Open/Close arms) against an in-process AutumnManager + the real
 //! `ClusterClient::mgr_call_retry` transport.
 //!
@@ -29,7 +29,7 @@ use autumn_rpc::manager_rpc::{
     MgrClientId, LEASE_CLIENT_KIND_IORING, LEASE_MODE_WRITE,
 };
 
-use autumn_client::lease::{self, AcquireResult, DaemonClientId, HeartbeatResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId, HeartbeatResult};
 
 fn pick_addr() -> SocketAddr {
     autumn_test_ports::addr()

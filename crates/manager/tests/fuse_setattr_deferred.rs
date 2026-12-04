@@ -9,7 +9,7 @@ mod support;
 
 use std::time::{Duration, SystemTime};
 
-use autumn_client::lease::{self, AcquireResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult};
 use autumn_client::ClusterClient;
 use autumn_fs::schema::{self, ROOT_INO};
 use autumn_fs::state::FsState;

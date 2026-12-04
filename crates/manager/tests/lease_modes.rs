@@ -10,7 +10,7 @@ mod support;
 
 use std::net::SocketAddr;
 
-use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
 use autumn_client::ClusterClient;
 use autumn_manager::AutumnManager;
 use autumn_rpc::manager_rpc::{

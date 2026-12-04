@@ -643,7 +643,7 @@ pub async fn needs_transient_write(state: &mut FsState, ino: u64) -> Result<bool
 /// clipped from a stale copy would, once published, have the reclaim delete
 /// that session's objects. The caller reads it again under the lease.
 pub async fn hold_transient_write(state: &mut FsState, ino: u64) -> Result<()> {
-    use autumn_client::lease::{self, AcquireResult};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
     let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
@@ -673,7 +673,7 @@ pub async fn hold_transient_write(state: &mut FsState, ino: u64) -> Result<()> {
 /// sweep.
 pub async fn drop_transient_write(state: &mut FsState, ino: u64) {
     state.held_leases.borrow_mut().remove(&ino);
-    if let Err(e) = autumn_client::lease::release(&state.client, &state.client_id, ino).await {
+    if let Err(e) = autumn_client::mgr_lease::release(&state.client, &state.client_id, ino).await {
         tracing::warn!(ino, error = %e, "releasing a transient write lease failed; TTL revoke is the backstop");
     }
     if state.segment_garbage.contains(&ino) {
@@ -764,7 +764,7 @@ pub async fn reclaim_live(state: &mut FsState, ino: u64) -> Result<bool> {
     // lets go, after which a remembered entry would skip this session's next
     // mark.
     state.segment_garbage.remove(&ino);
-    use autumn_client::lease::{self, AcquireResult};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult};
     let cluster = state.client.clone();
     let id = state.client_id.clone();
     let epoch = match lease::acquire(&cluster, &id, ino, autumn_rpc::manager_rpc::LEASE_MODE_EXCLUSIVE)

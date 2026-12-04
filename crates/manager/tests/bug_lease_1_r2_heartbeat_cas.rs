@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use std::sync::atomic::Ordering;
 
-use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
 use autumn_client::ClusterClient;
 use autumn_manager::{AutumnManager, HEARTBEAT_REFRESH_TEST_HOLD};
 use autumn_rpc::client::RpcClient;

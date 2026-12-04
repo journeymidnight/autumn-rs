@@ -1574,7 +1574,7 @@ every other binary.
 `AcquireLeaseReq.mode` gains `LEASE_MODE_STABLE` (3), `LEASE_MODE_REPLACE` (4)
 and `LEASE_MODE_EXCLUSIVE` (5); no struct changed, but what an existing field
 may carry did, so it is a bump. `WIRE_VERSION_WITH_LEASE_MODES` = 48 gates them
-in the SDK (`lease::acquire`), since a wire-47 manager answers them with
+in the SDK (`mgr_lease::acquire`), since a wire-47 manager answers them with
 CODE_INVALID_ARGUMENT. Semantics live in `crates/manager/CLAUDE.md`.
 
 ## Recovery attempt protocol (wire 46)

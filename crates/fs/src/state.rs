@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anyhow::{anyhow, Context, Result};
 
-use autumn_client::lease::{DaemonClientId, InvalidationMap};
+use autumn_client::mgr_lease::{DaemonClientId, InvalidationMap};
 use autumn_client::ClusterClient;
 
 use crate::schema::{InodeState, ROOT_INO};

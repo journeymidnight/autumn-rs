@@ -45,7 +45,7 @@ async fn boot_cluster(mgr_addr: std::net::SocketAddr, n1: std::net::SocketAddr, 
 
 /// Take the WRITE lease a FUSE open would, and record it as held.
 async fn hold_write(st: &mut FsState, ino: u64) -> u64 {
-    use autumn_client::lease::{self, AcquireResult};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult};
     let epoch = match lease::acquire(&st.client, &st.client_id, ino, autumn_rpc::manager_rpc::LEASE_MODE_WRITE)
         .await
         .unwrap()
@@ -69,7 +69,7 @@ async fn hold_write(st: &mut FsState, ino: u64) -> u64 {
 /// Drop the lease `hold_write` took, as the last close would.
 async fn drop_write(st: &mut FsState, ino: u64) {
     st.held_leases.borrow_mut().remove(&ino);
-    autumn_client::lease::release(&st.client, &st.client_id, ino).await.unwrap();
+    autumn_client::mgr_lease::release(&st.client, &st.client_id, ino).await.unwrap();
 }
 
 async fn write_at(st: &mut FsState, ino: u64, off: usize, data: &[u8], model: &mut Vec<u8>) {
@@ -178,11 +178,11 @@ fn segmented_files_splice_read_page_and_reclaim() {
         assert!(st.kv_get_opt(&first).await.unwrap().is_some(), "garbage waits while the writer holds the file");
         assert!(st.kv_get_opt(&key::segment_garbage_key(ino)).await.unwrap().is_some(), "marked");
         // Another client holding the file keeps the sweep off it too.
-        let other = autumn_client::lease::DaemonClientId::new("reader");
+        let other = autumn_client::mgr_lease::DaemonClientId::new("reader");
         drop_write(&mut st, ino).await;
-        autumn_client::lease::acquire(&st.client, &other, ino, autumn_rpc::manager_rpc::LEASE_MODE_READ).await.unwrap();
+        autumn_client::mgr_lease::acquire(&st.client, &other, ino, autumn_rpc::manager_rpc::LEASE_MODE_READ).await.unwrap();
         assert_eq!(segment::sweep_garbage(&mut st).await.unwrap(), 0);
-        autumn_client::lease::release(&st.client, &other, ino).await.unwrap();
+        autumn_client::mgr_lease::release(&st.client, &other, ino).await.unwrap();
         // Last holder gone: the sweep reclaims against the map in KV.
         assert_eq!(segment::sweep_garbage(&mut st).await.unwrap(), 1);
         assert_eq!(st.kv_get_opt(&key::segment_garbage_key(ino)).await.unwrap(), None, "unmarked");
@@ -210,7 +210,7 @@ fn segmented_files_splice_read_page_and_reclaim() {
 /// reclaims every data object, the inode and the tombstone.
 #[test]
 fn reclaim_waits_for_other_holders() {
-    use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
     let mgr_addr = pick_addr();
     start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");
@@ -314,7 +314,7 @@ fn unlinked_while_open_here_is_reclaimed_at_last_close() {
 /// published is still found.
 #[test]
 fn a_path_truncate_takes_its_own_lease() {
-    use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+    use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
     let mgr_addr = pick_addr();
     start_manager(mgr_addr);
     let n1_dir = tempfile::tempdir().expect("n1");

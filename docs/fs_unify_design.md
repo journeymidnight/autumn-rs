@@ -77,7 +77,7 @@ These take `&mut FsState` and return plain data (`InodeMeta`, `DirentValue`,
 `dt_to_filetype`); `dispatch.rs` + `ops.rs` are the FUSE-protocol glue and stay
 fuse-only.
 
-### 2.3 Lease library (`crates/client/src/lease.rs`)
+### 2.3 Lease library (`crates/client/src/mgr_lease.rs`)
 
 Framework-agnostic, `ClusterClient`-based:
 
@@ -109,7 +109,7 @@ Full protocol: `docs/fs_lease_design.md`.
    │   SHARED FS CORE  (`core` feature — no fuser)                          │
    │   namespace: alloc_inode (manager grant) · lookup/readdir/mkdir/…      │
    │   data: write_region · read · truncate · extents_snapshot · geom       │
-   │   lease: autumn_client::lease + lease_tasks (heartbeat/poll/evict)     │
+   │   lease: autumn_client::mgr_lease + lease_tasks (heartbeat/poll/evict) │
    │   returns plain InodeMeta/DirentValue (NO fuser types)                 │
    └───────────────────────────────┬───────────────────────────────────────┘
                                    │ ClusterClient (put/get/range, fenced put)

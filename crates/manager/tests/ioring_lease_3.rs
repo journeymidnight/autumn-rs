@@ -24,7 +24,7 @@ use autumn_rpc::manager_rpc::{
     LEASE_MODE_WRITE,
 };
 
-use autumn_client::lease::{self, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, DaemonClientId};
 
 fn pick_addr() -> SocketAddr {
     autumn_test_ports::addr()

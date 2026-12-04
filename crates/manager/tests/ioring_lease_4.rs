@@ -34,8 +34,8 @@ use autumn_rpc::manager_rpc::{
     LEASE_MODE_READ, LEASE_MODE_WRITE,
 };
 
-use autumn_client::lease::{
-    self, apply_invalidation, DaemonClientId, InvalidationMap,
+use autumn_client::mgr_lease::{
+    self as lease, apply_invalidation, DaemonClientId, InvalidationMap,
 };
 
 fn pick_addr() -> SocketAddr {

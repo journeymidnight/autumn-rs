@@ -9,7 +9,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use autumn_client::lease;
+use autumn_client::mgr_lease as lease;
 use autumn_client::{AutumnError, ClusterClient, WriteLease, WriteOptions};
 use autumn_rpc::manager_rpc::LEASE_MODE_WRITE;
 use autumn_fs::schema::{self, ROOT_INO};

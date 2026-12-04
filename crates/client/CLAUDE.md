@@ -505,6 +505,73 @@ has not loaded its authz config yet answers `Unavailable`, which falls back as
 before. Test: `connection_tests::en_credential_refusal_is_returned_without_fallback`
 (replicated and EC descriptors).
 
+## Leases issued by partition servers (`lease.rs`)
+
+`lease_acquire` / `lease_acquire_waiting` / `lease_release` /
+`lease_heartbeat` / `lease_poll` speak `autumn_rpc::lease_rpc` to the
+partition a lease name falls in. A `LeaseHolder` is this process as a holder:
+the partition keys holdings and inboxes by its kind and random uuid; `host` is
+diagnostic. Names are relative to the binding and bound like keys (a scoped
+client's leases live in its scope; the PS's authz judges them as keys, and
+Layer A an acquire's names); events come back with the names stripped.
+
+- **Grouping** (`lease_grouped`): names grouped by the routing cache (a miss
+  on the first round refreshes it once, with no backoff; later rounds follow
+  `refresh_and_backoff`), one request per partition, all at once on the
+  urgent lane, each item answered at its own index. A group's frame-level
+  failure that a refresh can cure (`reroute`: stale epoch or a name outside
+  the partition, partition not there, connection, routing) sends its names
+  around again through `refresh_and_backoff` (`MAX_PS_REFRESHES`, stops at a
+  wire refusal); any other is each item's answer (permission, namespace,
+  invalid argument, server error and wire refusal keep their class, the rest
+  are connection errors). A lost
+  reply is sent again too, which is safe because every request is idempotent
+  for one holder: asking for a mode held renews it at the same version,
+  releasing what is not held does nothing.
+- **Ask again** only where the partition said to, each item when its own wait
+  is due (`ask_until` / `next_ask`, never past the budget):
+  `lease_acquire_waiting` for `RevokePending` (the eta) and `Unavailable`
+  (100 ms), `lease_release` for a release answered unavailable (the partition
+  frozen for a split or merge, the name moved meanwhile, or the record not
+  committed; any other code is the item's error). The budget counts from before the first call and bounds
+  asking again, not how long a call takes. An acquire that ends in an error,
+  or in `Unavailable` (a `with_value` read can fail after the grant), may hold
+  the lease: release it or let it lapse. An unknown item code is
+  `Grant::Invalid`, never "ask again".
+- **Polls** are per partition, with a call timeout of the wait plus 5 s (not
+  the first-attempt timeout, 5 s by default, which a 10 s wait outlasts). The
+  server drains the inbox only after its head checks, so a refusal a refresh
+  can cure (or a connect that failed) lost nothing and is sent again after
+  one; a poll the server took and never answered is an error: events may have
+  been lost. A non-OK response code is an error too.
+  An inbox lives in the partition's memory: a reopen (restart, move, merge;
+  a split's new right half starts empty, the left keeps its inboxes) loses it
+  with the reader registrations, and the poll after it answers as usual. The
+  holder's next heartbeat tells it (`held` false for what it read); until
+  then a writer closing elsewhere is not pushed, the window the design
+  accepts. A caller should group its holdings by partition anew each round,
+  so names a split moved are polled where they are now.
+
+`mgr_lease.rs` is the manager's inode lease API, still what the fs layer uses
+until it moves to these.
+
+Tests: `crates/manager/tests/client_ps_leases.rs` (binding and relative
+events, a conflict and a reader in one call, `with_value`; a split's moved
+names regrouped with each answer at its index, a poll with a stale epoch
+asked again; a forced take-over waited out beside a conflict, a release and
+an acquire during a freeze asked again, an unknown namespace refused at once;
+a poll longer than the first-attempt timeout),
+`connection_tests::a_lost_poll_is_an_error_and_a_refused_one_is_asked_again`
+and `lease_names_are_routed_from_an_empty_cache_and_a_lost_reply_is_resent`
+(a fake PS), and `lease::tests` (`next_ask` with under 1 ms left, each item
+asked when its own wait is due, the budget ending, an unknown code).
+Ablations red, each on its own assertion: no waiting, no release ask again,
+everything rerouted, polls not rerouted, a lost poll sent again, the poll on
+the first-attempt timeout, answers placed by position in the group,
+`clamp(1 ms, left)`, the ask-again answer written by position in the subset,
+every waiting item asked each round, the budget counted from entry, no
+in-round refresh, a lost group reply not resent.
+
 ## Error types
 
 - `AutumnError::NotFound` — key not found.

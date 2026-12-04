@@ -12,10 +12,11 @@ use autumn_rpc::partition_rpc::{self, *};
 use autumn_rpc::{RpcError, StatusCode};
 use bytes::Bytes;
 
-/// Inode-lease client helpers. Used by autumn-fuse
-/// `open`/`release` callbacks. (Originated for the io_uring daemon,
-/// which has since been removed; autumn-fuse is now the sole caller.)
+/// Leases issued by partition servers, named like keys.
 pub mod lease;
+/// The manager's inode leases, which the fs layer uses until it moves to
+/// `lease`.
+pub mod mgr_lease;
 
 // ── Re-exports for SDK consumers ────────────────────────────────────────────
 

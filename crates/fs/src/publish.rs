@@ -24,7 +24,7 @@ use autumn_client::WriteOptions;
 use anyhow::{anyhow, Result};
 use bytes::BytesMut;
 
-use autumn_client::lease::{self, AcquireResult};
+use autumn_client::mgr_lease::{self as lease, AcquireResult};
 use autumn_client::{ClusterClient, WriteLease};
 use autumn_rpc::manager_rpc::{LEASE_MODE_REPLACE, LEASE_MODE_WRITE};
 

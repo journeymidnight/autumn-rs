@@ -648,8 +648,9 @@ client `get_many_into` (per-key `MSG_GET` into caller-owned dests, fan-out via
 A partition issues the leases whose names fall in its range (`lease_rpc.rs`:
 `MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`), and answers other
 partitions about them (`MSG_LEASE_VALIDATE` / `INVALIDATE` /
-`INVALIDATE_RANGE`, below). No client uses them yet, and writes are not yet
-checked against them (the fence floors still are).
+`INVALIDATE_RANGE`, below). The client SDK speaks them
+(`autumn_client::lease`), but no frontend uses them yet, and writes are not
+yet checked against them (the fence floors still are).
 
 - `registry.rs` is the table, pure: modes READ, WRITE, STABLE, REPLACE,
   EXCLUSIVE and the conflict table `CONFLICTS[requested][held]`; only WRITE

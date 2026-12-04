@@ -40,7 +40,7 @@ pub type InodeInvalidator = std::rc::Rc<dyn Fn(u64)>;
 /// Dropped, the flush would go out anonymous over whoever holds the lease now.
 pub fn lease_not_held(
     held: &std::cell::RefCell<std::collections::HashMap<u64, crate::state::FuseLease>>,
-    invalidations: &std::cell::RefCell<autumn_client::lease::InvalidationMap>,
+    invalidations: &std::cell::RefCell<autumn_client::mgr_lease::InvalidationMap>,
     meta_invalidated: &std::cell::RefCell<std::collections::HashSet<u64>>,
     invalidator: Option<&InodeInvalidator>,
     ino: u64,
@@ -70,7 +70,7 @@ pub fn lease_not_held(
 /// that asked and failed the writer's open fd. Returns the dropped inos.
 pub fn drop_after_lost_poll(
     held: &std::cell::RefCell<std::collections::HashMap<u64, crate::state::FuseLease>>,
-    invalidations: &std::cell::RefCell<autumn_client::lease::InvalidationMap>,
+    invalidations: &std::cell::RefCell<autumn_client::mgr_lease::InvalidationMap>,
     meta_invalidated: &std::cell::RefCell<std::collections::HashSet<u64>>,
     invalidator: Option<&InodeInvalidator>,
 ) -> Vec<u64> {
@@ -177,8 +177,8 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
                 continue;
             }
             for ino in inos {
-                match autumn_client::lease::heartbeat(&cluster_h, &id_h, ino).await {
-                    Ok(autumn_client::lease::HeartbeatResult::Renewed(info)) => {
+                match autumn_client::mgr_lease::heartbeat(&cluster_h, &id_h, ino).await {
+                    Ok(autumn_client::mgr_lease::HeartbeatResult::Renewed(info)) => {
                         // A write slot's epoch comes only from its grant: a
                         // held writer's version never moves, and a writer the
                         // manager deposed but still lists as a reader is
@@ -189,7 +189,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
                             }
                         }
                     }
-                    Ok(autumn_client::lease::HeartbeatResult::NotHeld) => {
+                    Ok(autumn_client::mgr_lease::HeartbeatResult::NotHeld) => {
                         lease_not_held(&held_h, &inv_h, &stale_h, invalidator_h.as_ref(), ino);
                     }
                     Err(e) => {
@@ -209,11 +209,11 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
     let invalidator_p = invalidator;
     compio::runtime::spawn(async move {
         loop {
-            match autumn_client::lease::poll_invalidations(&cluster_p, &id_p).await {
+            match autumn_client::mgr_lease::poll_invalidations(&cluster_p, &id_p).await {
                 Ok(events) => {
                     let wholesale = {
                         let mut inv = inv_p.borrow_mut();
-                        autumn_client::lease::apply_invalidation(&events, &mut inv)
+                        autumn_client::mgr_lease::apply_invalidation(&events, &mut inv)
                     };
                     for ev in &events {
                         tracing::info!(
@@ -238,7 +238,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
                     };
                     for ino in &evicted_inos {
                         if let Err(e) =
-                            autumn_client::lease::release(&cluster_p, &id_p, *ino).await
+                            autumn_client::mgr_lease::release(&cluster_p, &id_p, *ino).await
                         {
                             tracing::warn!(
                                 ino = *ino,
@@ -255,7 +255,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
                             drop_after_lost_poll(&held_p, &inv_p, &stale_p, invalidator_p.as_ref());
                         for ino in dropped {
                             if let Err(e) =
-                                autumn_client::lease::release(&cluster_p, &id_p, ino).await
+                                autumn_client::mgr_lease::release(&cluster_p, &id_p, ino).await
                             {
                                 tracing::warn!(ino, error = %e, "best-effort release after overflow");
                             }
@@ -270,7 +270,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
                     let dropped =
                         drop_after_lost_poll(&held_p, &inv_p, &stale_p, invalidator_p.as_ref());
                     for ino in dropped {
-                        if let Err(e) = autumn_client::lease::release(&cluster_p, &id_p, ino).await {
+                        if let Err(e) = autumn_client::mgr_lease::release(&cluster_p, &id_p, ino).await {
                             tracing::warn!(ino, error = %e, "best-effort release after a failed poll");
                         }
                     }

@@ -2,7 +2,7 @@
 
 **Code**: `crates/manager/src/inode_lease.rs` (lease registry, TTL revoke) ·
 `crates/manager/src/rpc_handlers.rs` (4 handlers + long-poll) ·
-`crates/client/src/lease.rs` (SDK) ·
+`crates/client/src/mgr_lease.rs` (SDK) ·
 `crates/fs/src/lease_tasks.rs` (per-session heartbeat / poll / eviction) ·
 `crates/partition-server/src/lib.rs` (`FenceFloors`, PS-side write fencing)
 

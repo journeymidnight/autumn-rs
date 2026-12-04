@@ -14,7 +14,7 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use autumn_client::lease::{self, AcquireResult, DaemonClientId};
+use autumn_client::mgr_lease::{self as lease, AcquireResult, DaemonClientId};
 use autumn_client::ClusterClient;
 use autumn_manager::{
     DIAGNOSE_FENCE_TEST_HOLD, FENCED_TXN_TEST_HOLD_ARMED, FENCED_TXN_TEST_HOLD_PREFIX, FENCED_TXN_TEST_PARKED,
