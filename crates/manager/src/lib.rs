@@ -8,9 +8,7 @@ mod extent_scrub;
 mod extent_delete;
 pub mod extent_inflight;
 mod extent_layout;
-mod fs_alloc;
 mod inflight_commit;
-pub mod inode_lease;
 pub mod node_state;
 mod node_class;
 mod extent_arbiter;
@@ -150,16 +148,6 @@ pub const DECOMMISSIONED_PREFIX: &str = "decommissioned/";
 /// by `MSG_GET_CLUSTER_ID` so `autumn-op format` can stamp each
 /// formatted disk and `autumn-extent-node` can verify on startup.
 pub const CLUSTER_ID_KEY: &str = "autumn-rs/cluster_id";
-
-/// Writer-lease etcd prefix. One key per inode that
-/// currently has a writer (reader leases are NOT persisted — they're
-/// ephemeral, and a manager failover invalidates every reader's cache
-/// per plan §6.4).
-pub const INODE_LEASES_PREFIX: &str = "inode_leases/";
-/// Upper bound (exclusive, BE u64) of every lease version handed out so far.
-pub(crate) const LEASE_VERSION_KEY: &str = "autumn-rs/fs/lease_version_floor";
-/// Versions one leader term may hand out (`reserve_lease_versions`).
-const LEASE_VERSION_TERM: u64 = 1 << 40;
 
 /// etcd prefix for the KDC principal account DB
 /// (`principal/<name>` → `persist::PrincipalAccountRecord`). Replayed on leader
@@ -680,20 +668,6 @@ impl EtcdMirror {
     /// path: conflicting ops proceed concurrently and only a genuine conflict
     /// retries (the per-stream-lock attempt blocked alloc behind slow GC/split
     /// under kill and lost writes).
-    /// Refresh a writer's lease record for its heartbeat. The caller holds
-    /// the inode's turn and has seen the writer still hold it; `was` is what
-    /// the key holds. `Ok(false)`: it holds something else (a deletion
-    /// behind the manager) — skip; memory stays authoritative.
-    async fn refresh_writer_record(
-        &self,
-        key: &str,
-        value: &[u8],
-        was: Option<Vec<u8>>,
-    ) -> Result<bool, AppError> {
-        let ops = vec![autumn_etcd::Op::put(key.as_bytes(), value)];
-        self.txn_fenced(vec![AutumnManager::compare_was(key, was)], ops, vec![]).await
-    }
-
     async fn put_delete_txn_cas(
         &self,
         puts: Vec<(String, Vec<u8>)>,
@@ -1037,17 +1011,6 @@ pub struct AutumnManager {
     /// the entry moves to this queue).
     pub(crate) failed_deletes:
         Rc<RefCell<HashMap<u64, crate::extent_delete::MgrExtentDeleteRetry>>>,
-    /// Etcd-less (memory-only) shadow of the fuse-fs inode-allocator counter.
-    /// In etcd-backed mode the AUTHORITATIVE counter lives at
-    /// `fs_alloc::FS_NEXT_INODE_KEY` and every grant is a leader-fenced CAS txn
-    /// (this is unused there); memory-only mode (tests/dev) allocates straight
-    /// from here. NOT part of `alloc_ids` (note 5):
-    /// that counter numbers stream/extent/partition ENTITIES replayed from
-    /// etcd prefixes; inode numbers are fs-layer data with their own key.
-    pub(crate) fs_next_inode: Rc<Cell<u64>>,
-    /// Serializes this manager's inode grants (`fs_alloc::alloc_fs_inodes`),
-    /// so its own concurrent requests never race each other's CAS.
-    pub(crate) fs_alloc_turn: Rc<futures::lock::Mutex<()>>,
     runtime_started: Rc<Cell<bool>>,
     /// true once `serve()`'s listener is actually BOUND and
     /// accepting. The UCX listener bind can retry through a killed
@@ -1268,20 +1231,6 @@ pub struct AutumnManager {
     /// `Self::new()` so dev/test workflows still work end-to-end. Read
     /// by `handle_get_cluster_id`.
     pub(crate) cluster_id: Rc<RefCell<String>>,
-    /// Inode-level lease registry shared between the
-    /// AcquireLease / ReleaseLease / HeartbeatLease / PollInvalidations
-    /// handlers and the `inode_lease_revoke_loop` background task.
-    /// Writer leases are persisted under the `inode_leases/` etcd
-    /// prefix; reader leases live in memory only. See
-    /// `crates/manager/src/inode_lease.rs` and
-    /// `docs/fs_lease_design.md`.
-    pub(crate) inode_leases: crate::inode_lease::SharedRegistry,
-    /// Orders the lease operations that write `inode_leases/<ino>`.
-    pub(crate) inode_lease_turns: crate::inode_lease::InodeTurns,
-    /// The bytes each `inode_leases/<ino>` holds, as replayed or last
-    /// written: what the next write of it compares with. A record's
-    /// `expires_at` is derived from a clock, so it cannot be re-encoded.
-    pub(crate) inode_lease_records: Rc<RefCell<HashMap<u64, Vec<u8>>>>,
     /// the manager's Ed25519 signing keyring (KDC private
     /// material), loaded once from `--auth-signing-key-file`. `None` = authz
     /// disabled (opt-in; fuse/kvcache/dev unaffected). Set at startup only.
@@ -1376,8 +1325,6 @@ impl AutumnManager {
             topology_held: Rc::new(RefCell::new(HashSet::new())),
             delete_progress: Rc::new(RefCell::new(HashMap::new())),
             failed_deletes: Rc::new(RefCell::new(HashMap::new())),
-            fs_next_inode: Rc::new(Cell::new(0)),
-            fs_alloc_turn: Rc::new(futures::lock::Mutex::new(())),
             runtime_started: Rc::new(Cell::new(false)),
             serving: Rc::new(Cell::new(false)),
             ps_last_heartbeat: Rc::new(RefCell::new(HashMap::new())),
@@ -1426,14 +1373,6 @@ impl AutumnManager {
             cluster_id: Rc::new(RefCell::new(uuid::Uuid::new_v4().to_string())),
             // Empty registry; populated on
             // AcquireLease and on `replay_from_etcd`.
-            inode_leases: Rc::new(RefCell::new(
-                crate::inode_lease::LeaseRegistry::with_ttl_and_revoke_grace(
-                    Duration::from_secs(params.inode_lease_ttl_secs.get() as u64),
-                    Duration::from_millis(params.inode_revoke_grace_ms.get()),
-                ),
-            )),
-            inode_lease_turns: Default::default(),
-            inode_lease_records: Default::default(),
             // authz OFF unless the binary loads a signing-key file.
             authz_keyring: Rc::new(RefCell::new(None)),
             principal_accounts: Rc::new(RefCell::new(HashMap::new())),
@@ -1793,14 +1732,6 @@ impl AutumnManager {
             mgr.clone().extent_inflight_stale_sweep_loop()
         });
 
-        // TTL revoke pass — once per second, sweep
-        // expired writer leases (queues `LEASE_REVOKED` invalidations
-        // for readers; etcd-deletes the persisted record) and silently
-        // drops expired reader leases.
-        let mgr = self.clone();
-        Self::spawn_supervised("inode_lease_revoke", move || {
-            mgr.clone().inode_lease_revoke_loop()
-        });
     }
 
     /// every --policy-tick-secs, leader recomputes split/merge
@@ -3009,7 +2940,6 @@ impl AutumnManager {
         // leaves the keepalive loop past its deadline, and it steps down at
         // its first check.
         self.replay_from_etcd().await?;
-        self.reserve_lease_versions().await?;
         self.set_leader(true);
         self.displaced.set(false);
         self.leaderless_since.set(None);
@@ -3319,8 +3249,6 @@ impl AutumnManager {
         let decommissioned_raw = c.get_prefix(DECOMMISSIONED_PREFIX).await?;
         // cluster identity (single key, not a prefix).
         let cluster_id_kv = c.get(CLUSTER_ID_KEY.as_bytes()).await?;
-        // Persisted writer leases.
-        let inode_leases_raw = c.get_prefix(INODE_LEASES_PREFIX).await?;
         // persisted principal account DB.
         let principal_raw = c.get_prefix(PRINCIPAL_PREFIX).await?;
         // D2: persisted namespace registry.
@@ -3757,85 +3685,6 @@ impl AutumnManager {
             }
         }
 
-        // Install persisted writer leases. Reader leases are
-        // NOT persisted (plan §6.4 — reader subscribe-reconnect drops every
-        // cached version, so losing the reader set across failover is benign).
-        //
-        // FAIL-LOUD: an UNDECODABLE persisted
-        // writer lease MUST refuse leadership, never be silently skipped.
-        // A writer lease is the single-writer safety boundary for its inode.
-        // Skipping a malformed one leaves the new leader with no record of that
-        // writer (and no `last_version` high-water), so it would grant a SECOND
-        // writer for the same inode while the old writer's cache / dirty pages
-        // / writeback are still live → double-writer corruption (interleaved
-        // content, version regression, broken invalidation order). Unlike a
-        // legitimately-expired record (which `install_persisted_writer` clamps
-        // to a TTL and the revoke loop later deletes), a skipped malformed
-        // record has NO TTL backstop. So we fail-loud exactly like core
-        // metadata (`replay_decode_err`): refuse to lead rather than serve a
-        // state we cannot prove is single-writer. (extent_inflight / node_override
-        // get per-key quarantine instead, because they
-        // can be localized; a writer lease cannot, so global fail-loud is the
-        // only safe granularity until a per-inode unknown-writer quarantine
-        // exists.)
-        {
-            // Two-phase: parse + validate EVERY record into a temp Vec
-            // BEFORE touching the registry, so a fail-loud return leaves ZERO
-            // partial in-memory state. (Pre-this-fix the block used warn+continue
-            // and always completed; introducing a mid-loop `?` without two-phase
-            // would let an early valid record install while a later corrupt one
-            // aborts — a stale writer that a subsequent merge-replay never clears.)
-            let mut writers: Vec<autumn_rpc::manager_rpc::MgrInodeLeaseRecord> =
-                Vec::with_capacity(inode_leases_raw.kvs.len());
-            let mut records = HashMap::with_capacity(inode_leases_raw.kvs.len());
-            for kv in &inode_leases_raw.kvs {
-                let id = Self::parse_id_from_key(INODE_LEASES_PREFIX, &kv.key).map_err(|e| {
-                    Self::replay_decode_err(format!(
-                        "inode_leases key {}: {e}",
-                        String::from_utf8_lossy(&kv.key)
-                    ))
-                })?;
-                let rec: autumn_rpc::manager_rpc::MgrInodeLeaseRecord =
-                    autumn_rpc::manager_rpc::rkyv_decode(&kv.value).map_err(|e| {
-                        Self::replay_decode_err(format!("inode_leases/{id} payload: {e}"))
-                    })?;
-                // The registry installs by `rec.ino`, NOT the key's id:
-                // a key/payload inode mismatch would install the writer under the
-                // wrong inode, leaving the key's inode writer-less → second-writer
-                // hazard. A semantically-corrupt record is as unsafe as an
-                // undecodable one, so it is also fail-loud.
-                if rec.ino != id {
-                    return Err(Self::replay_decode_err(format!(
-                        "inode_leases/{id} payload ino mismatch: rec.ino={}",
-                        rec.ino
-                    )));
-                }
-                writers.push(rec);
-                records.insert(id, kv.value.clone());
-            }
-            // All records valid — now commit to the registry.
-            self.inode_leases.borrow_mut().replace_with_persisted(writers, Instant::now());
-            *self.inode_lease_records.borrow_mut() = records;
-        }
-
-        Ok(())
-    }
-
-    /// Reserve this term's lease versions before serving: every version any
-    /// leader handed out is below the value at `LEASE_VERSION_KEY`, so this
-    /// one starts at it and moves it up by `LEASE_VERSION_TERM`. The first
-    /// reservation starts at `LEASE_VERSION_TERM`, above the per-inode
-    /// versions from 1 that managers issued before the key existed.
-    async fn reserve_lease_versions(&self) -> Result<()> {
-        let Some(etcd) = &self.etcd else {
-            return Ok(());
-        };
-        let base = etcd
-            .alloc_counter_cas(LEASE_VERSION_KEY.as_bytes(), LEASE_VERSION_TERM, LEASE_VERSION_TERM)
-            .await
-            .map_err(|e| anyhow::anyhow!("reserve lease versions: {e}"))?;
-        self.inode_leases.borrow_mut().set_version_base(base);
-        tracing::info!(base, "lease versions reserved for this term");
         Ok(())
     }
 

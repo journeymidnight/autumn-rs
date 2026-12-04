@@ -219,9 +219,10 @@ big-endian u64, the next number never handed out; `meta::take_inodes`):
 ## 7. Known limits
 
 - **Preemption is victim-side only.** The mechanism exists end to end
-  (`lease::acquire_force` / `acquire_with_preempt_wait`; manager `WillRevokeIn`
-  grace → deferred-push force-revoke), and the victim side is wired: the poll
-  marks the lease revoked, writes fast-fail, the PS epoch fence backstops. The
+  (`ino_lease::acquire_force`; the issuing partition tells the writer
+  `WillRevokeIn` and deposes it after its grace), and the victim side is wired:
+  the poll marks the lease revoked, writes fast-fail, the partitions refuse its
+  epoch. The
   *preemptor* side is not: the fuse mount and `autumn.Fs` use non-force
   `acquire`, so a WRITE conflict fails immediately rather than
   bounded-wait-then-preempt. The target workload is single-writer (dataset prep

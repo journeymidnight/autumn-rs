@@ -2,8 +2,9 @@
 
 The central control-plane service. Metadata authority, leader-elected, etcd-backed.
 Owns: stream/extent metadata, partition split/merge/rebalance, recovery + EC
-dispatch, the auto-policy controller, authz/KDC, the namespace registry, inode
-leases, and the embedded web dashboard.
+dispatch, the auto-policy controller, authz/KDC, the namespace registry, and the
+embedded web dashboard. Inode leases and inode numbers are not the manager's:
+the partition servers issue leases, and the fs tree keeps its own counter.
 
 Single-threaded compio runtime (`Rc`/`RefCell`, `!Send`). etcd (via the compio-native
 `autumn-etcd` client) is optional: without it the manager runs memory-only (no
@@ -17,8 +18,7 @@ where they are used, so an override applies at the next read; the recovery limit
 re-reads its caps every dispatch tick (`reseed_recovery_limiter`). Startup-only
 parameters may be copied once at construction: `connect_timeout_ms` (the two
 `ConnPool`s), `etcd_request_timeout_ms` (`EtcdMirror`), `node_suspected_timeout_secs`
-(`NodeStateTracker`), `inode_lease_ttl_secs` / `inode_revoke_grace_ms`
-(`LeaseRegistry`), `op_ledger_cap`, and every policy threshold (`PolicyConfig::from_params`;
+(`NodeStateTracker`), `op_ledger_cap`, and every policy threshold (`PolicyConfig::from_params`;
 tests replace it whole with `set_policy_config`). Setting one of those through
 `params()` after construction changes nothing.
 
@@ -99,9 +99,8 @@ server-side; `autumn-op info --json --part P` prints an `open` flag per extent
 when an operator needs it.
 - **Identity/capacity**: get_cluster_id (`0x45`),
   cluster_df, get_cluster_overview.
-- **Inode leases** (`0x46`–`0x49`): acquire/release/heartbeat_lease,
-  poll_invalidations. **fs inode alloc**: alloc_inodes (`0x53`). No client
-  uses either any more (see their sections); both go together.
+- **Reserved**: `0x46`–`0x49` (the retired inode leases) and `0x53` (the
+  retired inode-number grant).
 - **Namespace/authz**: namespace_create (`0x57`), namespace_delete (`0x58`),
   namespace_list (`0x59`), namespace_set_presplit, principal_list (`0x5A`),
   get_authz_config.
@@ -145,7 +144,7 @@ pub struct AutumnManager {
     etcd: Option<EtcdMirror>,    // optional etcd persistence + leader fence
     conn_pool: Rc<ConnPool>,     // extent-node RPCs
     // + inflight ledger, recovery limiter, node_states, policy engine,
-    //   lease registry, namespaces, principal_accounts, authz keyring …
+    //   namespaces, principal_accounts, authz keyring …
 }
 ```
 
@@ -338,7 +337,7 @@ gone.
 
 Other persisted keys stay BARE and must not be wrapped: `opLog/`,
 `extent_inflight/`, `extentDeleteRetry/`, `node_override/`, `decommissioned/`,
-`inode_leases/`, `autoPolicy/*`, `extentLayout/`, `extentCorrupt/`,
+`autoPolicy/*`, `extentLayout/`, `extentCorrupt/`,
 `partitionLastOp/`, `psNodes/`, `ownerLocks/`, and the three `autumn-rs/*`
 singletons. Their types already live inside this crate; wrapping one without
 a conversion of its stored values would make the manager unable to read it.
@@ -381,18 +380,19 @@ All writes go through the leader-fenced `txn_fenced` (below). On promotion
 | `node_override/<id>` | `MgrNodeOverride` | Fenced / Maintenance |
 | `decommissioned/<uuid>` | tombstone | uuid-keyed, survives node delete |
 | `mgr_audit_log/<ts>_<seq>` | `persist::AuditRecord` | admin-op audit trail (90-day GC) |
-| `inode_leases/<ino>` | writer lease | reader leases are memory-only |
 | `namespace/<name>` | `persist::NamespaceRecord` | registry |
 | `runtimeConfig/<role.flag>` | `persist::RuntimeOverrideRecord` | operator runtime overrides |
 | `walDrop/<extent>/<offset>` | `persist::WalDropRecord` | a log record an operator gave up; dropped with its extent |
 | `principal/<name>` | `persist::PrincipalAccountRecord` | authz principal DB |
 | `autoPolicy/config`, `autoPolicy/cooldowns` | policy state | leader-owned |
 | `autumn-rs/cluster_id` | UUID | CAS-imprinted once |
-| `autumn-rs/fs/next_inode` | BE u64 | fs inode counter (one, global) |
-| `autumn-rs/fs/lease_version_floor` | BE u64 | every inode-lease version handed out is below it; each leader reserves 2^40 above it |
 
 `part_addrs` (client routing hints) is deliberately **in-memory only** — see the
 leaderless-routing note below.
+
+A 0.4.x cluster also left `inode_leases/<ino>`, `autumn-rs/fs/next_inode` and
+`autumn-rs/fs/lease_version_floor`. Nothing reads them; `autumn-convert fs-v7`
+reads the counter once, and docs/ops.md deletes all three after it.
 
 ## Admin auth & KDC
 
@@ -1682,13 +1682,13 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
   (`concurrent_presplit_recordings_keep_both_points`,
   `an_expiring_maintenance_does_not_remove_a_fence`; red without the lock /
   without lock and compare).
-- **Nodes, owner locks and inode leases compare too; a debug build checks it.**
+- **Nodes and owner locks compare too; a debug build checks it.**
   `nodes/<id>` compares with memory's record (absent for a new node, each new disk
   absent); `node_override/<id>` and `decommissioned/<id>` with memory's override and
   tombstone; a removed node's `disks/<id>` with memory's record. A disk's
   online state is not in the record (`offline_disks`, memory only), so the
-  recovery commit's compare of its target disk no longer depends on it. Owner locks and inode leases are in
-  their own bullets. In a debug build `fenced_txn` asserts every put and delete has
+  recovery commit's compare of its target disk no longer depends on it. Owner locks are in
+  their own bullet. In a debug build `fenced_txn` asserts every put and delete has
   a compare on its own key and that no delete is a range; leader election and
   presence write through the raw client, not `fenced_txn`.
 - **Keys a lock already serializes compare as well.** `extentRepair/<id>`,
@@ -1746,14 +1746,13 @@ covers each, red without its part of the fix, plus a wrong `ownerLocks/` key
 - **A fenced txn belongs to the term it started in.** "Ours at a newer revision"
   is also what the key looks like after this same process lost leadership and won
   it again, and re-sending under the new revision committed an old-term decision
-  after the new term's replay: a write-lease grant landed beside the grant made in
-  the new term, two writers. `fenced_txn` notes the leader lease (one per election,
+  after the new term's replay. `fenced_txn` notes the leader lease (one per election,
   `EtcdMirror::term`) when it starts and refuses (`NotLeader`) once it changed; an
-  attempt sent before cannot commit, the election rewrote the key. The acquire
-  handler skips its rollback across a term (it would overwrite the replayed
-  entry). `tests/fence_same_process_reelection.rs` (failpoint
-  `FENCED_TXN_TEST_HOLD_*` holds the grant's txn before it is sent; ablations: no
-  term check → W granted beside X, rollback across the term → X's grant cleared).
+  attempt sent before cannot commit, the election rewrote the key; the fence
+  diagnosis checks the term too. `tests/fence_same_process_reelection.rs`
+  (failpoint `FENCED_TXN_TEST_HOLD_*` holds a namespace create's txn before it is
+  sent, across a re-election; sent once, it must not land; red with neither term
+  check — either one alone stops it).
 - **A txn whose outcome is unknown is settled, never re-sent blind.** The etcd
   client does not re-send a txn that failed or timed out after it was handed to
   the connection (`autumn_etcd::UncertainOutcome`): the first copy may still
@@ -2646,122 +2645,6 @@ The numerator is statvfs capacity consumed; the denominator is distinct sealed e
 size plus committed open extent size. (Overview double-counts CoW-shared extents across siblings; df open tails are
 `refs=1` partition-private, so no CoW dedup — different views.)
 
-## Inode leases (fuse close-to-open coherence)
-
-No frontend uses these any more: the fs layer holds leases issued by the
-partition holding each inode key (partition-server CLAUDE.md, "Leases issued by
-this partition"), and writes are checked against those. What follows describes
-the registry still served here until it is removed.
-
-`inode_lease.rs::LeaseRegistry` — a JuiceFS-style inode-level lease served by the
-manager (same etcd backing as owner locks). Single writer XOR many
-readers per inode; a reader and the writer may coexist (reads through an open file stay
-legal). 4 RPCs (`0x46`–`0x49`). Clients are `MgrClientId {kind, uuid, host}` — identity
-is `(kind, uuid)`; `host` is diagnostic only.
-
-Invariants (enforced by code structure):
-- **L1** Manager is the single decision-maker — `acquire` returns `WriteConflict`
-  synchronously when another client holds the writer slot.
-- **L2** Writer release bumps `version` BEFORE pushing the invalidation (the reader
-  sees the new generation paired with the event).
-- **L3** Writer leases are PERSISTED (`inode_leases/<ino>`, leader-fenced); reader leases
-  are memory-only. Failover rehydrates writers (`install_persisted_writer`, clamping the
-  deadline to the TTL against clock skew); reader-set loss is benign (daemons invalidate
-  everything on subscribe reconnect).
-  Every write of a record compares with `inode_lease_records`, the bytes the key
-  holds as replayed or last written (a record's `expires_at` comes from a clock, so it
-  cannot be re-encoded). A writer heartbeat refreshes its record under the inode's
-  turn, after looking again whether the client still holds the inode for WRITE: a
-  release, a force-preempt or a REPLACE holder landing between the renewal and the
-  write must stand (`tests/bug_lease_1_r2_heartbeat_cas.rs`).
-  Every grant of the writer slot (WRITE, REPLACE, EXCLUSIVE), a writer close and the
-  TTL sweep of one inode take turns (`InodeTurns`, per leader term and inode): a grant
-  changes memory before its etcd write, so without them a late grant or sweep delete
-  left etcd naming a holder memory did not have. The sweep re-plans under its turns; a
-  request whose wait spans a term change answers NOT_LEADER (the old term's txns cannot
-  commit, the new one may still be replaying). An expired writer's heartbeat answers
-  NotHeld rather than renewing it under the sweep. `tests/lease_grant_stale_txn.rs`
-  (failpoint `FENCED_TXN_TEST_HOLD_*`, which also holds deletes; each part ablated →
-  its test red).
-- **L4** `tick(now)` captures the reader set BEFORE evicting expired readers (order:
-  writer revoke → reader expiry → drop-empty-inode → push invalidations) so a reader
-  expiring on the writer's TTL boundary still gets the push.
-- **L5** `inode_lease_revoke_loop` is `spawn_supervised` with only bounded awaits; etcd
-  failure logs WARN and retries next tick (in-memory revoke already fired).
-- **L6** `host` never affects identity.
-- **L11** `version` is monotonic across the inode entry's FULL lifetime, not just a live
-  entry: `last_version` shadow preserves the high-water mark across remove/re-create so a
-  re-acquire never re-hands `(ino, version)` a stale reader cache still holds. Across a
-  restart or failover too: before it serves, each leader reserves a range of 2^40 versions
-  (`reserve_lease_versions`: a fenced counter grant on `autumn-rs/fs/lease_version_floor`,
-  above every version handed out before) and starts every fresh inode at its bottom
-  (`set_version_base`); a replayed writer keeps its recorded epoch.
-  Replay replaces the registry with the persisted writers (`replace_with_persisted`): a
-  demoted leader keeps its registry and runs no expiry, and an entry from its earlier term
-  would otherwise resume below the new base. A re-promoted process therefore loses its
-  memory-only holders exactly as a failover does (see "What a manager failover loses"). Memory mode starts at 1 and so does not
-  survive a restart against a PS that keeps its state.
-- **L12** at most one parked waker per `ClientInbox` (`drain_or_park` replaces it; the
-  displaced sender drops → the prior long-poll resolves `Canceled` = "no events, retry").
-- **L13** `ClientInbox::push` fires the parked waker before returning (else a long-poll
-  waits up to `LONG_POLL_WAIT` = 10 s, breaking "writer close → reader sees bytes within
-  ~ms").
-
-**Lease modes beyond READ/WRITE (wire 48).** The S3 gateway needs three more,
-and the fuse mount and Python binding meet them as ordinary conflicts:
-
-| Mode | Used for | Refused while ANOTHER client holds |
-|---|---|---|
-| READ | an open read fd | EXCLUSIVE |
-| STABLE | an S3 GET pinning the content | WRITE, EXCLUSIVE |
-| WRITE | an in-place writer | WRITE, REPLACE, EXCLUSIVE, STABLE |
-| REPLACE | an S3 overwrite swapping the inode out of its name | WRITE, REPLACE, EXCLUSIVE |
-| EXCLUSIVE | reclaiming the inode's data | anything |
-
-A client never excludes itself. WRITE, REPLACE and EXCLUSIVE share the single
-writer slot (`InodeLeaseState.writer_kind`); only a plain WRITE may use the
-force-preempt path, only against another plain WRITE (a REPLACE or EXCLUSIVE
-holder is never deposed mid-swap or mid-reclaim —
-`force_write_never_deposes_replace_or_exclusive`), and a forced WRITE still
-yields to a stable reader. STABLE
-entries live beside `readers`, memory-only with the same TTL and heartbeat.
-A forced WRITE is refused outright (`HolderConflict`) while a stable reader
-exists, before any grace window opens.
-
-**What a manager failover loses, stated because the modes promise exclusion.**
-Only WRITE is persisted (`inode_leases/<ino>`); REPLACE and EXCLUSIVE are
-memory-only like readers. They last one name swap or one reclaim, and persisting
-them cost two etcd writes on every S3 overwrite and every unlink. A slot held as
-WRITE that its owner re-acquires as EXCLUSIVE keeps its WRITE record, so a
-replay brings it back as WRITE. After a failover an in-progress EXCLUSIVE is
-gone: a READ can be granted mid-reclaim. The reclaimer re-acquires EXCLUSIVE
-(same client, so every other holder is re-checked) between its delete phases,
-which narrows but does not close that window; it only matters for an
-UNREACHABLE inode, which a client can open only through a stale cached handle.
-A lost REPLACE lets an in-place writer open the old inode mid-swap; its writes
-land in an inode that is about to become unreachable. STABLE entries are
-memory-only and vanish on failover: a WRITE can then be granted while a GET is
-still streaming. The gateway treats a heartbeat `NotHeld` on a stable lease as
-"abort the response"; a GET shorter than one heartbeat interval cannot notice.
-Closing either gap needs the kind persisted or a post-failover write grace.
-
-Stable readers receive no invalidation pushes: the only foreign writer they can
-coexist with is REPLACE, which does not change their content. A same-client
-WRITE → EXCLUSIVE upgrade keeps the epoch, so a client must drain its own writes
-before reclaiming. Matrix: `mode_matrix_across_clients`; wire path:
-`crates/manager/tests/lease_modes.rs`.
-
-Consumer-side coherence rules (design rationale for the fuse consumer): a subscribe
-disconnect / overflow sentinel must invalidate EVERY cached inode and drop every READ
-lease (partial invalidation is a footgun); a WRITE lease is kept — the lost poll says
-nothing about it, the heartbeat still renews it and turns NotHeld into revoked
-(`crates/fs/CLAUDE.md`). A writer that read the file first stays in `readers`, so
-after a force revoke its heartbeat is renewed as a reader with the NEW writer's
-version: a client never takes a write slot's epoch from a heartbeat.
-
-A cache-stale Read must reload extents before serving or return EIO (never serve
-pre-close bytes). See `docs/fs_lease_design.md`.
-
 ## Namespace registry
 
 Etcd string-keyed registry `namespace/<name>` → `persist::NamespaceRecord {name, prefix,
@@ -2783,39 +2666,6 @@ overrides) because the manager has no KV data-plane client.
 `namespaces` = every registered prefix (the Layer-A data source the PS consumes).
 There is no protected-prefix list: with a signing key the PS gates every keyed op.
 `CODE_NAMESPACE_UNKNOWN = 10` is the Layer-A reject the PS returns.
-
-## fs inode allocation
-
-No client calls this any more: the fs tree takes inode numbers from its own
-counter (`[0x04]next_inode`, crates/fs/CLAUDE.md), raised to this one by
-`autumn-convert fs-v7`. It goes with the inode lease service.
-
-`fs_alloc.rs`, `MSG_ALLOC_INODES = 0x53` — the manager grants contiguous inode ranges
-`[base, base+count)` for the fuse fs (replacing a client-side non-CAS RMW that
-duplicated batches under concurrent allocators). Etcd mode: authoritative counter at
-`FS_NEXT_INODE_KEY` = `autumn-rs/fs/next_inode` (strict BE u64; malformed → refuse
-loudly). Every grant is a
-read → `txn_fenced` value-CAS loop (leader fence prepended, so a deposed leader's grant
-loses the txn — no double-grant across a transition); first-create uses the
-create_revision==0 pattern; no in-memory cache (failover needs no replay hook). Grants
-are **queued in the manager** (`fs_alloc_turn`, an async mutex held around the CAS loop):
-only the leader writes the counter, so without the queue the conflicts were the leader's
-own concurrent requests, and a burst of 64 allocators — eight 8-worker S3 gateways
-writing for the first time — exhausted the 16 CAS attempts
-(`fs_alloc_inodes::a_burst_of_allocators_is_all_granted`, red without the queue). The CAS
-remains for a deposed leader still writing. A grant is two etcd round trips (get, txn) per
-~1000 inodes, so the queue caps grants at roughly one per two etcd RTTs (not measured).
-During an etcd outage queued grants fail one after another rather than together.
-Migration
-floor: the request carries the legacy KV counter value; the grant never returns a base
-below it (`max(cur, floor)`) and the counter never rewinds. This is deliberately NOT
-`alloc_ids` (that numbers manager entities replayed from etcd prefixes; inode numbers
-are fs-layer data with their own key).
-
-There is ONE counter because the lease/fence plane keys by BARE ino: inode numbers
-must be cluster-unique, so per-volume counters would collide into cross-volume
-write-lease conflicts. `AllocInodesReq.volume` stays on the frozen client surface;
-`handle_alloc_inodes` refuses a non-empty one and is leader-gated.
 
 ## Routing while leaderless
 

@@ -317,11 +317,6 @@ pub fn is_client_surface_mgr_msg(msg_type: u8) -> bool {
         msg_type,
         MSG_GET_CLIENT_REGIONS
             | MSG_MINT_TOKEN
-            | MSG_ALLOC_INODES
-            | MSG_ACQUIRE_LEASE
-            | MSG_RELEASE_LEASE
-            | MSG_HEARTBEAT_LEASE
-            | MSG_POLL_INVALIDATIONS
             | MSG_CLUSTER_DF
     )
 }
@@ -542,11 +537,6 @@ mod tests {
             // passing while a below-floor client quietly kept its routing.
             manager_rpc::MSG_GET_CLIENT_REGIONS,
             manager_rpc::MSG_MINT_TOKEN,
-            manager_rpc::MSG_ALLOC_INODES,
-            manager_rpc::MSG_ACQUIRE_LEASE,
-            manager_rpc::MSG_RELEASE_LEASE,
-            manager_rpc::MSG_HEARTBEAT_LEASE,
-            manager_rpc::MSG_POLL_INVALIDATIONS,
             manager_rpc::MSG_CLUSTER_DF,
         ] {
             assert!(is_client_surface_mgr_msg(m), "mgr msg {m:#x}");

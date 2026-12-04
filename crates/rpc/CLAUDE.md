@@ -1097,6 +1097,14 @@ does, so retiring it changes nothing between deployed binaries and
 WIRE_VERSION was not bumped. An Admin connection that sends it is refused as
 an unknown opcode.
 
+Manager opcodes 0x46-0x49 (the inode leases) and 0x53 (the inode-number grant),
+and manager code 6 (`CODE_REVOKE_PENDING`), are retired the same way and stay
+reserved: the partition servers issue leases (`lease_rpc`) and the fs tree keeps
+its own inode counter. No released client inside the window [96, 96] sends
+them (0.4.x is below it; the unreleased build of the switch commit still asked
+for inode numbers; refused now, it cannot hand out numbers the tree's counter
+also hands out), so WIRE_VERSION was not bumped.
+
 ## Notes
 
 - The 10-byte header eliminates HTTP/2 frame (9B) + gRPC envelope (5B) + HEADERS
@@ -1498,8 +1506,6 @@ only what an observing (DryRun) policy would run, and that mode is gone.
 `MgrNamespace` and `NamespaceCreateReq` have no owner; `GetAuthzConfigResp`
 has no protected-prefix list (its key set is public keys + registered namespaces).
 All Admin/Peer: the ceiling rises to [43, 59], the floor stays.
-`AllocInodesReq.volume` stays on the frozen client surface; the manager refuses
-a non-empty one.
 
 ## No health verdict (wire 58)
 
@@ -1579,14 +1585,6 @@ neither message is on the client surface, so the window only raises its ceiling
 to [43, 49] — but an autumn-op built at wire 48 is still ADMITTED by that window
 and would misdecode the shifted struct, so it is rebuilt with the cluster like
 every other binary.
-
-## Lease modes (wire 48)
-
-`AcquireLeaseReq.mode` gains `LEASE_MODE_STABLE` (3), `LEASE_MODE_REPLACE` (4)
-and `LEASE_MODE_EXCLUSIVE` (5); no struct changed, but what an existing field
-may carry did, so it is a bump. `WIRE_VERSION_WITH_LEASE_MODES` = 48 gates them
-in the SDK (`mgr_lease::acquire`), since a wire-47 manager answers them with
-CODE_INVALID_ARGUMENT. Semantics live in `crates/manager/CLAUDE.md`.
 
 ## Recovery attempt protocol (wire 46)
 

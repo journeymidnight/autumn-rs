@@ -331,7 +331,7 @@ including none.
   version, and no other client can write it in place or reclaim its data
   until the body is done or the client goes away. A delete or overwrite still
   succeeds at once — only the data waits (verified: a 40 MiB GET survives a
-  delete and a replace mid-body, 4/4; with the manager lease released right
+  delete and a replace mid-body, 4/4; with the lease released right
   after the pin it broke at 17.5 MB). The pin lives in `held_leases`
   (`reader_refs` counts this worker's requests), which gives it three things:
   the shared heartbeat renews it; `remove_unreachable_inode` on the SAME worker

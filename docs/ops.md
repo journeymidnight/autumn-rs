@@ -5920,7 +5920,9 @@ inode counter: the managers have none (autumn-rs/fs/next_inode absent), nothing 
 ```
 
 A file created after it gets a number at or above that one (`stat -c %i`); a
-mount takes a batch per shard, so its first files may be a few above.
+mount takes a batch per shard, so its first files may be a few above. After
+the conversion, delete the etcd keys 0.4.x's managers left (`etcdctl` steps
+under "Inode leases and close-to-open coherence").
 The run's time is mostly the first units: plan for the dry run's byte count at
 the cluster's write rate. Each of `--parallel` hash runs moves up to 8 units at
 once, so the tool holds up to `--parallel` x 128 MiB. The copies left in the lane partitions' logs take
@@ -6538,11 +6540,16 @@ cargo nextest run -p autumn-manager --features fuse-tests --test fuse_lease_1 --
   --test system_fuse_release_best_effort --test fuse_write_behind
 ```
 
-The manager still serves its older inode leases (`0x46`–`0x49`, etcd
-`inode_leases/`); no frontend uses them. Their tests (`cargo test -p
-autumn-manager --lib inode_lease`, `--test lease_modes --test lease_preempt
---test lease_grant_stale_txn --test ioring_lease_2 --test ioring_lease_3
---test ioring_lease_4`) run until the service is removed.
+0.4.x's managers kept inode leases and the inode counter in etcd; nothing
+reads those keys any more. Once `autumn-convert fs-v7` has run (it reads
+`autumn-rs/fs/next_inode`), delete them, with the managers' etcd flags:
+
+```bash
+etcdctl --endpoints=127.0.0.1:2379 del --prefix inode_leases/
+etcdctl --endpoints=127.0.0.1:2379 del autumn-rs/fs/next_inode
+etcdctl --endpoints=127.0.0.1:2379 del autumn-rs/fs/lease_version_floor
+etcdctl --endpoints=127.0.0.1:2379 get --prefix --keys-only inode_leases/   # → nothing
+```
 
 ## Zero-copy model load
 

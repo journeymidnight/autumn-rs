@@ -209,12 +209,6 @@ const _: () = assert!(WIRE_VERSION_WITH_AM_VALUES <= WIRE_VERSION);
 pub const WIRE_VERSION_WITH_READ_AM: u32 = 86;
 const _: () = assert!(WIRE_VERSION_WITH_READ_AM <= WIRE_VERSION);
 
-/// The version whose manager serves the STABLE, REPLACE and EXCLUSIVE inode
-/// lease modes. An older manager answers them with a generic invalid-argument
-/// code, so the SDK names the missing version instead of sending them.
-pub const WIRE_VERSION_WITH_LEASE_MODES: u32 = 48;
-
-const _: () = assert!(WIRE_VERSION_WITH_LEASE_MODES <= WIRE_VERSION);
 
 const _: () = assert!(MIN_CLIENT_WIRE_VERSION >= FIRST_WIRE_VERSION_WITH_PEER_EQUALITY);
 

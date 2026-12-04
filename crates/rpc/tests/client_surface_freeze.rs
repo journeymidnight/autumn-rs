@@ -103,12 +103,8 @@ use autumn_rpc::lease_rpc::{
     ReleaseResult,
 };
 use autumn_rpc::manager_rpc::{
-    self as mgr, rkyv_decode, rkyv_encode, AcquireLeaseReq, AcquireLeaseResp, AllocInodesReq,
-    AllocInodesResp, ClientRegion, ClientRegionsResp, ClusterDfReq, ClusterDfResp, DiskCapWire,
-    GetRegionsResp, HeartbeatLeaseReq,
-    HeartbeatLeaseResp, MgrClientId, MgrInodeLeaseInfo, MgrInvalidation, MgrPsDetail, MgrRange,
-    MgrRegionInfo, MintTokenReq, MintTokenResp, NodeCapWire, PollInvalidationsReq,
-    PollInvalidationsResp, ReleaseLeaseReq, ReleaseLeaseResp,
+    self as mgr, rkyv_decode, rkyv_encode, ClientRegion, ClientRegionsResp, ClusterDfReq, ClusterDfResp, DiskCapWire,
+    GetRegionsResp, MgrPsDetail, MgrRange, MgrRegionInfo, MintTokenReq, MintTokenResp, NodeCapWire,
 };
 use autumn_rpc::partition_rpc::{
     self as ps, BatchDeleteOp, BatchDeleteReq,
@@ -157,16 +153,6 @@ const GOLDEN: &[(&str, &str)] = &[
     ("MintTokenReq", "7468652d7072696e636970616c7468652d63726564656e7469616c008d000000e4ffffffe9ffffff0e000000"),
     ("MintTokenResp", "6d696e742d6d6573736167656f70617175652d6361706162696c6974792d746f6b656e0000000000070000008c000000d4ffffffd8ffffff17000000000000001817161514131211"),
     ("CapClaims", "617574756d6e2e6361702e76317468652d6973737565727468652d61756469656e636574656e616e742f612f74656e616e742f622f000000ebffffff09000000ecffffff09000000010000008d000000b4ffffff141312118a000000b5ffffff8c000000b7ffffff282726252423222138373635343332314847464544434241b8ffffff02000000"),
-    ("AllocInodesReq", "7468652d766f6c756d6500000000000014131211000000002827262524232221e0ffffff0a000000"),
-    ("AllocInodesResp", "616c6c6f632d6d657373616765000000070000008d000000ecffffff000000001817161514131211"),
-    ("AcquireLeaseReq", "667573652d686f73740000000000000001101112131415161718191a1b1c1d1e1f00000089000000dcffffff0000000018171615141312110201000000000000"),
-    ("AcquireLeaseResp", "616371756972652d6d65737361676500070000008f000000ecffffff000000000100000000000000413100000000000026590000000000000100000018170000"),
-    ("ReleaseLeaseReq", "667573652d686f73740000000000000001101112131415161718191a1b1c1d1e1f00000089000000dcffffff000000001817161514131211"),
-    ("ReleaseLeaseResp", "72656c656173652d6d65737361676500070000008f000000ecffffff0000000001000000000000001817161514131211"),
-    ("HeartbeatLeaseReq", "667573652d686f73740000000000000001101112131415161718191a1b1c1d1e1f00000089000000dcffffff000000001817161514131211"),
-    ("HeartbeatLeaseResp", "6865617274626561742d6d657373616765000000000000000700000091000000e4ffffff000000000100000000000000413100000000000026590000000000000100000018170000"),
-    ("PollInvalidationsReq", "667573652d686f737400000001101112131415161718191a1b1c1d1e1f00000089000000e0ffffff"),
-    ("PollInvalidationsResp", "706f6c6c2d6d65737361676500000000181716151413121128272625242322210300000000000000070000008c000000d4ffffffdcffffff01000000"),
     ("ClusterDfReq", ""),
     ("ClusterDfResp", "64662d6d6573736167657468652d6469736b2d757569640061605f5e5d5c5b5a8d000000eaffffff71706f6e6d6c6b6a01007f7e7d7c7b7a02010f0e0d0c0b0a010001000000000021201f1e1d1c1b1a31302f2e2d2c2b2a41403f3e3d3c3b3a51504f4e4d4c4b4a01000000acffffff0100000000000000070000008a00000084ffffff000000001817161514131211282726252423222138373635343332314847464544434241585756555453525168676665646362617877767574737271080706050403020111100f0e0d0c0b0a78ffffff01000000"),
     ("GetRegionsReq (empty payload)", ""),
@@ -181,9 +167,9 @@ const GOLDEN: &[(&str, &str)] = &[
 
 // ── the fixtures ────────────────────────────────────────────────────────────
 
-/// Which number space a msg_type belongs to. They overlap — `0x53` is
-/// `MSG_BATCH_PUT` to a partition server and `MSG_ALLOC_INODES` to a manager —
-/// so coverage has to be keyed by both.
+/// Which number space a msg_type belongs to. They overlap (`0x5A` is
+/// `MSG_BATCH_PUT` to a partition server and `MSG_PRINCIPAL_LIST` to a
+/// manager), so coverage has to be keyed by both.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Surface {
     Ps,
@@ -263,26 +249,6 @@ macro_rules! frozen {
             }),
         }
     };
-}
-
-fn a_client_id() -> MgrClientId {
-    MgrClientId {
-        kind: mgr::LEASE_CLIENT_KIND_FUSE,
-        uuid: [
-            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
-            0x1e, 0x1f,
-        ],
-        host: "fuse-host".to_string(),
-    }
-}
-
-fn a_lease() -> MgrInodeLeaseInfo {
-    MgrInodeLeaseInfo {
-        ino: 0x3141,
-        version: 0x5926,
-        writer_present: true,
-        ttl_secs: 0x1718,
-    }
 }
 
 fn a_position() -> ValuePosition {
@@ -774,107 +740,6 @@ fn forms() -> Vec<Frozen> {
                 allowed_prefixes: vec![b"tenant/a/".to_vec(), b"tenant/b/".to_vec()],
             }
         ),
-        frozen!(
-            &[(Mgr, mgr::MSG_ALLOC_INODES)],
-            Req,
-            AllocInodesReq,
-            AllocInodesReq {
-                count: 0x11121314,
-                floor: 0x2122232425262728,
-                volume: b"the-volume".to_vec(),
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_ALLOC_INODES)],
-            Resp,
-            AllocInodesResp,
-            AllocInodesResp {
-                code: 7,
-                message: "alloc-message".to_string(),
-                base: 0x1112131415161718,
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_ACQUIRE_LEASE)],
-            Req,
-            AcquireLeaseReq,
-            AcquireLeaseReq {
-                client: a_client_id(),
-                ino: 0x1112131415161718,
-                mode: mgr::LEASE_MODE_WRITE,
-                force: true,
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_ACQUIRE_LEASE)],
-            Resp,
-            AcquireLeaseResp,
-            AcquireLeaseResp {
-                code: 7,
-                message: "acquire-message".to_string(),
-                lease: Some(a_lease()),
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_RELEASE_LEASE)],
-            Req,
-            ReleaseLeaseReq,
-            ReleaseLeaseReq {
-                client: a_client_id(),
-                ino: 0x1112131415161718,
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_RELEASE_LEASE)],
-            Resp,
-            ReleaseLeaseResp,
-            ReleaseLeaseResp {
-                code: 7,
-                message: "release-message".to_string(),
-                new_version: Some(0x1112131415161718),
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_HEARTBEAT_LEASE)],
-            Req,
-            HeartbeatLeaseReq,
-            HeartbeatLeaseReq {
-                client: a_client_id(),
-                ino: 0x1112131415161718,
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_HEARTBEAT_LEASE)],
-            Resp,
-            HeartbeatLeaseResp,
-            HeartbeatLeaseResp {
-                code: 7,
-                message: "heartbeat-message".to_string(),
-                lease: Some(a_lease()),
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_POLL_INVALIDATIONS)],
-            Req,
-            PollInvalidationsReq,
-            PollInvalidationsReq {
-                client: a_client_id(),
-            }
-        ),
-        frozen!(
-            &[(Mgr, mgr::MSG_POLL_INVALIDATIONS)],
-            Resp,
-            PollInvalidationsResp,
-            PollInvalidationsResp {
-                code: 7,
-                message: "poll-message".to_string(),
-                events: vec![MgrInvalidation {
-                    ino: 0x1112131415161718,
-                    version: 0x2122232425262728,
-                    kind: mgr::LEASE_INVAL_META_CHANGED,
-                }],
-            }
-        ),
         frozen!(&[(Mgr, mgr::MSG_CLUSTER_DF)], Req, ClusterDfReq, ClusterDfReq {}),
         frozen!(
             &[(Mgr, mgr::MSG_CLUSTER_DF)],
@@ -1236,23 +1101,7 @@ fn the_numbers_a_client_interprets_are_frozen() {
         [0, 1, 2, 3, 4],
         "MSG_BATCH_GET item statuses"
     );
-    assert_eq!(
-        [
-            mgr::LEASE_CLIENT_KIND_FUSE,
-            mgr::LEASE_CLIENT_KIND_IORING,
-            mgr::LEASE_MODE_READ,
-            mgr::LEASE_MODE_WRITE,
-            mgr::LEASE_INVAL_WRITER_CLOSED,
-            mgr::LEASE_INVAL_LEASE_REVOKED,
-            mgr::LEASE_INVAL_META_CHANGED,
-            mgr::LEASE_INVAL_WILL_REVOKE_IN,
-            mgr::LEASE_MODE_STABLE,
-            mgr::LEASE_MODE_REPLACE,
-            mgr::LEASE_MODE_EXCLUSIVE,
-        ],
-        [1, 2, 1, 2, 1, 2, 3, 4, 3, 4, 5],
-        "lease kinds, modes and invalidation reasons"
-    );    // The partition servers' leases: what the SDK reads in each answer, and the
+    // The partition servers' leases: what the SDK reads in each answer, and the
     // holder kind that checkpoints keep as part of a writer's identity.
     assert_eq!(
         [

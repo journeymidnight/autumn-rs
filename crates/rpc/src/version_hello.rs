@@ -469,10 +469,6 @@ fn known_manager_opcode(opcode: u8) -> bool {
             | MSG_RECOVERY_STATS
             | MSG_QUERY_AUDIT_LOG
             | MSG_GET_CLUSTER_ID
-            | MSG_ACQUIRE_LEASE
-            | MSG_RELEASE_LEASE
-            | MSG_HEARTBEAT_LEASE
-            | MSG_POLL_INVALIDATIONS
             | MSG_REPORT_CORRUPT_REPLICA
             | MSG_CLUSTER_DF
             | MSG_GET_CLUSTER_OVERVIEW
@@ -480,7 +476,6 @@ fn known_manager_opcode(opcode: u8) -> bool {
             | MSG_GET_AUTHZ_CONFIG
             | MSG_PRINCIPAL_CREATE
             | MSG_PRINCIPAL_DELETE
-            | MSG_ALLOC_INODES
             | MSG_AUTOPOLICY_GET
             | MSG_AUTOPOLICY_SET
             | MSG_REBALANCE_REGIONS
@@ -717,6 +712,10 @@ mod tests {
             assert!(n.check_opcode(0xfe).is_err());
             assert!(n.check_opcode(0x4a).is_err());
             assert!(n.check_opcode(0x4b).is_err());
+            // The retired inode leases and inode-number grant.
+            for op in [0x46, 0x47, 0x48, 0x49, 0x53] {
+                assert!(n.check_opcode(op).is_err(), "{role:?} {op:#x}");
+            }
         }
     }
 

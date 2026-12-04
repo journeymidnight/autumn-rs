@@ -7194,7 +7194,6 @@ mod manager_retry_tests {
         assert!(!m(manager_rpc::CODE_NOT_FOUND).is_retryable());
         assert!(!m(manager_rpc::CODE_INVALID_ARGUMENT).is_retryable());
         assert!(!m(manager_rpc::CODE_PRECONDITION).is_retryable());
-        assert!(!m(manager_rpc::CODE_REVOKE_PENDING).is_retryable());
     }
 
     /// THE regression: a stale-epoch fence must fail after exactly ONE

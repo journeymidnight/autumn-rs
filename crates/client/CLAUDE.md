@@ -555,8 +555,6 @@ Layer A an acquire's names); events come back with the names stripped.
   accepts. A caller should group its holdings by partition anew each round,
   so names a split moved are polled where they are now.
 
-`mgr_lease.rs` is the manager's inode lease API; nothing outside its own
-tests uses it (the fs layer holds these, `autumn_fs::ino_lease`).
 
 Tests: `crates/manager/tests/client_ps_leases.rs` (binding and relative
 events, a conflict and a reader in one call, `with_value`; a split's moved

@@ -144,13 +144,6 @@ crate::params! {
         /// Audit records older than this are deleted (0 = keep forever).
         audit_retention_days: u64 = 90, [0, 36_500];
 
-        // ── File system leases ───────────────────────────────────────────
-        /// Inode writer lease TTL. File system clients heartbeat every 5 s,
-        /// so it must leave room for a couple of missed beats.
-        inode_lease_ttl_secs: u32 = 30, [15, 3600];
-        /// Grace given to a lease holder before a forced revoke.
-        inode_revoke_grace_ms: u64 = 5000, [0, 600_000];
-
         // ── Data-plane authz ─────────────────────────────────────────────
         /// Lifetime of minted tokens.
         auth_token_ttl_secs: u64 = 3600, [60, 30 * DAY];
@@ -231,6 +224,8 @@ crate::params! {
         "metrics-listen" => "--metrics-listen was removed: the manager serves no /metrics (Prometheus targets: autumn-op info --file-sd)",
         "admin-token" => "--admin-token was removed: admin operations are authorized by the cluster secret (--cluster-secret-file)",
         "admin-token-file" => "--admin-token-file was removed: admin operations are authorized by the cluster secret (--cluster-secret-file)",
+        "inode-lease-ttl-secs" => "--inode-lease-ttl-secs was removed: inode leases are issued by the partition servers (autumn-ps --lease-ttl-secs)",
+        "inode-revoke-grace-ms" => "--inode-revoke-grace-ms was removed: inode leases are issued by the partition servers (autumn-ps --lease-revoke-grace-ms)",
     }
 }
 

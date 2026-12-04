@@ -92,8 +92,8 @@ The window covers what an embedded client encodes or decodes:
   `ABORT` are reserved opcodes with no handlers, and stream writes are ordinary
   Puts under a striped key.);
 - `manager_rpc`'s runtime subset — `GetRegions` and the `MgrRegionInfo` /
-  `MgrRange` / `MgrPsDetail` it carries, `MintToken`, `AllocInodes`, the inode
-  lease and invalidation messages, `ClusterDf` (a mounted fuse daemon answers
+  `MgrRange` / `MgrPsDetail` it carries, `MintToken`, `ClusterDf` (a
+  mounted fuse daemon answers
   `statfs` from it, `crates/fuse/src/dispatch.rs`);
 - `cap_token.rs` in full;
 - `extent_rpc`'s READ subset — `ReadReq` and `PayloadRef`, reached by
