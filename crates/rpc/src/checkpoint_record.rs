@@ -1,13 +1,22 @@
 //! The meta stream's checkpoint record: a `TableLocations` in an envelope.
 //!
 //! ```text
-//! [magic b"ACK1"][len u32 LE][len u32 LE][payload][crc32c u32 LE]
+//! [magic b"ACK2"][len u32 LE][len u32 LE][payload][crc32c u32 LE]
 //! ```
 //!
-//! `payload` is the rkyv `TableLocations`; the CRC covers one length and the
-//! payload. The length is written twice: the payload has no length of its own,
-//! and with one copy a flipped length bit that points past the extent's end
-//! reads exactly like an append torn before its ack, whose record is dropped.
+//! `payload` is the rkyv `TableLocations`; the CRC covers the magic, one
+//! length and the payload. The length is written twice: the payload has no
+//! length of its own, and with one copy a flipped length bit that points past
+//! the extent's end reads exactly like an append torn before its ack, whose
+//! record is dropped.
+//!
+//! The CRC starts from the magic so that it says which form a record is in: a
+//! damaged magic is read through the CRC, and a record of another form never
+//! passes it. 0.4.x wrote `ACK1`, whose CRC does not cover its magic and whose
+//! payload is another `TableLocations`; reading that payload as this one could
+//! decode without an error and mean something else. So an intact `ACK1` record
+//! is told apart (its own CRC matches) and refused, naming the converter
+//! (`autumn-convert checkpoint`), which reads it with `ACK1`.
 //!
 //! A meta extent is read whole, so every judgement is made at the extent's
 //! end: a record is readable (`Ok` — also when its magic or one length is
@@ -19,24 +28,41 @@
 
 use crate::partition_rpc::{rkyv_decode, rkyv_encode, TableLocations};
 
-pub const MAGIC: [u8; 4] = *b"ACK1";
+/// A record form: its magic, and whether its CRC starts from the magic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Form {
+    pub magic: [u8; 4],
+    seeded: bool,
+}
+
+/// The form this build writes and reads.
+pub const CURRENT: Form = Form { magic: *b"ACK2", seeded: true };
+/// 0.4.x's form: refused here, read by `autumn-convert checkpoint`.
+pub const ACK1: Form = Form { magic: *b"ACK1", seeded: false };
+
+pub const MAGIC: [u8; 4] = CURRENT.magic;
 const HEADER: usize = 12;
 /// Bytes of a record beyond its payload.
 pub const OVERHEAD: usize = HEADER + 4;
 
-fn crc(len: u32, payload: &[u8]) -> u32 {
-    crc32c::crc32c_append(crc32c::crc32c(&len.to_le_bytes()), payload)
+fn crc(form: Form, len: u32, payload: &[u8]) -> u32 {
+    let seed = if form.seeded { crc32c::crc32c(&form.magic) } else { 0 };
+    crc32c::crc32c_append(crc32c::crc32c_append(seed, &len.to_le_bytes()), payload)
 }
 
 pub fn encode(t: &TableLocations) -> Vec<u8> {
-    let payload = rkyv_encode(t);
+    encode_payload(CURRENT, &rkyv_encode(t))
+}
+
+/// A record of `form` around `payload`.
+pub fn encode_payload(form: Form, payload: &[u8]) -> Vec<u8> {
     let len = payload.len() as u32;
     let mut out = Vec::with_capacity(OVERHEAD + payload.len());
-    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&form.magic);
     out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(&payload);
-    out.extend_from_slice(&crc(len, &payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out.extend_from_slice(&crc(form, len, payload).to_le_bytes());
     out
 }
 
@@ -61,36 +87,57 @@ pub enum DecodeOne<'a> {
 }
 
 pub const NOT_A_RECORD: &str = "does not start with a checkpoint record";
+/// An intact `ACK1` record read as the current form.
+pub const WRITTEN_BY_0_4: &str = "is a checkpoint record written by 0.4.x";
 
 pub fn decode_one(bytes: &[u8]) -> DecodeOne<'_> {
-    let magic = bytes.len().min(MAGIC.len());
-    let magic_ok = bytes[..magic] == MAGIC[..magic];
-    let damaged = |reason: &'static str, span| DecodeOne::Damaged { reason: if magic_ok { reason } else { NOT_A_RECORD }, span };
+    decode_one_in(CURRENT, bytes)
+}
+
+/// `decode_one` for records of `form`.
+pub fn decode_one_in(form: Form, bytes: &[u8]) -> DecodeOne<'_> {
+    let magic = bytes.len().min(form.magic.len());
+    let magic_ok = bytes[..magic] == form.magic[..magic];
+    // The current reader's view of an `ACK1` record: torn is torn whatever the
+    // form, and an intact one is named.
+    let older = (form == CURRENT).then_some(ACK1).filter(|o| bytes[..magic] == o.magic[..magic]);
+    let damaged = |reason: &'static str, span| DecodeOne::Damaged {
+        reason: if magic_ok { reason } else { NOT_A_RECORD },
+        span,
+    };
     if bytes.len() < HEADER {
-        return if magic_ok { DecodeOne::Torn } else { damaged("", None) };
+        return if magic_ok || older.is_some() { DecodeOne::Torn } else { damaged("", None) };
     }
     let at = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
     let (a, b) = (at(4), at(8));
     let fits = |l: u32| HEADER + l as usize + 4 <= bytes.len();
-    let read = |l: u32| {
+    let read_as = |f: Form, l: u32| {
         let payload = &bytes[HEADER..HEADER + l as usize];
         let stored = u32::from_le_bytes(bytes[HEADER + l as usize..OVERHEAD + l as usize].try_into().unwrap());
-        (crc(l, payload) == stored).then_some(payload)
+        (crc(f, l, payload) == stored).then_some(payload)
     };
+    // A record that passes `ACK1`'s CRC is 0.4.x's, whatever its magic or one
+    // of its lengths says (the CRC covers neither).
+    let older_crc = |l: u32| (form == CURRENT && fits(l) && read_as(ACK1, l).is_some()).then_some(OVERHEAD + l as usize);
+    let written_by_0_4 = |total| DecodeOne::Damaged { reason: WRITTEN_BY_0_4, span: Some(total) };
     if a == b {
         if !fits(a) {
-            return if magic_ok { DecodeOne::Torn } else { damaged("", None) };
+            return if magic_ok || older.is_some() { DecodeOne::Torn } else { damaged("", None) };
         }
         let total = OVERHEAD + a as usize;
-        return match read(a) {
+        return match read_as(form, a) {
             Some(payload) => DecodeOne::Ok { payload, total, repaired: !magic_ok },
+            None if older_crc(a).is_some() => written_by_0_4(total),
             None => damaged("CRC mismatch", Some(total)),
         };
     }
     for l in [a, b] {
-        if let Some(payload) = fits(l).then(|| read(l)).flatten() {
+        if let Some(payload) = fits(l).then(|| read_as(form, l)).flatten() {
             return DecodeOne::Ok { payload, total: OVERHEAD + l as usize, repaired: true };
         }
+    }
+    if let Some(total) = older_crc(a).or_else(|| older_crc(b)) {
+        return written_by_0_4(total);
     }
     damaged("its two lengths disagree and neither matches the CRC", None)
 }
@@ -124,12 +171,17 @@ pub struct Damage {
 /// the ones before it are superseded. A damaged record with none after it may
 /// be the checkpoint, and one whose end is unknown hides whatever follows.
 pub fn last_record(data: &[u8]) -> Result<LastRecord<'_>, Damage> {
+    last_record_in(CURRENT, data)
+}
+
+/// `last_record` for records of `form`.
+pub fn last_record_in(form: Form, data: &[u8]) -> Result<LastRecord<'_>, Damage> {
     let mut out = LastRecord { payload: None, end: data.len(), torn_tail: false, repaired: 0, superseded_damaged: 0 };
     let mut at = 0usize;
     // The first damaged record since the last readable one, and how many.
     let mut unresolved: Option<(Damage, usize)> = None;
     while at < data.len() {
-        match decode_one(&data[at..]) {
+        match decode_one_in(form, &data[at..]) {
             DecodeOne::Ok { payload, total, repaired } => {
                 out.payload = Some(payload);
                 out.repaired += repaired as usize;
@@ -167,11 +219,17 @@ pub fn decode_payload(payload: &[u8]) -> Result<TableLocations, String> {
 
 /// Why a copy cannot say what its last record is.
 pub fn describe(d: &Damage) -> String {
+    if d.reason == WRITTEN_BY_0_4 {
+        return format!(
+            "the record at offset {} {WRITTEN_BY_0_4}: convert it with `autumn-convert checkpoint`, every PS stopped",
+            d.offset
+        );
+    }
     if d.reason != NOT_A_RECORD {
         return format!("the record at offset {} is damaged: {}", d.offset, d.reason);
     }
     let hint = if d.offset == 0 {
-        " (if written before 0.4.0: `autumn-convert checkpoint`, every PS stopped; that tool refuses a damaged record)"
+        " (a record written before 0.4.0 converts with 0.4.x's `autumn-convert checkpoint` first)"
     } else {
         ""
     };
@@ -323,7 +381,7 @@ mod tests {
         let payload = rkyv_encode(&ckpt(1));
         let old = [&(payload.len() as u32).to_le_bytes()[..], &payload[..]].concat();
         let e = vp(&old).unwrap_err();
-        assert!(e.contains("autumn-convert checkpoint"), "{e}");
+        assert!(e.contains("before 0.4.0"), "{e}");
         // After a readable record it is damage like any other.
         let data = [&encode(&ckpt(1))[..], &old[..]].concat();
         assert!(!vp(&data).unwrap_err().contains("autumn-convert"));
@@ -336,11 +394,51 @@ mod tests {
     #[test]
     fn the_envelope_is_frozen() {
         let rec = encode(&TableLocations { vp_extent_id: 7, vp_offset: 9, kind: CHECKPOINT_KIND_NORMAL, ..Default::default() });
-        assert_eq!(&rec[..4], b"ACK1");
+        assert_eq!(&rec[..4], b"ACK2");
         let len = u32::from_le_bytes(rec[4..8].try_into().unwrap());
         assert_eq!(rec[4..8], rec[8..12]);
         assert_eq!(rec.len(), OVERHEAD + len as usize);
         let stored = u32::from_le_bytes(rec[rec.len() - 4..].try_into().unwrap());
-        assert_eq!(stored, crc32c::crc32c(&rec[8..rec.len() - 4]), "the CRC covers one length and the payload");
+        let covered = [&b"ACK2"[..], &rec[8..rec.len() - 4]].concat();
+        assert_eq!(stored, crc32c::crc32c(&covered), "the CRC covers the magic, one length and the payload");
+        // 0.4.x's form, as `autumn-convert checkpoint` reads it.
+        let old = encode_payload(ACK1, &rec[12..rec.len() - 4]);
+        assert_eq!(&old[..4], b"ACK1");
+        let stored = u32::from_le_bytes(old[old.len() - 4..].try_into().unwrap());
+        assert_eq!(stored, crc32c::crc32c(&old[8..old.len() - 4]), "ACK1's CRC covers one length and the payload");
     }
+
+    /// An intact 0.4.x record is named, not read as this form; its torn
+    /// append is a torn append; this form's damaged magic is still read.
+    #[test]
+    fn a_0_4_record_is_refused_and_names_the_converter() {
+        let payload = rkyv_encode(&ckpt(3));
+        let old = encode_payload(ACK1, &payload);
+        assert_eq!(last_record(&old), Err(Damage { offset: 0, reason: WRITTEN_BY_0_4 }));
+        assert!(vp(&old).unwrap_err().contains("autumn-convert checkpoint"));
+        // The converter reads it.
+        let r = last_record_in(ACK1, &old).unwrap();
+        assert_eq!(r.payload, Some(&payload[..]));
+        // A current record after it in the same extent supersedes it, as any
+        // record does a damaged one; last, it is refused.
+        let data = [&old[..], &encode(&ckpt(4))[..]].concat();
+        assert_eq!(vp(&data), Ok(Some(4)), "superseded inside one extent");
+        assert_eq!(vp(&[&encode(&ckpt(4))[..], &old[..]].concat()).map_err(|e| e.contains("0.4.x")), Err(true));
+        for cut in 1..old.len() {
+            assert_eq!(last_record(&old[..cut]).map(|r| r.torn_tail), Ok(true), "cut {cut}");
+        }
+        // A current record whose magic reads ACK1 is this form's, by its CRC.
+        let mut bad = encode(&ckpt(5));
+        bad[3] = b'1';
+        assert_eq!(vp(&bad), Ok(Some(5)));
+        // And an ACK1 record never passes the current CRC.
+        assert!(matches!(decode_one(&old), DecodeOne::Damaged { reason: WRITTEN_BY_0_4, .. }));
+        // Its own CRC names it through a damaged length or a damaged magic.
+        for at in [5, 9, 0] {
+            let mut bad = old.clone();
+            bad[at] ^= 0x01;
+            assert_eq!(last_record(&bad), Err(Damage { offset: 0, reason: WRITTEN_BY_0_4 }), "byte {at}");
+        }
+    }
+
 }

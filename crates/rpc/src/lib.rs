@@ -18,6 +18,7 @@ pub mod client_hello;
 pub mod error;
 pub mod extent_rpc;
 pub mod frame;
+pub mod lease_rpc;
 pub mod manager_rpc;
 pub mod partition_rpc;
 pub mod peer_auth;

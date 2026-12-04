@@ -10702,18 +10702,83 @@ mod select_checkpoint_records_tests {
 /// that copy reads (`autumn_rpc::checkpoint_record` has the rules). `Err`: the
 /// copy cannot say — its last complete record is damaged, or a damaged record
 /// hides what follows. An older record never stands in.
-struct MetaCopy {
-    checkpoint: Option<TableLocations>,
+struct MetaCopy<T> {
+    checkpoint: Option<T>,
     /// The extent's length, or where this copy's torn tail starts.
     end: usize,
     torn_tail: bool,
 }
 
-fn read_meta_copy(data: &[u8]) -> Result<MetaCopy> {
+/// A copy whose last record 0.4.x wrote (`checkpoint_record::WRITTEN_BY_0_4`).
+#[derive(Debug)]
+struct WrittenBy04(String);
+
+impl std::fmt::Display for WrittenBy04 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for WrittenBy04 {}
+
+fn read_meta_copy<T>(
+    data: &[u8],
+    form: autumn_rpc::checkpoint_record::Form,
+    decode: fn(&[u8]) -> Result<T, String>,
+) -> Result<MetaCopy<T>> {
     use autumn_rpc::checkpoint_record as rec;
-    let last = rec::last_record(data).map_err(|d| anyhow!(rec::describe(&d)))?;
-    let checkpoint = last.payload.map(rec::decode_payload).transpose().map_err(|e| anyhow!(e))?;
+    let last = rec::last_record_in(form, data).map_err(|d| {
+        if d.reason == rec::WRITTEN_BY_0_4 {
+            anyhow::Error::new(WrittenBy04(rec::describe(&d)))
+        } else {
+            anyhow!(rec::describe(&d))
+        }
+    })?;
+    let checkpoint = last.payload.map(decode).transpose().map_err(|e| anyhow!(e))?;
     Ok(MetaCopy { checkpoint, end: last.end, torn_tail: last.torn_tail })
+}
+
+/// The answer among a meta extent's copies: the copy read first unless
+/// another reads further. Any copy holding a 0.4.x record refuses the extent
+/// whatever the others read: one whose 0.4.x record looks torn (both lengths
+/// damaged alike) reads as no record, and must not stand for a copy that holds
+/// it whole (`autumn-convert checkpoint` reads it with that form).
+struct Pick<T> {
+    /// The answer, and which of `others` gave it (`None`: the first copy).
+    best: Option<(MetaCopy<T>, Option<usize>)>,
+    cannot_say: Vec<(usize, String)>,
+    written_by_0_4: Option<anyhow::Error>,
+}
+
+fn pick_copy<T>(first: Result<MetaCopy<T>>, others: Vec<Result<MetaCopy<T>>>) -> Pick<T> {
+    let mut pick = Pick { best: None, cannot_say: Vec::new(), written_by_0_4: None };
+    let note = |e: anyhow::Error, pick: &mut Pick<T>| {
+        if e.downcast_ref::<WrittenBy04>().is_some() {
+            pick.written_by_0_4.get_or_insert(e);
+            true
+        } else {
+            false
+        }
+    };
+    match first {
+        Ok(c) => pick.best = Some((c, None)),
+        Err(e) => {
+            note(e, &mut pick);
+        }
+    }
+    for (i, copy) in others.into_iter().enumerate() {
+        match copy {
+            Ok(c) if pick.best.as_ref().is_none_or(|(b, _)| c.end > b.end) => pick.best = Some((c, Some(i))),
+            Ok(_) => {}
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if !note(e, &mut pick) {
+                    pick.cannot_say.push((i, msg));
+                }
+            }
+        }
+    }
+    pick
 }
 
 /// The last record of meta extent `eid`, read over the extent's committed
@@ -10726,11 +10791,23 @@ pub(crate) async fn read_last_checkpoint(
     sc: &StreamClient,
     eid: u64,
 ) -> Result<Option<TableLocations>> {
+    use autumn_rpc::checkpoint_record as rec;
+    read_last_record(sc, eid, rec::CURRENT, rec::decode_payload).await
+}
+
+/// `read_last_checkpoint` for records of `form`, decoded by `decode`
+/// (`autumn-convert checkpoint` reads 0.4.x's records with it).
+pub(crate) async fn read_last_record<T>(
+    sc: &StreamClient,
+    eid: u64,
+    form: autumn_rpc::checkpoint_record::Form,
+    decode: fn(&[u8]) -> Result<T, String>,
+) -> Result<Option<T>> {
     let (payload, end) = sc.read_committed_bytes_from_extent(eid, 0, u64::MAX).await?;
     let first = if (payload.len() as u64) < end {
         Err(anyhow!("the copy read holds {} of its {end} bytes", payload.len()))
     } else {
-        read_meta_copy(&payload)
+        read_meta_copy(&payload, form, decode)
     };
     let why = match &first {
         Ok(copy) if !copy.torn_tail => return Ok(first?.checkpoint),
@@ -10741,18 +10818,14 @@ pub(crate) async fn read_last_checkpoint(
         .read_range_copies(eid, 0, end)
         .await
         .with_context(|| format!("meta extent {eid}: {why}; no other copy could be read"))?;
-    let mut tried = Vec::new();
-    let mut cannot_say = Vec::new();
-    // The copy read first stands unless another reads further.
-    let mut best: Option<(MetaCopy, Option<autumn_stream::CopySource>)> = first.ok().map(|c| (c, None));
-    for copy in found.copies {
-        tried.push(copy.source);
-        match read_meta_copy(&copy.bytes) {
-            Ok(c) if best.as_ref().is_none_or(|(b, _)| c.end > b.end) => best = Some((c, Some(copy.source))),
-            Ok(_) => {}
-            Err(e) => cannot_say.push((copy.source, format!("{e:#}"))),
-        }
+    let tried: Vec<autumn_stream::CopySource> = found.copies.iter().map(|c| c.source).collect();
+    let pick = pick_copy(first, found.copies.iter().map(|c| read_meta_copy(&c.bytes, form, decode)).collect());
+    if let Some(e) = pick.written_by_0_4 {
+        return Err(e.context(format!("meta extent {eid}")));
     }
+    let cannot_say: Vec<(autumn_stream::CopySource, String)> =
+        pick.cannot_say.into_iter().map(|(i, why)| (tried[i], why)).collect();
+    let best = pick.best.map(|(c, i)| (c, i.map(|i| tried[i])));
     let Some((copy, source)) = best else {
         return Err(anyhow!(
             "meta extent {eid}: no copy can say what its last checkpoint is: {why} \
@@ -10845,6 +10918,7 @@ pub(crate) async fn save_table_locs_raw(
         vp_offset,
         kind,
         fence_floors,
+        leases: Default::default(),
     };
     if kind == CHECKPOINT_KIND_FREEZE {
         cut_before_newest_record(stream_client, meta_stream_id).await?;
@@ -12724,30 +12798,59 @@ mod tests {
 
     #[test]
     fn a_meta_copy_answers_its_last_complete_record_and_how_far_it_reads() {
-        use autumn_rpc::checkpoint_record::encode;
-        let c = read_meta_copy(&[]).unwrap();
+        use autumn_rpc::checkpoint_record::{decode_payload, encode, CURRENT};
+        let c = read_meta_copy(&[], CURRENT, decode_payload).unwrap();
         assert!(c.checkpoint.is_none() && !c.torn_tail);
         let mut data = [encode(&ckpt(1)), encode(&ckpt(2))].concat();
         let whole = data.len();
-        let c = read_meta_copy(&data).unwrap();
+        let c = read_meta_copy(&data, CURRENT, decode_payload).unwrap();
         let got = c.checkpoint.unwrap();
         assert_eq!((got.vp_extent_id, got.locs.len(), got.fence_floors), (2, 1, vec![(7, 3)]));
         assert_eq!((c.end, c.torn_tail), (whole, false));
         // A torn append after it: the same record, read up to the tear.
         data.extend_from_slice(&encode(&ckpt(3))[..20]);
-        let c = read_meta_copy(&data).unwrap();
+        let c = read_meta_copy(&data, CURRENT, decode_payload).unwrap();
         assert_eq!((c.checkpoint.unwrap().vp_extent_id, c.end, c.torn_tail), (2, whole, true));
+    }
+
+    /// A copy holding a 0.4.x record refuses the extent: another copy whose
+    /// record of that form looks torn must not make it read as no checkpoint.
+    #[test]
+    fn a_0_4_record_on_any_copy_refuses_the_extent() {
+        use autumn_rpc::checkpoint_record::{decode_payload, encode, encode_payload, ACK1, CURRENT};
+        let whole = encode_payload(ACK1, &partition_rpc::rkyv_encode(&ckpt(1)));
+        let mut torn_looking = whole.clone();
+        // Both lengths damaged alike, upward: reads as an append never acked.
+        torn_looking[7] ^= 0x40;
+        torn_looking[11] ^= 0x40;
+        let read = |d: &[u8]| read_meta_copy(d, CURRENT, decode_payload);
+        let first = read(&torn_looking).unwrap();
+        assert!(first.checkpoint.is_none() && first.torn_tail, "non-vacuity: alone it reads as no record");
+        let pick = pick_copy(Ok(first), vec![read(&whole)]);
+        let e = pick.written_by_0_4.expect("refused");
+        assert!(format!("{e:#}").contains("autumn-convert checkpoint"), "{e:#}");
+        // The other way round too.
+        let pick = pick_copy(read(&whole), vec![read(&torn_looking)]);
+        assert!(pick.written_by_0_4.is_some());
+        // A plain damaged copy is still only a copy that cannot say.
+        let mut rotted = encode(&ckpt(2));
+        let n = rotted.len();
+        rotted[n - 9] ^= 0x01;
+        let pick = pick_copy(read(&encode(&ckpt(2))), vec![read(&encode(&ckpt(2))), read(&rotted)]);
+        assert!(pick.written_by_0_4.is_none());
+        assert_eq!(pick.best.map(|(c, i)| (c.checkpoint.map(|t| t.vp_extent_id), i)), Some((Some(2), None)), "the first copy stands");
+        assert_eq!(pick.cannot_say.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![1], "the damaged copy, by its index");
     }
 
     /// A damaged last record is an error: the record before it is stale, not a
     /// fallback.
     #[test]
     fn a_meta_copy_with_a_damaged_last_record_cannot_say() {
-        use autumn_rpc::checkpoint_record::encode;
+        use autumn_rpc::checkpoint_record::{decode_payload, encode, CURRENT};
         let mut data = [encode(&ckpt(1)), encode(&ckpt(2))].concat();
         let last = data.len() - 9;
         data[last] ^= 0x01;
-        let e = read_meta_copy(&data).err().expect("damaged");
+        let e = read_meta_copy(&data, CURRENT, decode_payload).err().expect("damaged");
         assert!(format!("{e:#}").contains("CRC mismatch"), "{e:#}");
     }
 

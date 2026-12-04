@@ -13,9 +13,6 @@ crate::params! {
         parallel: usize = 4, [1, 64];
         /// Only these partitions; every partition when not given.
         part: Vec<u64>;
-        /// Partitions whose several checkpoint records are their own (a
-        /// deferred cut, not a merge's sources): convert the newest, cut the rest.
-        keep_newest: Vec<u64>;
         /// The partition servers' `--max-extent-size-bytes`.
         max_extent_size_bytes: u64 = 16 * crate::GIB, [crate::GIB, 64 * crate::GIB];
         /// An authz credential file, `<principal>\n<hex>` (`fs-v7`, when the
@@ -33,6 +30,10 @@ crate::params! {
         etcd_cert: Option<std::path::PathBuf>;
         /// The managers' `--etcd-key`.
         etcd_key: Option<std::path::PathBuf>;
+    }
+
+    removed {
+        "keep-newest" => "--keep-newest was removed: it chose between records with no kind (before 0.3.0), which convert with 0.4.x's autumn-convert first",
     }
 }
 

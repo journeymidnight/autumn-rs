@@ -282,8 +282,10 @@ body-in-ctrl form). Test: `a_prepared_payload_carries_its_body_crc_in_ctrl`
 - **`checkpoint_record.rs`** — the meta stream's checkpoint record (a
   PERSISTED format, not a wire one; it lives here because `TableLocations`
   does and the PS, the convert and repair tools and the tests all read it):
-  `[b"ACK1"][len][len][rkyv TableLocations][crc32c]`, `decode_one` /
-  `last_record` / `last_checkpoint`. Rules and why the length is doubled:
+  `[b"ACK2"][len][len][rkyv TableLocations][crc32c]`, the CRC seeded with the
+  magic; `decode_one` / `last_record` / `last_checkpoint`, and the `_in(form,
+  …)` forms for 0.4.x's `ACK1` (`autumn-convert checkpoint`). Rules, why the
+  length is doubled and why the CRC covers the magic:
   partition-server CLAUDE.md, "The checkpoint record and what a copy of it can
   say". `tests::the_envelope_is_frozen` pins the layout.
 - **`cap_token.rs`** — Ed25519 capability-token codec for data-plane authz: the

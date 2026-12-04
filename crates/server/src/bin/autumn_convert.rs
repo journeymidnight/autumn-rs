@@ -5,10 +5,11 @@
 //!
 //! ```text
 //! autumn-convert checkpoint --manager HOST:PORT --cluster-secret-file F
-//!                    [--dry-run] [--part ID]... [--keep-newest ID]... [--parallel N]
+//!                    [--dry-run] [--part ID]... [--parallel N]
 //!                    [--max-extent-size-bytes N]
 //!     every PS stopped, manager and extent nodes up: each partition's
-//!     checkpoint record to the current form (a CRC; a kind when it has none)
+//!     checkpoint record from 0.4.x's form to the current one (envelope ACK1
+//!     -> ACK2, with an empty lease table)
 //!
 //! autumn-convert fs-v7 --manager HOST:PORT [--credential-file F] [--dry-run]
 //!                    [--parallel N]
@@ -215,7 +216,6 @@ async fn checkpoint_cmd(p: &ConvertParams) -> Result<()> {
     let manager = p.manager.get();
     let (dry_run, parallel, parts, max_extent) =
         (p.dry_run.get(), p.parallel.get(), p.part.get(), p.max_extent_size_bytes.get());
-    let keep_newest = p.keep_newest.get();
     let mgr = Mgr {
         pool: Rc::new(ConnPool::new()),
         addrs: manager.split(',').map(|s| normalize_endpoint(s.trim())).collect(),
@@ -251,15 +251,9 @@ async fn checkpoint_cmd(p: &ConvertParams) -> Result<()> {
         if dry_run { " (dry run: reads only)" } else { "" }
     );
 
-    if let Some(id) = keep_newest.iter().find(|id| !todo.iter().any(|(t, _)| t == *id)) {
-        bail!("--keep-newest {id} is not a partition being converted");
-    }
-    let (manager, pool, keep_newest) = (&manager, &mgr.pool, &keep_newest);
+    let (manager, pool) = (&manager, &mgr.pool);
     let mut results: Vec<(u64, Result<Outcome>)> = stream::iter(todo)
-        .map(|(id, meta)| async move {
-            let keep = keep_newest.contains(&id);
-            (id, convert_partition(manager, pool.clone(), id, meta, max_extent, dry_run, keep).await)
-        })
+        .map(|(id, meta)| async move { (id, convert_partition(manager, pool.clone(), id, meta, max_extent, dry_run).await) })
         .buffer_unordered(parallel)
         .collect()
         .await;

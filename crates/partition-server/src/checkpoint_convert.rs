@@ -1,46 +1,86 @@
 //! The partition half of `autumn-convert checkpoint`: a stopped partition's
-//! checkpoint from the form before 0.4.0 — `[len u32][rkyv]`, no CRC, and
-//! before 0.3.0 no kind either — to the enveloped record
-//! (`autumn_rpc::checkpoint_record`). This module holds the old form; the
-//! server reads only the new one. Delete it with that subcommand.
+//! checkpoint from 0.4.x's form to this release's
+//! (`autumn_rpc::checkpoint_record`). The envelope goes from `ACK1` to `ACK2`
+//! and the record gains the lease table, empty: 0.4.x issued no leases from
+//! partitions. This module holds the old form; the server refuses an `ACK1`
+//! record. Conversions start only from the last release: a record written
+//! before 0.4.0 converts with 0.4.x's tool first. Delete this module with that
+//! subcommand.
 //!
 //! Per partition: take the owner lock (fencing any PS still holding it, as an
 //! open does), fence and seal the meta tail, append the record in the new
-//! form (a kind-0 record becomes a normal one, every other field unchanged),
-//! read it back from its extent, then cut the meta stream before it.
+//! form, read it back from its extent, then cut the meta stream before it.
 //!
-//! Which old record is the checkpoint is what its kind says. A normal last
-//! record supersedes everything before it. A last freeze record alone is a
-//! split child's or an aborted freeze's; several are a merge's sources, whose
-//! survivor has not opened since: that open publishes one record, so it is
-//! done once on the old release. A kind-0 last record with others beside it
-//! is refused unless the operator names the partition (`--keep-newest`: the
-//! records are its own, left by a deferred cut, and the newest is converted).
-//!
-//! The old form has no CRC, and the record converted is the one that gets
-//! one. So an old-form extent is read from every replica it has — a replica
-//! that is down, dark or short counts as missing — and they must give the
-//! same last record. A missing replica is refused until it is back; copies
-//! that differ (rot, or an append one replica holds whole and another torn)
-//! are refused, and the old release settles it — open the partition there and
-//! flush, which writes a new last record on every replica.
+//! An old record is read the way the server reads its own
+//! (`crate::read_last_record` with the old form): its CRC checked, and the copy
+//! that reads furthest taken when copies differ. Which old record is the
+//! checkpoint is what its kind says, as recovery would choose: a normal last
+//! record supersedes everything before it; one freeze record last is a split
+//! child's or an aborted freeze's; several are a merge's sources whose
+//! survivor has not opened since, which one record cannot carry: refused,
+//! open it once on 0.4.x (that open publishes one record).
 //!
 //! The tool cuts only behind a record it has written and read back. An extent
 //! holding bytes that are a record in neither form is refused and left as it
-//! is: the start of a first old-form checkpoint torn before its ack looks the
-//! same as a current-form extent whose head is damaged, and that one may be
-//! the partition's only checkpoint.
+//! is: a damaged record may be the partition's only checkpoint.
 //!
 //! A rerun finds the new record last (a run stopped before its cut) and makes
 //! only the cut.
 
 use std::rc::Rc;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
+use rkyv::{Archive, Deserialize, Serialize};
 
-use autumn_rpc::checkpoint_record;
-use autumn_rpc::partition_rpc::{rkyv_decode, rkyv_encode, TableLocations, CHECKPOINT_KIND_FREEZE, CHECKPOINT_KIND_NORMAL};
+use autumn_rpc::checkpoint_record as rec;
+use autumn_rpc::partition_rpc::{rkyv_decode, rkyv_encode, SstLocation, TableLocations, CHECKPOINT_KIND_FREEZE, CHECKPOINT_KIND_NORMAL};
 use autumn_stream::{ConnPool, StreamClient};
+
+/// 0.4.x's `SstLocation`, field for field.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SstLocationV1 {
+    pub extent_id: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// 0.4.x's `TableLocations`, field for field.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableLocationsV1 {
+    pub locs: Vec<SstLocationV1>,
+    pub vp_extent_id: u64,
+    pub vp_offset: u64,
+    pub kind: u32,
+    pub fence_floors: Vec<(u64, u64)>,
+}
+
+impl TableLocationsV1 {
+    fn into_current(self) -> TableLocations {
+        TableLocations {
+            locs: self.locs.into_iter().map(|l| SstLocation { extent_id: l.extent_id, offset: l.offset, len: l.len }).collect(),
+            vp_extent_id: self.vp_extent_id,
+            vp_offset: self.vp_offset,
+            kind: self.kind,
+            fence_floors: self.fence_floors,
+            leases: Default::default(),
+        }
+    }
+
+    fn of(t: &TableLocations) -> TableLocationsV1 {
+        TableLocationsV1 {
+            locs: t.locs.iter().map(|l| SstLocationV1 { extent_id: l.extent_id, offset: l.offset, len: l.len }).collect(),
+            vp_extent_id: t.vp_extent_id,
+            vp_offset: t.vp_offset,
+            kind: t.kind,
+            fence_floors: t.fence_floors.clone(),
+        }
+    }
+}
+
+fn decode_v1(payload: &[u8]) -> Result<TableLocationsV1, String> {
+    rkyv_decode::<TableLocationsV1>(payload)
+        .map_err(|e| format!("a 0.4.x checkpoint record ({} bytes) passes its CRC and does not decode: {e}", payload.len()))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -57,137 +97,26 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Form {
-    /// `[len u32][rkyv]`.
+    /// 0.4.x's `ACK1`.
     Old,
     Current,
 }
 
-/// A record in the old form.
-fn encode_old(t: &TableLocations) -> Vec<u8> {
-    let payload = rkyv_encode(t);
-    let mut rec = Vec::with_capacity(4 + payload.len());
-    rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    rec.extend_from_slice(&payload);
-    rec
-}
-
-/// The last complete old-form record of a meta extent, as the releases that
-/// wrote it read it: a length running past the end is a torn append.
-fn old_last(data: &[u8]) -> Result<Option<TableLocations>> {
-    let mut last = None;
-    let mut buf = data;
-    while buf.len() >= 4 {
-        let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let Some(payload) = buf.get(4..4 + len) else {
-            break;
-        };
-        last = Some(payload);
-        buf = &buf[4 + len..];
-    }
-    last.map(|p| rkyv_decode::<TableLocations>(p).map_err(|e| anyhow!("the last old-form record ({} bytes) does not decode: {e}", p.len())))
-        .transpose()
-}
-
-/// What the copies of a meta extent hold.
-#[derive(Debug)]
-enum Held {
-    /// Nothing the server reads as a record (empty, or a current-form append
-    /// torn before its ack).
-    Nothing,
-    /// Current-form records: the server's reader decides.
-    Current,
-    /// The old-form record every copy agrees on.
-    Old(TableLocations),
-}
-
-/// The record every copy of an old-form extent agrees on.
-fn agreed(answers: Vec<Result<Option<TableLocations>>>) -> Result<Option<TableLocations>> {
-    let mut answers = answers.into_iter();
-    let first = answers.next().context("no copy")??;
-    for other in answers {
-        let other = other?;
-        let equal = match (&first, &other) {
-            (None, None) => true,
-            (Some(a), Some(b)) => same(a, b),
-            _ => false,
-        };
-        if !equal {
-            bail!(
-                "the copies give different last records (cursors {:?} and {:?})",
-                first.as_ref().map(|t| (t.vp_extent_id, t.vp_offset)),
-                other.as_ref().map(|t| (t.vp_extent_id, t.vp_offset))
-            );
-        }
-    }
-    Ok(first)
-}
-
-/// For bytes the old release wrote. Never for a damaged current-form record:
-/// the old release reads its head as a torn append, opens with no tables and
-/// publishes that.
-const OLD_RELEASE_REMEDY: &str = "open the partition once on the old release and flush it (the new \
-    last record is written to every replica), stop it, rerun";
-const IF_THIS_RELEASE: &str = "If this release wrote it, it is damaged and needs a replica that still \
-    holds the record";
-
-/// What a non-empty meta extent holds, from its full copies; `missing` of its
-/// replicas gave none.
-fn classify(copies: &[&[u8]], missing: usize) -> Result<Held> {
-    // What the server's reader makes of a copy: `Some(true)` a record,
-    // `Some(false)` nothing (empty or a torn append), `None` it refuses.
-    let server_reads = |c: &[u8]| checkpoint_record::last_record(c).ok().map(|r| r.payload.is_some());
-    // Current form: the server reads a record there, or it starts as one.
-    if copies.iter().any(|c| c.starts_with(&checkpoint_record::MAGIC) || server_reads(c) == Some(true)) {
-        return Ok(Held::Current);
-    }
-    if !copies.is_empty() && copies.iter().all(|c| server_reads(c).is_some()) {
-        return Ok(Held::Nothing);
-    }
-    // Old form: no CRC, so every replica has to say the same.
-    if missing > 0 || copies.is_empty() {
-        bail!(
-            "{} of its {} replicas gave a full copy, and none is in the current form. The old form \
-             has no CRC, so every replica is compared: bring the others back, or wait until the \
-             manager has caught them up, and rerun",
-            copies.len(),
-            copies.len() + missing
-        );
-    }
-    let old = agreed(copies.iter().map(|c| old_last(c)).collect()).with_context(|| {
-        format!(
-            "read as the old form (no CRC), its copies do not give one last record. If the old \
-             release wrote it: {OLD_RELEASE_REMEDY}. {IF_THIS_RELEASE}"
-        )
-    })?;
-    match old {
-        Some(t) => Ok(Held::Old(t)),
-        None => bail!(
-            "it holds bytes that are a checkpoint record in neither form, and is left as it is. If \
-             the old release wrote it (a first checkpoint torn before its ack): {OLD_RELEASE_REMEDY}. \
-             {IF_THIS_RELEASE}"
-        ),
-    }
-}
-
 /// The last record of meta extent `eid` in either form, if it holds one.
 async fn read_extent(sc: &StreamClient, eid: u64) -> Result<Option<(Form, TableLocations)>> {
-    let (_, end) = sc.read_committed_bytes_from_extent(eid, 0, 0).await?;
-    if end == 0 {
-        return Ok(None);
+    let current = match crate::read_last_record(sc, eid, rec::CURRENT, rec::decode_payload).await {
+        Ok(found) => return Ok(found.map(|t| (Form::Current, t))),
+        Err(e) => e,
+    };
+    match crate::read_last_record(sc, eid, rec::ACK1, decode_v1).await {
+        Ok(Some(old)) => Ok(Some((Form::Old, old.into_current()))),
+        Ok(None) => bail!("meta extent {eid}: no record of 0.4.x's form, and as this release's: {current:#}"),
+        Err(old) => bail!(
+            "meta extent {eid} holds bytes that are a checkpoint record in neither form, and is left \
+             as it is (a damaged record may be the partition's only checkpoint; it needs a replica \
+             that still holds the record). As this release's: {current:#}. As 0.4.x's: {old:#}"
+        ),
     }
-    let found = sc.read_range_copies(eid, 0, end).await?;
-    // Every member, not only the ones in service: this run's own seal leaves
-    // a replica that was down dark, and a dark replica is not read.
-    let ex = sc.get_extent_info(eid).await?;
-    let members = if ex.ec_converted { found.asked } else { ex.replicates.len() + ex.parity.len() };
-    let copies: Vec<&[u8]> = found.copies.iter().map(|c| &c.bytes[..]).collect();
-    let held = classify(&copies, members.saturating_sub(copies.len()))
-        .with_context(|| format!("meta extent {eid} ({end} bytes; short copies: {:?})", found.short))?;
-    Ok(match held {
-        Held::Nothing => None,
-        Held::Current => crate::read_last_checkpoint(sc, eid).await?.map(|t| (Form::Current, t)),
-        Held::Old(t) => Some((Form::Old, t)),
-    })
 }
 
 /// The last record of each meta extent holding one, with that extent, in
@@ -204,13 +133,13 @@ async fn read_records(sc: &StreamClient, meta_stream: u64) -> Result<Vec<(u64, F
 }
 
 fn same(a: &TableLocations, b: &TableLocations) -> bool {
-    (a.vp_extent_id, a.vp_offset, a.kind, &a.fence_floors) == (b.vp_extent_id, b.vp_offset, b.kind, &b.fence_floors)
+    (a.vp_extent_id, a.vp_offset, a.kind, &a.fence_floors, &a.leases)
+        == (b.vp_extent_id, b.vp_offset, b.kind, &b.fence_floors, &b.leases)
         && a.locs.iter().map(|l| (l.extent_id, l.offset, l.len)).eq(b.locs.iter().map(|l| (l.extent_id, l.offset, l.len)))
 }
 
-/// The record a partition whose last record is in the old form opens from,
-/// with its kind set.
-fn checkpoint_of(records: &[(u64, Form, TableLocations)], part_id: u64, keep_newest: bool) -> Result<TableLocations> {
+/// The record a partition whose last record is in the old form opens from.
+fn checkpoint_of(records: &[(u64, Form, TableLocations)]) -> Result<TableLocations> {
     let (_, _, last) = records.last().expect("non-empty");
     let listed = || records.iter().map(|(e, _, r)| (*e, r.kind, (r.vp_extent_id, r.vp_offset), r.locs.len())).collect::<Vec<_>>();
     match last.kind {
@@ -220,30 +149,14 @@ fn checkpoint_of(records: &[(u64, Form, TableLocations)], part_id: u64, keep_new
             if run > 1 {
                 bail!(
                     "{run} freeze records, (meta extent, kind, cursor, tables): {:?}; a merge whose \
-                     survivor has not opened since. Open it once on the old release (that open \
-                     publishes one record), stop it, rerun",
+                     survivor has not opened since. Open it once on 0.4.x (that open publishes one \
+                     record), stop it, rerun",
                     listed()
                 );
-            }
-            if records.iter().any(|(_, _, r)| r.kind == 0) {
-                bail!("a freeze record after a record with no kind, (meta extent, kind, cursor, tables): {:?}", listed());
             }
             Ok(last.clone())
         }
-        0 => {
-            if records.len() > 1 && !keep_newest {
-                bail!(
-                    "{} checkpoint records, (meta extent, kind, cursor, tables): {:?}; the last has no \
-                     kind (written before 0.3.0), so nothing says which supersedes which. A merge's \
-                     sources (the survivor has not opened since the merge): open it once on the old \
-                     release, stop it, rerun. Records of this partition alone (a deferred cut; the \
-                     old release would load both): rerun with --keep-newest {part_id}",
-                    records.len(),
-                    listed()
-                );
-            }
-            Ok(TableLocations { kind: CHECKPOINT_KIND_NORMAL, ..last.clone() })
-        }
+        0 => bail!("a checkpoint record with no kind, written before 0.3.0: convert it with 0.4.x's `autumn-convert checkpoint` first"),
         k => bail!("a checkpoint record of kind {k}, which no release wrote"),
     }
 }
@@ -299,8 +212,6 @@ pub async fn convert_partition(
     meta_stream: u64,
     max_extent_size: u64,
     dry_run: bool,
-    // The operator's word that several kind-0 records are this partition's own.
-    keep_newest: bool,
 ) -> Result<Outcome> {
     let sc = owner_client(manager_endpoint, pool, part_id, meta_stream, max_extent_size, dry_run).await?;
     let records = read_records(&sc, meta_stream).await.context("read checkpoint")?;
@@ -320,12 +231,12 @@ pub async fn convert_partition(
         }
         return Ok(Outcome::Already);
     }
-    let new = checkpoint_of(&records, part_id, keep_newest)?;
+    let new = checkpoint_of(&records)?;
     if dry_run {
         return Ok(Outcome::Converted);
     }
     let r = sc
-        .append(meta_stream, &checkpoint_record::encode(&new))
+        .append(meta_stream, &rec::encode(&new))
         .await
         .context("publish checkpoint")?;
     // Read it back from its extent, the way recovery will, before cutting.
@@ -345,10 +256,9 @@ pub async fn convert_partition(
     Ok(Outcome::Converted)
 }
 
-/// The reverse, for tests: the partition's last record appended again in the
-/// old form (to a fresh meta extent: the tail is sealed first), with no kind
-/// unless `keep_kind`, and, with `cut`, the meta stream cut before it — as the
-/// release that wrote that form leaves it.
+/// The reverse, for tests: the partition's last record appended again in
+/// 0.4.x's form with `kind` (to a fresh meta extent: the tail is sealed
+/// first), and, with `cut`, the meta stream cut before it — as 0.4.x leaves it.
 #[doc(hidden)]
 pub async fn downgrade_partition_for_tests(
     manager_endpoint: &str,
@@ -356,18 +266,15 @@ pub async fn downgrade_partition_for_tests(
     part_id: u64,
     meta_stream: u64,
     cut: bool,
-    keep_kind: bool,
+    kind: u32,
 ) -> Result<()> {
     let sc = owner_client(manager_endpoint, pool, part_id, meta_stream, 16 << 30, false).await?;
     let records = read_records(&sc, meta_stream).await?;
     let Some((_, _, last)) = records.last() else {
         bail!("no checkpoint to downgrade");
     };
-    let old = TableLocations {
-        kind: if keep_kind { last.kind } else { 0 },
-        ..last.clone()
-    };
-    let r = sc.append(meta_stream, &encode_old(&old)).await?;
+    let old = TableLocationsV1 { kind, ..TableLocationsV1::of(last) };
+    let r = sc.append(meta_stream, &rec::encode_payload(rec::ACK1, &rkyv_encode(&old))).await?;
     let info = sc.get_stream_info(meta_stream).await?;
     if cut && info.extent_ids.first() != Some(&r.extent_id) {
         truncate(&sc, meta_stream, r.extent_id).await?;
@@ -375,15 +282,26 @@ pub async fn downgrade_partition_for_tests(
     Ok(())
 }
 
-/// For tests: (in the old form, kind) of the last record of each meta extent
+/// For tests: the first half of a conversion, as a run stopped before its
+/// cut leaves it: the record appended in the current form, nothing cut.
+#[doc(hidden)]
+pub async fn append_converted_for_tests(manager_endpoint: &str, pool: Rc<ConnPool>, part_id: u64, meta_stream: u64) -> Result<()> {
+    let sc = owner_client(manager_endpoint, pool, part_id, meta_stream, 16 << 30, false).await?;
+    let records = read_records(&sc, meta_stream).await?;
+    let new = checkpoint_of(&records)?;
+    sc.append(meta_stream, &rec::encode(&new)).await?;
+    Ok(())
+}
+
+/// For tests: (in 0.4.x's form, kind) of the last record of each meta extent
 /// holding one.
 #[doc(hidden)]
 pub async fn records_for_tests(sc: &StreamClient, meta_stream: u64) -> Result<Vec<(bool, u32)>> {
     Ok(read_records(sc, meta_stream).await?.into_iter().map(|(_, form, t)| (form == Form::Old, t.kind)).collect())
 }
 
-/// For tests: the start of an old-form record appended to the meta stream, as
-/// a first checkpoint torn before its ack leaves it.
+/// For tests: the start of a 0.4.x record appended to the meta stream, as a
+/// first checkpoint torn before its ack leaves it.
 #[doc(hidden)]
 pub async fn append_torn_old_record_for_tests(
     manager_endpoint: &str,
@@ -392,7 +310,8 @@ pub async fn append_torn_old_record_for_tests(
     meta_stream: u64,
 ) -> Result<()> {
     let sc = owner_client(manager_endpoint, pool, part_id, meta_stream, 16 << 30, false).await?;
-    let whole = encode_old(&TableLocations { kind: CHECKPOINT_KIND_NORMAL, vp_extent_id: 1, ..Default::default() });
+    let old = TableLocationsV1 { kind: CHECKPOINT_KIND_NORMAL, vp_extent_id: 1, ..Default::default() };
+    let whole = rec::encode_payload(rec::ACK1, &rkyv_encode(&old));
     sc.append(meta_stream, &whole[..whole.len() - 3]).await?;
     Ok(())
 }
@@ -401,105 +320,68 @@ pub async fn append_torn_old_record_for_tests(
 mod tests {
     use super::*;
 
-    fn rec(eid: u64, kind: u32) -> (u64, Form, TableLocations) {
+    fn rec_of(eid: u64, kind: u32) -> (u64, Form, TableLocations) {
         (eid, Form::Old, TableLocations { kind, vp_extent_id: eid, ..Default::default() })
     }
 
     #[test]
     fn the_kind_says_which_old_record_is_the_checkpoint() {
         let (n, f) = (CHECKPOINT_KIND_NORMAL, CHECKPOINT_KIND_FREEZE);
-        let pick = |rs: &[(u64, Form, TableLocations)], keep| checkpoint_of(rs, 9, keep).map(|t| (t.vp_extent_id, t.kind));
+        let pick = |rs: &[(u64, Form, TableLocations)]| checkpoint_of(rs).map(|t| (t.vp_extent_id, t.kind));
         // A normal last record supersedes whatever precedes it.
-        assert_eq!(pick(&[rec(1, 0), rec(2, n)], false).unwrap(), (2, n));
-        assert_eq!(pick(&[rec(1, f), rec(2, n)], false).unwrap(), (2, n));
+        assert_eq!(pick(&[rec_of(1, f), rec_of(2, n)]).unwrap(), (2, n));
         // One freeze record after a normal one; several are a merge's sources.
-        assert_eq!(pick(&[rec(1, n), rec(2, f)], false).unwrap(), (2, f));
-        assert!(pick(&[rec(1, f), rec(2, f)], false).is_err());
-        assert!(pick(&[rec(1, 0), rec(2, f)], false).is_err());
-        // No kind: alone it becomes normal; beside others only on the operator's word.
-        assert_eq!(pick(&[rec(1, 0)], false).unwrap(), (1, n));
-        assert!(pick(&[rec(1, 0), rec(2, 0)], false).is_err());
-        assert_eq!(pick(&[rec(1, 0), rec(2, 0)], true).unwrap(), (2, n));
-        assert!(pick(&[rec(1, 7)], false).is_err());
+        assert_eq!(pick(&[rec_of(1, n), rec_of(2, f)]).unwrap(), (2, f));
+        assert!(pick(&[rec_of(1, f), rec_of(2, f)]).is_err());
+        // No kind: written before 0.3.0, not this tool's.
+        assert!(pick(&[rec_of(1, 0)]).is_err());
+        assert!(pick(&[rec_of(1, 7)]).is_err());
     }
 
-    fn t(vp: u64) -> TableLocations {
-        TableLocations { kind: CHECKPOINT_KIND_NORMAL, vp_extent_id: vp, ..Default::default() }
-    }
-
-    fn old_vp(copies: &[&[u8]], missing: usize) -> Result<Option<u64>> {
-        classify(copies, missing).map(|h| match h {
-            Held::Old(t) => Some(t.vp_extent_id),
-            other => panic!("not old form: {other:?}"),
-        })
-    }
-
-    /// An old-form record has no CRC: only every replica agreeing vouches for it.
-    #[test]
-    fn old_form_copies_must_all_answer_and_give_the_same_last_record() {
-        let two = [encode_old(&t(1)), encode_old(&t(2))].concat();
-        assert_eq!(old_vp(&[&two], 0).unwrap(), Some(2));
-        assert_eq!(old_vp(&[&two, &two, &two], 0).unwrap(), Some(2));
-        // One copy's last length flipped upward: it reads as torn there, and
-        // answers the record before.
-        let mut stale = two.clone();
-        stale[encode_old(&t(1)).len() + 3] ^= 0x40;
-        assert_eq!(old_vp(&[&stale], 0).unwrap(), Some(1), "non-vacuity: alone it is believed");
-        assert!(old_vp(&[&two, &stale, &two], 0).is_err());
-        assert!(old_vp(&[&stale, &two], 0).is_err());
-        // The same copy with the others unreachable or short is not "alone".
-        assert!(old_vp(&[&stale], 2).is_err());
-        assert!(old_vp(&[&two, &two], 1).is_err());
-        assert!(old_vp(&[], 3).is_err());
-        // A copy whose last record does not decode.
-        let mut rotted = two.clone();
-        let n = rotted.len();
-        for b in &mut rotted[n - 20..] {
-            *b ^= 0xA5;
-        }
-        assert!(old_vp(&[&two, &rotted], 0).is_err());
-    }
-
-    /// Bytes that are a record in neither form are refused, never cut: a
-    /// first old-form checkpoint torn before its ack and a current-form
-    /// extent with a damaged head look the same, and the second may be the
-    /// partition's only checkpoint.
-    #[test]
-    fn bytes_that_are_no_record_in_either_form_are_refused() {
-        let torn_old = &encode_old(&t(1))[..10];
-        let e = classify(&[torn_old, torn_old], 0).unwrap_err();
-        assert!(format!("{e:#}").contains("neither form"), "{e:#}");
-
-        // The partition's only checkpoint, current form, its magic and its
-        // CRC damaged on the only copy.
-        let mut damaged = checkpoint_record::encode(&t(7));
-        damaged[0] ^= 0x01;
-        let n = damaged.len();
-        damaged[n - 1] ^= 0x01;
-        assert!(old_last(&damaged).unwrap().is_none(), "non-vacuity: as old form it reads as a torn first append");
-        let e = classify(&[&damaged], 0).unwrap_err();
-        assert!(format!("{e:#}").contains("neither form"), "{e:#}");
-        // The same with the other replicas unreachable.
-        assert!(classify(&[&damaged], 2).is_err());
-    }
+    /// The bytes of a 0.4.x record: a `TableLocations` of 0.4.0's shape (one
+    /// table (3, 4, 5), cursor (6, 7), normal, one fence floor (8, 9)) in the
+    /// `ACK1` envelope, produced by encoding the frozen copy when it was made
+    /// equal to 0.4.0's (same layout and rkyv version). A change to the frozen
+    /// shape breaks this, not a 0.4.x cluster's conversion.
+    const GOLDEN_0_4: &str = "41434b31500000005000000003000000000000000400000000000000050000000000000008000000000000000900000000000000d8ffffff010000000600000000000000070000000000000001000000d4ffffff0100000000000000c28a1d11";
 
     #[test]
-    fn a_current_form_extent_is_left_to_the_servers_reader() {
-        let rec = checkpoint_record::encode(&t(5));
-        assert!(matches!(classify(&[&rec], 0), Ok(Held::Current)));
-        // Damaged past its magic: still current form (the reader refuses it).
-        let mut bad = rec.clone();
-        bad[20] ^= 0x01;
-        assert!(matches!(classify(&[&bad], 0), Ok(Held::Current)));
-        // Its magic damaged on every copy and the CRC still vouching for it.
-        let mut no_magic = rec.clone();
-        no_magic[1] ^= 0x01;
-        assert!(matches!(classify(&[&no_magic, &no_magic], 0), Ok(Held::Current)));
-        // Only a current-form append torn before its ack: the server reads
-        // no record there, and neither does this.
-        assert!(matches!(classify(&[&rec[..9]], 0), Ok(Held::Current)));
-        assert!(matches!(classify(&[&rec[..2]], 0), Ok(Held::Nothing)));
-        // One good copy is enough to say the form, whatever answered.
-        assert!(matches!(classify(&[&rec], 2), Ok(Held::Current)));
+    fn the_frozen_0_4_shape_reads_0_4_bytes() {
+        let bytes: Vec<u8> = (0..GOLDEN_0_4.len()).step_by(2).map(|i| u8::from_str_radix(&GOLDEN_0_4[i..i + 2], 16).unwrap()).collect();
+        let payload = rec::last_record_in(rec::ACK1, &bytes).unwrap().payload.unwrap();
+        let old = decode_v1(payload).unwrap();
+        assert_eq!(
+            old,
+            TableLocationsV1 {
+                locs: vec![SstLocationV1 { extent_id: 3, offset: 4, len: 5 }],
+                vp_extent_id: 6,
+                vp_offset: 7,
+                kind: CHECKPOINT_KIND_NORMAL,
+                fence_floors: vec![(8, 9)],
+            }
+        );
+        assert_eq!(rec::encode_payload(rec::ACK1, &rkyv_encode(&old)), bytes);
+    }
+
+    /// 0.4.x's record converts field for field, with an empty lease table.
+    #[test]
+    fn a_0_4_record_converts_field_for_field() {
+        let old = TableLocationsV1 {
+            locs: vec![SstLocationV1 { extent_id: 3, offset: 4, len: 5 }],
+            vp_extent_id: 6,
+            vp_offset: 7,
+            kind: CHECKPOINT_KIND_FREEZE,
+            fence_floors: vec![(8, 9)],
+        };
+        let bytes = rec::encode_payload(rec::ACK1, &rkyv_encode(&old));
+        let payload = rec::last_record_in(rec::ACK1, &bytes).unwrap().payload.unwrap();
+        let new = decode_v1(payload).unwrap().into_current();
+        assert_eq!(new.locs.iter().map(|l| (l.extent_id, l.offset, l.len)).collect::<Vec<_>>(), vec![(3, 4, 5)]);
+        assert_eq!((new.vp_extent_id, new.vp_offset, new.kind, new.fence_floors.clone()), (6, 7, CHECKPOINT_KIND_FREEZE, vec![(8, 9)]));
+        assert_eq!(new.leases, Default::default());
+        assert_eq!(TableLocationsV1::of(&new), old);
+        // This release refuses it and names the tool.
+        let e = rec::last_checkpoint(&bytes).unwrap_err();
+        assert!(e.contains("autumn-convert checkpoint"), "{e}");
     }
 }

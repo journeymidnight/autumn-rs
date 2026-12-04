@@ -1,6 +1,6 @@
-//! `autumn-convert checkpoint`: a partition whose checkpoint was written
-//! before 0.4.0 (no CRC; before 0.3.0 no kind either) does not open;
-//! converted, it opens with every value, and a rerun changes nothing.
+//! `autumn-convert checkpoint`: a partition whose checkpoint 0.4.x wrote
+//! (envelope `ACK1`) does not open; converted, it opens with every value, and
+//! a rerun changes nothing. Damaged bytes are refused and left as they are.
 
 mod support;
 
@@ -11,29 +11,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use autumn_partition_server::checkpoint_convert::{
-    append_torn_old_record_for_tests, convert_partition, downgrade_partition_for_tests, records_for_tests, Outcome,
+    append_converted_for_tests, append_torn_old_record_for_tests, convert_partition, downgrade_partition_for_tests,
+    records_for_tests, Outcome,
 };
 use autumn_partition_server::PartitionServer;
 use autumn_rpc::client::RpcClient;
-use autumn_rpc::partition_rpc::{CHECKPOINT_KIND_NORMAL, CODE_NOT_FOUND, CODE_OK};
+use autumn_rpc::partition_rpc::{CHECKPOINT_KIND_FREEZE, CHECKPOINT_KIND_NORMAL, CODE_NOT_FOUND, CODE_OK};
 use autumn_stream::{ConnPool, StreamClient};
 use support::*;
 
 const PART: u64 = 1461;
-/// Two kind-0 records of its own (a deferred cut).
-const PAIRED: u64 = 1462;
-/// A 0.3.x record: a kind, no CRC.
-const KINDED: u64 = 1463;
-/// Never checkpointed; its first old-form checkpoint append was torn.
+/// Two 0.4.x freeze records: a merge whose survivor has not opened since.
+const MERGED: u64 = 1462;
+/// Never checkpointed; its first 0.4.x checkpoint append was torn.
 const TORN: u64 = 1464;
 /// Current form, the head of its only checkpoint damaged on its only copy.
 const ROTTED: u64 = 1465;
 /// Current form, untouched: it opens whenever the server runs.
 const CONTROL: u64 = 1466;
+/// A conversion stopped between its append and its cut.
+const STOPPED: u64 = 1467;
 const KEYS: usize = 30;
-/// (in the old form, kind) of a record.
-const OLD_NO_KIND: (bool, u32) = (true, 0);
+/// (in 0.4.x's form, kind) of a record.
 const OLD_NORMAL: (bool, u32) = (true, CHECKPOINT_KIND_NORMAL);
+const OLD_FREEZE: (bool, u32) = (true, CHECKPOINT_KIND_FREEZE);
 const CURRENT: (bool, u32) = (false, CHECKPOINT_KIND_NORMAL);
 
 fn spawn_ps(mgr_addr: SocketAddr, ps_addr: SocketAddr, stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
@@ -122,26 +123,24 @@ async fn opens(router: &PsRouter, part: u64, key: &[u8], within: Duration) -> bo
 }
 
 #[test]
-fn an_old_form_checkpoint_is_refused_until_converted() {
+fn a_0_4_checkpoint_is_refused_until_converted() {
     let mgr_addr = pick_addr();
     let en_addr = pick_addr();
     start_manager(mgr_addr);
     let dir = tempfile::tempdir().expect("tempdir");
     start_extent_node(en_addr, dir.path().to_path_buf(), 1);
-    let (meta, paired_meta, kinded_meta, rotted_meta) = compio::runtime::Runtime::new().unwrap().block_on(async {
+    let (meta, merged_meta, rotted_meta, stopped_meta) = compio::runtime::Runtime::new().unwrap().block_on(async {
         let mgr = RpcClient::connect_as(mgr_addr, autumn_rpc::version_hello::Role::Admin, None).await.expect("mgr");
         let _ = register_node(&mgr, &en_addr.to_string(), "uuid-convert-kind").await;
-        let (log, row, meta) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
-        upsert_partition(&mgr, PART, log, row, meta, b"", b"m").await;
-        let (log2, row2, meta2) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
-        upsert_partition(&mgr, PAIRED, log2, row2, meta2, b"m", b"q").await;
-        let (log3, row3, meta3) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
-        upsert_partition(&mgr, KINDED, log3, row3, meta3, b"q", b"r").await;
-        let (log4, row4, meta4) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
-        upsert_partition(&mgr, ROTTED, log4, row4, meta4, b"r", b"s").await;
-        let (log5, row5, meta5) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
-        upsert_partition(&mgr, CONTROL, log5, row5, meta5, b"s", b"t").await;
-        (meta, meta2, meta3, meta4)
+        let mut metas = Vec::new();
+        for (part, start, end) in
+            [(PART, &b""[..], &b"m"[..]), (MERGED, b"m", b"r"), (ROTTED, b"r", b"s"), (CONTROL, b"s", b"sm"), (STOPPED, b"sm", b"t")]
+        {
+            let (log, row, meta) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
+            upsert_partition(&mgr, part, log, row, meta, start, end).await;
+            metas.push(meta);
+        }
+        (metas[0], metas[1], metas[2], metas[4])
     });
 
     let ps_addr = pick_addr();
@@ -153,14 +152,14 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
             psr_put(&router, PART, key(i).as_bytes(), b"flushed").await;
         }
         psr_flush(&router, PART).await;
-        psr_put(&router, PAIRED, b"paired", b"p").await;
-        psr_flush(&router, PAIRED).await;
-        psr_put(&router, KINDED, b"q-kinded", b"k").await;
-        psr_flush(&router, KINDED).await;
+        psr_put(&router, MERGED, b"merged", b"m").await;
+        psr_flush(&router, MERGED).await;
         psr_put(&router, ROTTED, b"r-rotted", b"r").await;
         psr_flush(&router, ROTTED).await;
         psr_put(&router, CONTROL, b"s-control", b"c").await;
         psr_flush(&router, CONTROL).await;
+        psr_put(&router, STOPPED, b"st-stopped", b"s").await;
+        psr_flush(&router, STOPPED).await;
         // In the log only: the converted cursor must still replay it.
         for i in 0..KEYS / 2 {
             psr_put(&router, PART, key(i).as_bytes(), b"logged").await;
@@ -169,7 +168,7 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
     stop_ps(&stop, join);
 
     // A partition no PS has opened yet (a stop writes a checkpoint): all its
-    // meta stream will hold is the start of an old-form record.
+    // meta stream will hold is the start of a 0.4.x record.
     let torn_meta = compio::runtime::Runtime::new().unwrap().block_on(async {
         let mgr = RpcClient::connect_as(mgr_addr, autumn_rpc::version_hello::Role::Admin, None).await.expect("mgr");
         let (log, row, meta) = (create_stream(&mgr, 1).await, create_stream(&mgr, 1).await, create_stream(&mgr, 1).await);
@@ -181,18 +180,18 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let pool = Rc::new(ConnPool::new());
         assert_eq!(records(mgr_addr, meta).await, vec![CURRENT], "non-vacuity: this build wrote the current form");
-        downgrade_partition_for_tests(&mgr_ep, pool.clone(), PART, meta, true, false).await.expect("downgrade");
-        assert_eq!(records(mgr_addr, meta).await, vec![OLD_NO_KIND], "the pre-0.3.0 shape");
-        downgrade_partition_for_tests(&mgr_ep, pool.clone(), PAIRED, paired_meta, true, false).await.expect("downgrade");
-        downgrade_partition_for_tests(&mgr_ep, pool.clone(), PAIRED, paired_meta, false, false).await.expect("downgrade");
-        assert_eq!(records(mgr_addr, paired_meta).await, vec![OLD_NO_KIND, OLD_NO_KIND], "a deferred cut's pair");
-        downgrade_partition_for_tests(&mgr_ep, pool.clone(), KINDED, kinded_meta, true, true).await.expect("downgrade");
-        assert_eq!(records(mgr_addr, kinded_meta).await, vec![OLD_NORMAL], "the 0.3.x shape");
+        downgrade_partition_for_tests(&mgr_ep, pool.clone(), PART, meta, true, CHECKPOINT_KIND_NORMAL).await.expect("downgrade");
+        assert_eq!(records(mgr_addr, meta).await, vec![OLD_NORMAL], "the 0.4.x shape");
+        downgrade_partition_for_tests(&mgr_ep, pool.clone(), MERGED, merged_meta, true, CHECKPOINT_KIND_FREEZE).await.expect("downgrade");
+        downgrade_partition_for_tests(&mgr_ep, pool.clone(), MERGED, merged_meta, false, CHECKPOINT_KIND_FREEZE).await.expect("downgrade");
+        assert_eq!(records(mgr_addr, merged_meta).await, vec![OLD_FREEZE, OLD_FREEZE], "a merge's two sources");
         append_torn_old_record_for_tests(&mgr_ep, pool.clone(), TORN, torn_meta).await.expect("torn append");
+        downgrade_partition_for_tests(&mgr_ep, pool.clone(), STOPPED, stopped_meta, true, CHECKPOINT_KIND_NORMAL).await.expect("downgrade");
+        append_converted_for_tests(&mgr_ep, pool.clone(), STOPPED, stopped_meta).await.expect("half a conversion");
+        assert_eq!(records(mgr_addr, stopped_meta).await, vec![OLD_NORMAL, CURRENT], "stopped before its cut");
     });
     // ROTTED: the extent's first four bytes and its last record's CRC, which
-    // no later record supersedes. Read as the old form, those bytes are a
-    // torn first append.
+    // no later record supersedes.
     let (rotted_file, rotted_orig, rotted_bytes) = compio::runtime::Runtime::new().unwrap().block_on(async {
         assert_eq!(records(mgr_addr, rotted_meta).await, vec![CURRENT]);
         let eid = *meta_extents(mgr_addr, rotted_meta).await.last().expect("meta extent");
@@ -200,7 +199,7 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
         let orig = std::fs::read(&file).expect("read meta .dat");
         let mut bytes = orig.clone();
         let n = bytes.len();
-        assert!(n > 16 && &bytes[..4] == b"ACK1", "non-vacuity: a current-form record");
+        assert!(n > 16 && &bytes[..4] == b"ACK2", "non-vacuity: a current-form record");
         for b in &mut bytes[..4] {
             *b ^= 0x5A;
         }
@@ -209,64 +208,57 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
         (file, orig, bytes)
     });
 
-    // This build does not open it.
+    // This build does not open 0.4.x's record; a torn one is no record.
     let ps_addr = pick_addr();
     let stop = Arc::new(AtomicBool::new(false));
     let join = spawn_ps(mgr_addr, ps_addr, stop.clone());
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let router = PsRouter::new(mgr_addr, ps_addr);
         assert!(opens(&router, CONTROL, b"s-control", Duration::from_secs(30)).await, "control: this server opens a current-form partition");
-        assert!(!opens(&router, PART, key(0).as_bytes(), Duration::from_secs(5)).await, "a record with no kind must not open");
+        assert!(serves(&router, TORN, Duration::from_secs(30)).await, "a torn first append is no checkpoint");
+        assert!(!opens(&router, PART, key(0).as_bytes(), Duration::from_secs(5)).await, "a 0.4.x record must not open");
+        assert!(!opens(&router, STOPPED, b"st-stopped", Duration::from_secs(2)).await, "a 0.4.x record before the current one must not open");
         assert!(!serves(&router, ROTTED, Duration::from_secs(2)).await, "a damaged checkpoint must not open");
-        assert!(!opens(&router, KINDED, b"q-kinded", Duration::from_secs(2)).await, "a record with no CRC must not open");
     });
     stop_ps(&stop, join);
 
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let pool = Rc::new(ConnPool::new());
-        let dry = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, true, false).await.expect("dry run");
+        let dry = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, true).await.expect("dry run");
         assert_eq!(dry, Outcome::Converted);
-        assert_eq!(records(mgr_addr, meta).await, vec![OLD_NO_KIND], "a dry run writes nothing");
-        let r = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, false, false).await.expect("convert");
+        assert_eq!(records(mgr_addr, meta).await, vec![OLD_NORMAL], "a dry run writes nothing");
+        let r = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, false).await.expect("convert");
         assert_eq!(r, Outcome::Converted);
         assert_eq!(records(mgr_addr, meta).await, vec![CURRENT]);
-        let r = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, false, false).await.expect("rerun");
+        let r = convert_partition(&mgr_ep, pool.clone(), PART, meta, 16 << 30, false).await.expect("rerun");
         assert_eq!(r, Outcome::Already);
         assert_eq!(records(mgr_addr, meta).await, vec![CURRENT]);
 
-        // Two records: which supersedes which is the operator's word.
-        let e = convert_partition(&mgr_ep, pool.clone(), PAIRED, paired_meta, 16 << 30, false, false)
+        // Two freeze records cannot become one record.
+        let e = convert_partition(&mgr_ep, pool.clone(), MERGED, merged_meta, 16 << 30, false)
             .await
-            .expect_err("two kind-0 records must be refused");
-        assert!(format!("{e:#}").contains("--keep-newest 1462"), "{e:#}");
-        assert_eq!(records(mgr_addr, paired_meta).await, vec![OLD_NO_KIND, OLD_NO_KIND], "a refusal writes nothing");
-        let r = convert_partition(&mgr_ep, pool.clone(), PAIRED, paired_meta, 16 << 30, false, true)
-            .await
-            .expect("keep newest");
-        assert_eq!(r, Outcome::Converted);
-        assert_eq!(records(mgr_addr, paired_meta).await, vec![CURRENT]);
+            .expect_err("a merge's two sources must be refused");
+        assert!(format!("{e:#}").contains("2 freeze records"), "{e:#}");
+        assert_eq!(records(mgr_addr, merged_meta).await, vec![OLD_FREEZE, OLD_FREEZE], "a refusal writes nothing");
 
-        // A 0.3.x record already says what it is: only its form changes.
-        let r = convert_partition(&mgr_ep, pool.clone(), KINDED, kinded_meta, 16 << 30, false, false).await.expect("convert");
-        assert_eq!(r, Outcome::Converted);
-        assert_eq!(records(mgr_addr, kinded_meta).await, vec![CURRENT]);
-        let r = convert_partition(&mgr_ep, pool.clone(), KINDED, kinded_meta, 16 << 30, false, false).await.expect("rerun");
-        assert_eq!(r, Outcome::Already);
+        assert_eq!(convert_partition(&mgr_ep, pool.clone(), TORN, torn_meta, 16 << 30, false).await.expect("torn"), Outcome::Empty);
+
+        // A run stopped before its cut: the rerun only cuts.
+        assert_eq!(convert_partition(&mgr_ep, pool.clone(), STOPPED, stopped_meta, 16 << 30, true).await.expect("dry"), Outcome::Cut);
+        assert_eq!(records(mgr_addr, stopped_meta).await, vec![OLD_NORMAL, CURRENT], "a dry run cuts nothing");
+        assert_eq!(convert_partition(&mgr_ep, pool.clone(), STOPPED, stopped_meta, 16 << 30, false).await.expect("cut"), Outcome::Cut);
+        assert_eq!(records(mgr_addr, stopped_meta).await, vec![CURRENT]);
 
         // Bytes that are a record in neither form: refused and left as they
-        // are, whether the old release tore its first checkpoint (TORN) or
-        // this release's only checkpoint is damaged (ROTTED). Cutting them
-        // would delete ROTTED's tables.
-        for (part, meta_stream) in [(TORN, torn_meta), (ROTTED, rotted_meta)] {
-            let before = meta_extents(mgr_addr, meta_stream).await;
-            for dry_run in [true, false] {
-                let e = convert_partition(&mgr_ep, pool.clone(), part, meta_stream, 16 << 30, dry_run, false)
-                    .await
-                    .expect_err("bytes in neither form must be refused");
-                assert!(format!("{e:#}").contains("neither form"), "partition {part}: {e:#}");
-            }
-            assert_eq!(meta_extents(mgr_addr, meta_stream).await, before, "partition {part}: a refusal cuts nothing");
+        // are. Cutting them would delete ROTTED's tables.
+        let before = meta_extents(mgr_addr, rotted_meta).await;
+        for dry_run in [true, false] {
+            let e = convert_partition(&mgr_ep, pool.clone(), ROTTED, rotted_meta, 16 << 30, dry_run)
+                .await
+                .expect_err("bytes in neither form must be refused");
+            assert!(format!("{e:#}").contains("neither form"), "{e:#}");
         }
+        assert_eq!(meta_extents(mgr_addr, rotted_meta).await, before, "a refusal cuts nothing");
         assert!(std::fs::read(&rotted_file).expect("read meta .dat") == rotted_bytes, "ROTTED's extent is byte for byte as it was");
     });
 
@@ -281,12 +273,8 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
             let want: &[u8] = if i < KEYS / 2 { b"logged" } else { b"flushed" };
             assert_eq!((r.code, r.value.as_slice()), (CODE_OK, want), "{}", key(i));
         }
-        let r = psr_get(&router, PAIRED, b"paired").await;
-        assert_eq!((r.code, r.value.as_slice()), (CODE_OK, &b"p"[..]));
-        assert!(opens(&router, KINDED, b"q-kinded", Duration::from_secs(30)).await, "the converted 0.3.x partition never opened");
-        let r = psr_get(&router, KINDED, b"q-kinded").await;
-        assert_eq!((r.code, r.value.as_slice()), (CODE_OK, &b"k"[..]));
         assert!(opens(&router, CONTROL, b"s-control", Duration::from_secs(30)).await, "control");
+        assert!(opens(&router, STOPPED, b"st-stopped", Duration::from_secs(30)).await, "the partition whose run stopped before its cut");
         // ROTTED lost nothing: with its bytes back, this server's next
         // attempt opens it with its table.
         assert!(!serves(&router, ROTTED, Duration::from_secs(1)).await, "still damaged");
@@ -294,55 +282,4 @@ fn an_old_form_checkpoint_is_refused_until_converted() {
         assert!(opens(&router, ROTTED, b"r-rotted", Duration::from_secs(60)).await, "ROTTED never opened once its bytes were back");
     });
     stop_ps(&stop, join);
-}
-
-/// The old form has no CRC, so its copies are the only check on one another:
-/// with a replica down the tool converts nothing, also though its own seal of
-/// the tail then leaves that replica out of service.
-#[test]
-fn an_old_form_record_is_not_converted_with_a_replica_missing() {
-    const P: u64 = 1471;
-    let mgr_addr = pick_addr();
-    start_manager(mgr_addr);
-    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().expect("tempdir")).collect();
-    let mut nodes = Vec::new();
-    let meta = compio::runtime::Runtime::new().unwrap().block_on(async {
-        let mgr = RpcClient::connect_as(mgr_addr, autumn_rpc::version_hello::Role::Admin, None).await.expect("mgr");
-        for (i, d) in dirs.iter().enumerate() {
-            let addr = pick_addr();
-            nodes.push(start_extent_node_stoppable(addr, d.path().to_path_buf(), (i + 1) as u64));
-            let _ = register_node(&mgr, &addr.to_string(), &format!("uuid-convert-missing-{i}")).await;
-        }
-        let (log, row, meta) = (create_stream(&mgr, 3).await, create_stream(&mgr, 3).await, create_stream(&mgr, 3).await);
-        upsert_partition(&mgr, P, log, row, meta, b"", b"\xff").await;
-        meta
-    });
-    let ps_addr = pick_addr();
-    let stop = Arc::new(AtomicBool::new(false));
-    let join = spawn_ps(mgr_addr, ps_addr, stop.clone());
-    compio::runtime::Runtime::new().unwrap().block_on(async {
-        let router = PsRouter::new(mgr_addr, ps_addr);
-        psr_put(&router, P, b"k", b"v").await;
-        psr_flush(&router, P).await;
-    });
-    stop_ps(&stop, join);
-
-    let mgr_ep = mgr_addr.to_string();
-    compio::runtime::Runtime::new().unwrap().block_on(async {
-        let pool = Rc::new(ConnPool::new());
-        downgrade_partition_for_tests(&mgr_ep, pool.clone(), P, meta, true, true).await.expect("downgrade");
-        assert_eq!(records(mgr_addr, meta).await, vec![OLD_NORMAL], "the 0.3.x shape, on three replicas");
-        let before = meta_extents(mgr_addr, meta).await;
-
-        let (down, thread) = nodes.pop().expect("a node");
-        down.shutdown();
-        thread.join().expect("join EN");
-        for dry_run in [true, false, false] {
-            let e = convert_partition(&mgr_ep, pool.clone(), P, meta, 16 << 30, dry_run, false)
-                .await
-                .expect_err("two of three replicas must not be enough");
-            assert!(format!("{e:#}").contains("2 of its 3 replicas"), "{e:#}");
-        }
-        assert_eq!(meta_extents(mgr_addr, meta).await, before, "a refusal appends and cuts nothing");
-    });
 }

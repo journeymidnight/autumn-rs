@@ -920,8 +920,7 @@ pub struct TableLocations {
     pub vp_offset: u64,
     /// `CHECKPOINT_KIND_NORMAL` or `CHECKPOINT_KIND_FREEZE`. Recovery takes
     /// the newest normal record alone, or the run of freeze records after it
-    /// (a merge's sources). 0 was a record from before 0.3.0; `autumn-convert
-    /// checkpoint` gives it a kind.
+    /// (a merge's sources).
     pub kind: u32,
     /// Snapshot of the partition's per-ino fence
     /// floors `(ino, lease_epoch)` at checkpoint time. Recovery seeds
@@ -931,6 +930,9 @@ pub struct TableLocations {
     /// epoch bumps (rare), so this stays small. Empty in legacy
     /// checkpoints. rkyv struct change ⇒ same-commit cluster upgrade.
     pub fence_floors: Vec<(u64, u64)>,
+    /// The partition's lease table: the held writer slots and the counters
+    /// replay starts from (`crate::lease_rpc`).
+    pub leases: crate::lease_rpc::LeaseCheckpoint,
 }
 
 // ── Helper: extract part_id from any partition RPC payload ─────────────────

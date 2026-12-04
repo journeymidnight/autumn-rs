@@ -97,7 +97,7 @@ fn records(dat: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut at = 0usize;
     while at < dat.len() {
-        assert_eq!(&dat[at..at + 4], b"ACK1", "a record starts at {at}");
+        assert_eq!(&dat[at..at + 4], b"ACK2", "a record starts at {at}");
         let len = u32::from_le_bytes(dat[at + 4..at + 8].try_into().unwrap()) as usize;
         out.push((at, len));
         at += 16 + len;

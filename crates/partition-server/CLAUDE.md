@@ -1268,13 +1268,21 @@ aborted freeze. Any other kind refuses the open.
 repair tools and the tests use it):
 
 ```text
-[magic b"ACK1"][len u32 LE][len u32 LE][rkyv TableLocations][crc32c u32 LE]
+[magic b"ACK2"][len u32 LE][len u32 LE][rkyv TableLocations][crc32c u32 LE]
 ```
 
-The CRC covers one length and the payload. The length is written twice
-because the payload has none of its own: with one, a length bit flipped upward
-points past the extent's end, which is exactly what an append torn before its
-ack looks like, and the record before it stood in with no other copy asked.
+The CRC covers the magic, one length and the payload. The length is written
+twice because the payload has none of its own: with one, a length bit flipped
+upward points past the extent's end, which is exactly what an append torn
+before its ack looks like, and the record before it stood in with no other copy
+asked. The CRC starts from the magic so that it says which form a record is
+in: a damaged magic is still read through the CRC, and 0.4.x's `ACK1` record,
+whose CRC covers no magic and whose `TableLocations` has no lease table, never
+passes it. Read as this form, that payload could decode without an error and
+mean something else; instead an intact `ACK1` record (its own CRC matches) is
+refused, naming `autumn-convert checkpoint` (`WRITTEN_BY_0_4`), and a torn
+`ACK1` append is a torn append. `TableLocations.leases` is the lease table
+(`autumn_rpc::lease_rpc::LeaseCheckpoint`), empty until leases are issued.
 
 A meta extent is read whole, over its committed length
 (`read_last_checkpoint`, `read_committed_bytes_from_extent`), and walked from
@@ -1306,6 +1314,12 @@ answer:
   the acked point, so another copy can hold that append whole; taking it is
   the same gain a seal makes (manager CLAUDE.md, "Phantom-commit").
 
+A copy holding an intact 0.4.x (`ACK1`) record refuses the extent whatever the
+other copies read (`pick_copy`): its `ACK1` record with both lengths damaged
+alike on another copy reads as a torn append, no checkpoint, and must not
+stand for the copy that holds it whole (the converter then reads the extent
+with `ACK1`'s rules, under which the whole copy reads further).
+
 Every copy that cannot say or is short is logged at ERROR with its reason,
 whichever copy the answer came from. Replicas that do not answer at all are
 not waited for: the answer is the best of those that do, as for any read.
@@ -1317,10 +1331,11 @@ rotted it opened with no tables and the next flush published that empty list.
 There is no operator command to give a checkpoint up: the record before it
 can name tables whose row extents are gone.
 
-An extent that does not start with a record is refused. It was written
-before 0.4.0 (`[len][rkyv]`, no CRC; `autumn-convert checkpoint`, docs/ops.md)
-or is a damaged record; the error names both, and the tool converts the first
-and refuses the second. The server reads one form.
+An extent that does not start with a record is refused (written before 0.4.0,
+or damaged). An `ACK1` record is refused by name: `autumn-convert checkpoint`
+(docs/ops.md) converts it, reading it with this module's reader
+(`read_last_record` with `checkpoint_record::ACK1`), and refuses bytes that are
+a record in neither form. The server reads one form.
 
 Not done:
 - A replica whose copy was damaged or short is logged at ERROR, not reported
@@ -1329,7 +1344,9 @@ Not done:
 
 Tests: `autumn_rpc::checkpoint_record::tests` (every cut of a torn append;
 every bit of both lengths and of the magic; every other byte of the last
-record; superseded damage; both lengths damaged alike; the old form refused);
+record; superseded damage; both lengths damaged alike; the old form refused;
+0.4.x's `ACK1` refused by name); `a_0_4_record_on_any_copy_refuses_the_extent`
+(red when `pick_copy` lets a torn-looking `ACK1` copy stand);
 `crates/manager/tests/system_meta_record_rot_reopen.rs` — the only copy rotted
 fails the open, and opens once the bytes are back; the copy read first rotted
 opens from another; one length flipped past the end on the only copy opens

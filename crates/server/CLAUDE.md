@@ -598,38 +598,33 @@ format it produces and holds the old form itself:
   with the manager). Test:
   `crates/manager/tests/convert_disk_records.rs`.
 
-- `checkpoint --manager … --cluster-secret-file …` (anything before 0.4.0 →
-  0.4.0): each partition's checkpoint record from the old form (`[len][rkyv]`,
-  no CRC; before 0.3.0 no kind either) to the enveloped one
-  (`autumn_rpc::checkpoint_record`). Per partition: owner lock, fence + seal
+- `checkpoint --manager … --cluster-secret-file …` (0.4.x → 0.5.0): each
+  partition's checkpoint record from 0.4.x's envelope `ACK1` to `ACK2`, with
+  an empty lease table (`autumn_partition_server::checkpoint_convert`, which
+  holds 0.4.x's `TableLocations`). Only 0.4.x's form converts: a record from
+  before 0.4.0 converts with 0.4.x's tool first (`--keep-newest`, which chose
+  between such records, was removed). Per partition: owner lock, fence + seal
   the meta tail, append, read it back from its extent, cut the meta stream
-  before it; waits until no PS heartbeats; a dry run only reads. Which old
-  record is the checkpoint is what its kind says: a normal last record alone;
-  one freeze record alone; several freeze records (a merge whose survivor has
-  not opened) are refused — open it once on the old release. A last record
-  with no kind beside others is refused unless named in `--keep-newest` (the
-  operator's word that they are its own, from a deferred cut: the newest is
-  converted). An old-form extent is read from every replica it has (a replica
-  down, dark or short is missing — the tool's own seal leaves a down replica
-  dark, so the lit ones are not the measure); each must give a full copy and
-  they must give the same last record (it has no CRC; the record converted is
-  the one that gets one). A missing replica is refused until it is back;
-  copies that differ are refused, and the old release settles it — open the
-  partition there and flush. That remedy is never offered for bytes this
-  release may have written: the old release reads a damaged current-form head
-  as a torn append and opens with no tables. The tool cuts only behind a record it wrote and
-  read back: an extent holding bytes that are a record in neither form is
-  refused and left as it is, because a first old-form checkpoint torn before
-  its ack looks the same as a current-form extent with a damaged head, which
-  may be the partition's only checkpoint (cutting it was implemented, and a
-  review found it would delete exactly that). A dry run reports a stopped
-  run's pending cut. A rerun after a stop before the cut finds the new record
-  last and makes the cut. Test: `crates/manager/tests/convert_checkpoint.rs`
-  (no kind, a deferred cut's pair, a 0.3.x record; a torn old-form first
-  append and a damaged current-form checkpoint both refused with the stream
-  untouched, the damaged one opening once its bytes are back; an old-form
-  record with one of three replicas down refused — red when only replicas in
-  service are counted), `checkpoint_convert::tests`.
+  before it; waits until no PS heartbeats; a dry run only reads. An `ACK1`
+  extent is read the way the server reads its own records (CRC checked, the
+  copy that reads furthest). Which old record is the checkpoint is what its
+  kind says: a normal last record alone; one freeze record alone; several
+  freeze records (a merge whose survivor has not opened) are refused — open
+  it once on 0.4.x. The tool cuts only behind a record it wrote and read back:
+  an extent holding bytes that are a record in neither form is refused and
+  left as it is, because it may hold the partition's only checkpoint. A torn
+  `ACK1` first append is no record (the partition never had a checkpoint). A
+  rerun after a stop before the cut finds the new record last and makes the
+  cut. Test: `crates/manager/tests/convert_checkpoint.rs` (an `ACK1` record
+  refused by the server, converted, opening with its flushed and its logged
+  values; two freeze records refused; a torn `ACK1` append; a run stopped
+  before its cut refused by the server and finished by the rerun's cut; a
+  damaged current-form checkpoint refused with the stream untouched and
+  opening once its bytes are back), `checkpoint_convert::tests` (the frozen
+  0.4.0 shape against fixed bytes). An extent any copy of which holds an
+  `ACK1` record is refused whatever the other copies read (`pick_copy` in the
+  PS): a copy whose `ACK1` record looks torn must not make it read as no
+  checkpoint.
 
 ### `autumn-stream-cli` (`src/bin/stream_cli.rs`)
 
