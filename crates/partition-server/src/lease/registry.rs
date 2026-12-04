@@ -1,0 +1,1009 @@
+//! A partition's lease table: who holds which name in which mode, and the
+//! version rules. Pure: no I/O and no clock of its own. A writer-slot change
+//! is decided here as a `Pending` record; the caller commits it to the log and
+//! only then calls `apply` (grants and releases are durable before anyone
+//! hears of them). Readers live in memory only.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use autumn_rpc::lease_rpc::{
+    LeaseCheckpoint, LeaseRecord, EVENT_LEASE_REVOKED, EVENT_META_CHANGED, EVENT_WILL_REVOKE_IN, EVENT_WRITER_CLOSED,
+    MODE_EXCLUSIVE, MODE_READ, MODE_REPLACE, MODE_STABLE, MODE_WRITE,
+};
+use futures::channel::oneshot;
+
+/// Events buffered per client before the inbox keeps only an overflow mark.
+pub(crate) const MAX_INBOX_EVENTS: usize = 1024;
+
+/// `CONFLICTS[requested][held]`, indexed by mode (0 unused). Another client's
+/// holding in `held` refuses a request in `requested`. A client never
+/// conflicts with itself. WRITE against WRITE may be preempted with `force`.
+pub(crate) const CONFLICTS: [[bool; 6]; 6] = {
+    let mut t = [[false; 6]; 6];
+    let (r, w, s, p, x) = (MODE_READ as usize, MODE_WRITE as usize, MODE_STABLE as usize, MODE_REPLACE as usize, MODE_EXCLUSIVE as usize);
+    t[r][x] = true;
+    t[s][w] = true;
+    t[s][x] = true;
+    t[w][s] = true;
+    t[w][w] = true;
+    t[w][p] = true;
+    t[w][x] = true;
+    t[p][w] = true;
+    t[p][p] = true;
+    t[p][x] = true;
+    t[x] = [false, true, true, true, true, true];
+    t
+};
+
+fn valid_mode(mode: u8) -> bool {
+    (MODE_READ..=MODE_EXCLUSIVE).contains(&mode)
+}
+
+fn writer_mode(mode: u8) -> bool {
+    matches!(mode, MODE_WRITE | MODE_REPLACE | MODE_EXCLUSIVE)
+}
+
+/// Names with a record in flight, and who waits for each. Shared with the
+/// records' responders (`TurnGuard`): a name is free again however its record
+/// ends, applied, failed or dropped unanswered, and its waiters are woken.
+#[derive(Default, Debug)]
+pub(crate) struct Turns {
+    held: HashMap<Vec<u8>, Vec<oneshot::Sender<()>>>,
+}
+
+pub(crate) type SharedTurns = Rc<RefCell<Turns>>;
+
+/// Holds `name`'s turn while its record is in flight.
+#[derive(Debug)]
+pub(crate) struct TurnGuard {
+    turns: SharedTurns,
+    name: Vec<u8>,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        let waiters = self.turns.borrow_mut().held.remove(&self.name);
+        for w in waiters.into_iter().flatten() {
+            let _ = w.send(());
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct ClientKey {
+    pub kind: u8,
+    pub uuid: [u8; 16],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Writer {
+    pub client: ClientKey,
+    pub mode: u8,
+    pub deadline: Instant,
+    /// A forced acquire told this writer it will be deposed at this time.
+    pub pending_revoke_at: Option<Instant>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Entry {
+    pub version: u64,
+    pub writer: Option<Writer>,
+    pub readers: HashMap<ClientKey, Instant>,
+    pub stable: HashMap<ClientKey, Instant>,
+}
+
+impl Entry {
+    fn new(version: u64) -> Self {
+        Entry { version, writer: None, readers: HashMap::new(), stable: HashMap::new() }
+    }
+
+    fn idle(&self) -> bool {
+        self.writer.is_none() && self.readers.is_empty() && self.stable.is_empty()
+    }
+
+    /// Another client's holding that refuses `mode` for `me`.
+    fn conflict(&self, me: ClientKey, mode: u8) -> Option<&'static str> {
+        let row = &CONFLICTS[mode as usize];
+        if let Some(w) = self.writer.as_ref().filter(|w| w.client != me) {
+            if row[w.mode as usize] {
+                return Some(held_by(w.mode));
+            }
+        }
+        let other = |m: &HashMap<ClientKey, Instant>| m.keys().any(|k| *k != me);
+        if row[MODE_STABLE as usize] && other(&self.stable) {
+            return Some(held_by(MODE_STABLE));
+        }
+        if row[MODE_READ as usize] && other(&self.readers) {
+            return Some(held_by(MODE_READ));
+        }
+        None
+    }
+
+    fn holds(&self, me: ClientKey) -> bool {
+        self.writer.as_ref().is_some_and(|w| w.client == me) || self.readers.contains_key(&me) || self.stable.contains_key(&me)
+    }
+}
+
+const DEPOSING: &str = "a forced acquire deposing this writer";
+
+/// Who refuses a request, for its answer.
+fn held_by(mode: u8) -> &'static str {
+    match mode {
+        MODE_READ => "another client's reader",
+        MODE_WRITE => "another client's writer",
+        MODE_STABLE => "another client's stable reader",
+        MODE_REPLACE => "another client's replacing writer",
+        MODE_EXCLUSIVE => "another client's exclusive holder",
+        _ => "another client",
+    }
+}
+
+/// Why a writer slot is dropped; decides what the readers are told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DropWhy {
+    /// The holder released it.
+    Closed,
+    /// Its TTL passed, or a forced acquire deposed it.
+    Revoked,
+}
+
+/// A writer-slot change waiting for its log record to commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Pending {
+    /// Grant (or change the mode of) the slot: `LEASE_HOLD`.
+    Hold { rec: u64, record: LeaseRecord },
+    /// Drop it: `LEASE_DROP`; the name's new version is `rec`.
+    Drop { rec: u64, name: Vec<u8>, why: DropWhy },
+}
+
+impl Pending {
+    pub(crate) fn name(&self) -> &[u8] {
+        match self {
+            Pending::Hold { record, .. } => &record.name,
+            Pending::Drop { name, .. } => name,
+        }
+    }
+    pub(crate) fn rec(&self) -> u64 {
+        match self {
+            Pending::Hold { rec, .. } | Pending::Drop { rec, .. } => *rec,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Grant {
+    pub version: u64,
+    pub writer_present: bool,
+}
+
+/// A record to commit, and the name's turn until it ends.
+#[derive(Debug)]
+pub(crate) struct Record {
+    pub pending: Pending,
+    pub turn: TurnGuard,
+}
+
+#[derive(Debug)]
+pub(crate) enum Acquired {
+    /// Granted in memory: a reader, or a writer renewing its slot unchanged.
+    Granted(Grant),
+    /// Granted once this record commits (`apply`).
+    Record(Record),
+    /// Another client's holding refuses it.
+    Conflict(&'static str),
+    /// Ask again after `eta`.
+    RevokePending { eta: Duration },
+    /// A record for this name is in flight: wait for its turn (`wait`) and ask
+    /// again.
+    Busy,
+    /// The writer's forced grace passed: commit its deposition, then ask again.
+    Depose(Record),
+    InvalidMode,
+}
+
+/// What a client heard about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Event {
+    pub name: Vec<u8>,
+    pub version: u64,
+    pub kind: u8,
+}
+
+#[derive(Debug)]
+pub(crate) struct Inbox {
+    pub events: VecDeque<Event>,
+    pub overflowed: bool,
+    /// A parked long poll: sent `true` by the next event, `false` when the
+    /// client's next poll replaces it.
+    pub waker: Option<oneshot::Sender<bool>>,
+    /// Its creation, then the client's last poll or heartbeat here.
+    pub last_seen: Instant,
+}
+
+impl Inbox {
+    fn new(now: Instant) -> Self {
+        Inbox { events: VecDeque::new(), overflowed: false, waker: None, last_seen: now }
+    }
+}
+
+impl Inbox {
+    fn push(&mut self, ev: Event) {
+        if self.overflowed {
+            return;
+        }
+        if self.events.len() >= MAX_INBOX_EVENTS {
+            self.events.clear();
+            self.overflowed = true;
+        } else {
+            self.events.push_back(ev);
+        }
+        if let Some(w) = self.waker.take() {
+            let _ = w.send(true);
+        }
+    }
+
+    fn drain(&mut self) -> Vec<Event> {
+        let mut out: Vec<Event> = self.events.drain(..).collect();
+        if std::mem::take(&mut self.overflowed) {
+            out.push(Event { name: Vec::new(), version: 0, kind: EVENT_META_CHANGED });
+        }
+        out
+    }
+}
+
+pub(crate) struct Registry {
+    pub entries: HashMap<Vec<u8>, Entry>,
+    /// Versions and record numbers come from it.
+    pub seq: u64,
+    /// The highest record number applied (records apply in order).
+    pub applied_rec: u64,
+    /// Replay applies only records above this: the restored checkpoint's
+    /// `applied_rec`.
+    replay_from: u64,
+    pub turns: SharedTurns,
+    pub inboxes: HashMap<ClientKey, Inbox>,
+    pub ttl: Duration,
+    pub revoke_grace: Duration,
+    /// After an open: no WRITE / EXCLUSIVE on an existing key before this,
+    /// so readers that held the name before can register again.
+    pub grace_until: Instant,
+}
+
+impl Registry {
+    pub(crate) fn new(ttl: Duration, revoke_grace: Duration, now: Instant) -> Self {
+        Registry {
+            entries: HashMap::new(),
+            seq: 0,
+            applied_rec: 0,
+            replay_from: 0,
+            turns: SharedTurns::default(),
+            inboxes: HashMap::new(),
+            ttl,
+            revoke_grace,
+            grace_until: now,
+        }
+    }
+
+    fn next_rec(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    /// `client`'s inbox, made if it has none. Made where a client starts to
+    /// hold something (and at the open, for restored writers), never by
+    /// installing a record: the replay would fill it with old events.
+    fn inbox(&mut self, client: ClientKey, now: Instant) -> &mut Inbox {
+        self.inboxes.entry(client).or_insert_with(|| Inbox::new(now))
+    }
+
+    fn busy(&self, name: &[u8]) -> bool {
+        self.turns.borrow().held.contains_key(name)
+    }
+
+    /// Take `name`'s turn for `pending`.
+    fn record(&mut self, pending: Pending) -> Record {
+        let name = pending.name().to_vec();
+        self.turns.borrow_mut().held.insert(name.clone(), Vec::new());
+        Record { pending, turn: TurnGuard { turns: self.turns.clone(), name } }
+    }
+
+    /// Resolves when `name`'s record in flight ends; `None` when there is none.
+    pub(crate) fn wait(&self, name: &[u8]) -> Option<oneshot::Receiver<()>> {
+        let mut turns = self.turns.borrow_mut();
+        let waiters = turns.held.get_mut(name)?;
+        let (tx, rx) = oneshot::channel();
+        waiters.push(tx);
+        Some(rx)
+    }
+
+    /// Decide `client`'s request for `mode` on `name`. `key_exists`: the
+    /// name's key is in the partition (the grace period only guards existing
+    /// keys: a new one has no reader to wait for).
+    pub(crate) fn acquire(&mut self, name: &[u8], client: ClientKey, mode: u8, force: bool, key_exists: bool, now: Instant) -> Acquired {
+        if !valid_mode(mode) {
+            return Acquired::InvalidMode;
+        }
+        if self.busy(name) {
+            return Acquired::Busy;
+        }
+        let in_grace = now < self.grace_until && key_exists;
+        let grace_left = self.grace_until.saturating_duration_since(now);
+        let ttl = self.ttl;
+        let applied = self.applied_rec;
+        let entry = self.entries.entry(name.to_vec()).or_insert_with(|| Entry::new(applied));
+        let mine = entry.writer.as_ref().filter(|w| w.client == client).map(|w| w.mode);
+        let deposing = entry.writer.as_ref().is_some_and(|w| w.pending_revoke_at.is_some());
+        if !writer_mode(mode) {
+            if let Some(what) = entry.conflict(client, mode) {
+                return Acquired::Conflict(what);
+            }
+            // Its own STABLE would refuse the forced acquire deposing it.
+            if mode == MODE_STABLE && mine.is_some() && deposing {
+                return Acquired::Conflict(DEPOSING);
+            }
+            let holders = if mode == MODE_STABLE { &mut entry.stable } else { &mut entry.readers };
+            holders.insert(client, now + ttl);
+            let grant = Grant { version: entry.version, writer_present: entry.writer.is_some() };
+            self.inbox(client, now);
+            return Acquired::Granted(grant);
+        }
+        // The writer slot. Renewing it leaves a forced acquire's deposition
+        // pending: only a release or the grace ends it.
+        if mine == Some(mode) {
+            entry.writer.as_mut().expect("held").deadline = now + ttl;
+            return Acquired::Granted(Grant { version: entry.version, writer_present: true });
+        }
+        if mine.is_some() && deposing {
+            // A mode out of WRITE would put the slot out of the forced
+            // acquire's reach.
+            return Acquired::Conflict(DEPOSING);
+        }
+        // Readers from before the open may not have registered again yet.
+        if in_grace && (mode == MODE_EXCLUSIVE || mode == MODE_WRITE) {
+            return Acquired::RevokePending { eta: grace_left };
+        }
+        let other = entry.writer.clone().filter(|w| w.client != client);
+        if let Some(w) = other {
+            let preemptible = force && mode == MODE_WRITE && w.mode == MODE_WRITE;
+            if !preemptible {
+                return Acquired::Conflict(held_by(w.mode));
+            }
+            // Whether the writer has stable readers cannot be told yet.
+            if now < self.grace_until {
+                return Acquired::RevokePending { eta: grace_left };
+            }
+            if let Some(what) = entry.conflict_without_writer(client, mode) {
+                return Acquired::Conflict(what);
+            }
+            match w.pending_revoke_at {
+                None => {
+                    entry.writer.as_mut().expect("held").pending_revoke_at = Some(now + self.revoke_grace);
+                    let grace = self.revoke_grace;
+                    let ev = Event { name: name.to_vec(), version: grace.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN };
+                    self.inbox(w.client, now).push(ev);
+                    return Acquired::RevokePending { eta: grace };
+                }
+                Some(at) if at > now => return Acquired::RevokePending { eta: at - now },
+                Some(_) => {
+                    let rec = self.next_rec();
+                    let p = Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Revoked };
+                    return Acquired::Depose(self.record(p));
+                }
+            }
+        }
+        if let Some(what) = entry.conflict_without_writer(client, mode) {
+            return Acquired::Conflict(what);
+        }
+        // Granted at a new version, or (the same holder changing its mode)
+        // at the version it holds.
+        let version = match mine {
+            Some(_) => entry.version,
+            None => self.seq + 1,
+        };
+        let rec = self.next_rec();
+        let record = LeaseRecord { name: name.to_vec(), version, holder: (client.kind, client.uuid), mode };
+        Acquired::Record(self.record(Pending::Hold { rec, record }))
+    }
+
+    /// `client` gives up every mode it holds on `name` (holding nothing is
+    /// done too: releases are idempotent).
+    pub(crate) fn release(&mut self, name: &[u8], client: ClientKey) -> Released {
+        if self.busy(name) {
+            return Released::Busy;
+        }
+        let applied = self.applied_rec;
+        let Some(entry) = self.entries.get_mut(name) else { return Released::Done(applied) };
+        entry.readers.remove(&client);
+        entry.stable.remove(&client);
+        if entry.writer.as_ref().is_some_and(|w| w.client == client) {
+            let rec = self.next_rec();
+            return Released::Record(self.record(Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Closed }));
+        }
+        let version = entry.version;
+        if entry.idle() {
+            self.entries.remove(name);
+        }
+        Released::Done(version)
+    }
+
+    /// Renew `client`'s holdings on `names`: (held, version) each.
+    pub(crate) fn heartbeat(&mut self, client: ClientKey, names: &[&[u8]], now: Instant) -> Vec<(bool, u64)> {
+        let ttl = self.ttl;
+        if let Some(inbox) = self.inboxes.get_mut(&client) {
+            inbox.last_seen = now;
+        }
+        names
+            .iter()
+            .map(|n| match self.entries.get_mut(*n) {
+                Some(e) if e.holds(client) => {
+                    if let Some(w) = e.writer.as_mut().filter(|w| w.client == client) {
+                        w.deadline = now + ttl;
+                    }
+                    for m in [&mut e.readers, &mut e.stable] {
+                        if let Some(d) = m.get_mut(&client) {
+                            *d = now + ttl;
+                        }
+                    }
+                    (true, e.version)
+                }
+                Some(e) => (false, e.version),
+                None => (false, self.applied_rec),
+            })
+            .collect()
+    }
+
+    /// A committed record that changes nothing (`LEASE_BASE`).
+    pub(crate) fn applied_base(&mut self, rec: u64) {
+        self.applied_rec = self.applied_rec.max(rec);
+        self.seq = self.seq.max(rec);
+    }
+
+    /// A committed record: change memory and tell whom it concerns. Returns
+    /// the name's version after it. The name's turn ends when its guard goes.
+    pub(crate) fn apply(&mut self, p: &Pending, now: Instant) -> u64 {
+        self.applied_rec = self.applied_rec.max(p.rec());
+        self.seq = self.seq.max(p.rec());
+        if let Pending::Hold { record, .. } = p {
+            self.inbox(ClientKey { kind: record.holder.0, uuid: record.holder.1 }, now);
+        }
+        self.install(p, now)
+    }
+
+    fn install(&mut self, p: &Pending, now: Instant) -> u64 {
+        let ttl = self.ttl;
+        match p {
+            Pending::Hold { record, .. } => {
+                let e = self.entries.entry(record.name.clone()).or_insert_with(|| Entry::new(record.version));
+                let client = ClientKey { kind: record.holder.0, uuid: record.holder.1 };
+                e.version = record.version;
+                e.writer = Some(Writer { client, mode: record.mode, deadline: now + ttl, pending_revoke_at: None });
+                e.version
+            }
+            Pending::Drop { rec, name, why } => {
+                let Some(e) = self.entries.get_mut(name) else { return *rec };
+                let deposed = e.writer.take();
+                e.version = *rec;
+                let kind = match why {
+                    DropWhy::Closed => EVENT_WRITER_CLOSED,
+                    DropWhy::Revoked => EVENT_LEASE_REVOKED,
+                };
+                let mut told: Vec<ClientKey> = e.readers.keys().chain(e.stable.keys()).copied().collect();
+                if *why == DropWhy::Revoked {
+                    told.extend(deposed.map(|w| w.client));
+                }
+                let version = e.version;
+                if e.idle() {
+                    self.entries.remove(name);
+                }
+                for c in told {
+                    if let Some(inbox) = self.inboxes.get_mut(&c) {
+                        inbox.push(Event { name: name.clone(), version, kind });
+                    }
+                }
+                version
+            }
+        }
+    }
+
+    /// Once a second: writer slots past their deadline become records to
+    /// drop; readers past theirs go; idle inboxes go.
+    pub(crate) fn tick(&mut self, now: Instant) -> Vec<Record> {
+        let mut drops = Vec::new();
+        let mut expired = Vec::new();
+        let turns = self.turns.clone();
+        for (name, e) in self.entries.iter_mut() {
+            e.readers.retain(|_, d| *d > now);
+            e.stable.retain(|_, d| *d > now);
+            if e.writer.as_ref().is_some_and(|w| w.deadline <= now) && !turns.borrow().held.contains_key(name) {
+                expired.push(name.clone());
+            }
+        }
+        for name in expired {
+            let rec = self.next_rec();
+            drops.push(self.record(Pending::Drop { rec, name, why: DropWhy::Revoked }));
+        }
+        let turns = turns.borrow();
+        self.entries.retain(|name, e| !e.idle() || turns.held.contains_key(name));
+        drop(turns);
+        // An inbox goes once its client holds nothing and has not been seen
+        // (made, polled, heartbeat) for a TTL: what it holds then is for a
+        // client that is gone. The holders are gathered only when some inbox
+        // is that idle.
+        let ttl = self.ttl;
+        let idle = |inbox: &Inbox| {
+            !inbox.waker.as_ref().is_some_and(|w| !w.is_canceled()) && now.saturating_duration_since(inbox.last_seen) >= ttl
+        };
+        if self.inboxes.values().any(idle) {
+            let holding: HashSet<ClientKey> = self
+                .entries
+                .values()
+                .flat_map(|e| e.writer.iter().map(|w| w.client).chain(e.readers.keys().copied()).chain(e.stable.keys().copied()))
+                .collect();
+            self.inboxes.retain(|c, inbox| holding.contains(c) || !idle(inbox));
+        }
+        drops
+    }
+
+    /// `client`'s inbox: its events, or a waiter to park on when it is empty
+    /// (`true`: events came, take them with `drain`; `false`: a newer poll
+    /// replaced this one, which answers empty).
+    pub(crate) fn poll(&mut self, client: ClientKey, now: Instant) -> Result<Vec<Event>, oneshot::Receiver<bool>> {
+        let inbox = self.inbox(client, now);
+        inbox.last_seen = now;
+        let events = inbox.drain();
+        if !events.is_empty() {
+            return Ok(events);
+        }
+        let (tx, rx) = oneshot::channel();
+        if let Some(old) = inbox.waker.replace(tx) {
+            let _ = old.send(false);
+        }
+        Err(rx)
+    }
+
+    /// The events a woken poll takes.
+    pub(crate) fn drain(&mut self, client: ClientKey) -> Vec<Event> {
+        self.inboxes.get_mut(&client).map(Inbox::drain).unwrap_or_default()
+    }
+
+    /// The held writer slots for a checkpoint.
+    pub(crate) fn snapshot(&self) -> LeaseCheckpoint {
+        let mut entries: Vec<LeaseRecord> = self
+            .entries
+            .iter()
+            .filter_map(|(name, e)| {
+                e.writer.as_ref().map(|w| LeaseRecord {
+                    name: name.clone(),
+                    version: e.version,
+                    holder: (w.client.kind, w.client.uuid),
+                    mode: w.mode,
+                })
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        LeaseCheckpoint { seq: self.seq, applied_rec: self.applied_rec, entries }
+    }
+}
+
+/// What `release` decided.
+#[derive(Debug)]
+pub(crate) enum Released {
+    /// Nothing to record; the name's version.
+    Done(u64),
+    /// The writer slot: commit this record.
+    Record(Record),
+    /// A record for this name is in flight: wait for its turn and ask again.
+    Busy,
+}
+
+/// A lease record read back from the log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Replayed {
+    Change(Pending),
+    /// A record that changes nothing (`LEASE_BASE`): only its number counts.
+    Base(u64),
+}
+
+impl Registry {
+    /// Load a checkpoint's lease table, keeping the names `keep` says are this
+    /// partition's (a split child keeps its half).
+    pub(crate) fn restore(&mut self, ckpt: &LeaseCheckpoint, keep: impl Fn(&[u8]) -> bool, now: Instant) {
+        self.seq = self.seq.max(ckpt.seq);
+        self.applied_rec = self.applied_rec.max(ckpt.applied_rec);
+        self.replay_from = self.replay_from.max(ckpt.applied_rec);
+        for r in ckpt.entries.iter().filter(|r| keep(&r.name)) {
+            self.install(&Pending::Hold { rec: 0, record: r.clone() }, now);
+        }
+    }
+
+    /// A lease record found by replay. Skipped when the checkpoint already
+    /// holds it (`rec <= applied_rec`): records apply in order, so those are
+    /// a prefix, whatever the checkpoint's cursor.
+    pub(crate) fn replay(&mut self, r: &Replayed, keep: impl Fn(&[u8]) -> bool, now: Instant) {
+        let rec = match r {
+            Replayed::Change(p) => p.rec(),
+            Replayed::Base(rec) => *rec,
+        };
+        self.seq = self.seq.max(rec);
+        if rec <= self.replay_from {
+            return;
+        }
+        self.applied_rec = self.applied_rec.max(rec);
+        if let Replayed::Change(p) = r {
+            if keep(p.name()) {
+                self.install(p, now);
+            }
+        }
+    }
+
+    /// The partition opened at `now`: numbers continue above everything seen,
+    /// every writer restored has a full TTL from now (its holder renews it
+    /// here), and no WRITE / EXCLUSIVE goes to an existing name before
+    /// `now + grace`.
+    pub(crate) fn opened(&mut self, now: Instant, grace: Duration) {
+        self.seq += 1;
+        self.grace_until = now + grace;
+        let deadline = now + self.ttl;
+        let mut holders = Vec::new();
+        for w in self.entries.values_mut().filter_map(|e| e.writer.as_mut()) {
+            w.deadline = deadline;
+            holders.push(w.client);
+        }
+        // Their deposition must reach them, also before their first poll.
+        for c in holders {
+            self.inbox(c, now);
+        }
+    }
+
+    /// An in-place split: names outside the partition's range go.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&[u8]) -> bool) {
+        self.entries.retain(|n, _| keep(n));
+    }
+}
+
+impl Entry {
+    /// `conflict` ignoring the writer slot (already judged by the caller).
+    fn conflict_without_writer(&self, me: ClientKey, mode: u8) -> Option<&'static str> {
+        let row = &CONFLICTS[mode as usize];
+        let other = |m: &HashMap<ClientKey, Instant>| m.keys().any(|k| *k != me);
+        if row[MODE_STABLE as usize] && other(&self.stable) {
+            return Some(held_by(MODE_STABLE));
+        }
+        if row[MODE_READ as usize] && other(&self.readers) {
+            return Some(held_by(MODE_READ));
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: ClientKey = ClientKey { kind: 1, uuid: [0xa; 16] };
+    const B: ClientKey = ClientKey { kind: 1, uuid: [0xb; 16] };
+    const TTL: Duration = Duration::from_secs(30);
+    const FORCE: Duration = Duration::from_secs(5);
+
+    fn reg() -> (Registry, Instant) {
+        let now = Instant::now();
+        (Registry::new(TTL, FORCE, now), now)
+    }
+
+    /// Grant a writer mode through its record, as the write loop would.
+    fn grant(r: &mut Registry, name: &[u8], c: ClientKey, mode: u8, now: Instant) -> u64 {
+        match r.acquire(name, c, mode, false, false, now) {
+            Acquired::Record(rec) => r.apply(&rec.pending, now),
+            other => panic!("expected a record, got {other:?}"),
+        }
+    }
+
+    fn granted(a: Acquired) -> Grant {
+        match a {
+            Acquired::Granted(g) => g,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modes_admit_and_refuse_each_other_as_the_table_says() {
+        let (mut r, now) = reg();
+        // STABLE readers and a REPLACE writer coexist; WRITE is refused by both.
+        granted(r.acquire(b"n", A, MODE_STABLE, false, false, now));
+        grant(&mut r, b"n", B, MODE_REPLACE, now);
+        assert!(matches!(r.acquire(b"n", A, MODE_WRITE, false, false, now), Acquired::Conflict(_)));
+        let c = ClientKey { kind: 1, uuid: [0xc; 16] };
+        assert!(matches!(r.acquire(b"n", c, MODE_STABLE, false, false, now), Acquired::Granted(_)));
+        // A WRITE holder refuses STABLE, admits READ.
+        grant(&mut r, b"w", A, MODE_WRITE, now);
+        assert!(matches!(r.acquire(b"w", B, MODE_STABLE, false, false, now), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"w", B, MODE_READ, false, false, now), Acquired::Granted(_)));
+        // EXCLUSIVE is refused by any other holder, a reader included.
+        assert!(matches!(r.acquire(b"w", A, MODE_EXCLUSIVE, false, false, now), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"w", A, 9, false, false, now), Acquired::InvalidMode));
+        for req in 1..=5usize {
+            for held in 1..=5usize {
+                assert_eq!(CONFLICTS[req][held], CONFLICTS[held][req], "{req} vs {held}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_writer_grant_is_versioned_by_its_record_and_a_drop_moves_the_version() {
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        // A mode change of the same holder keeps the version.
+        assert_eq!(grant(&mut r, b"n", A, MODE_EXCLUSIVE, now), v1);
+        // Renewing the mode held needs no record.
+        assert_eq!(granted(r.acquire(b"n", A, MODE_EXCLUSIVE, false, false, now)).version, v1);
+        let Released::Record(rec) = r.release(b"n", A) else { panic!("a writer's release is a record") };
+        let v2 = r.apply(&rec.pending, now);
+        drop(rec);
+        assert!(v2 > v1);
+        let v3 = grant(&mut r, b"n", B, MODE_WRITE, now);
+        assert!(v3 > v2);
+        // A reader is told the version and that a writer is there.
+        let g = granted(r.acquire(b"n", A, MODE_READ, false, false, now));
+        assert_eq!((g.version, g.writer_present), (v3, true));
+    }
+
+    #[test]
+    fn a_name_waits_for_its_record_in_flight_however_it_ends() {
+        let (mut r, now) = reg();
+        let Acquired::Record(rec) = r.acquire(b"n", A, MODE_WRITE, false, false, now) else { panic!() };
+        assert!(matches!(r.acquire(b"n", B, MODE_READ, false, false, now), Acquired::Busy));
+        assert!(matches!(r.release(b"n", B), Released::Busy));
+        // Other names are not held up.
+        assert!(matches!(r.acquire(b"m", B, MODE_WRITE, false, false, now), Acquired::Record(_)));
+        let mut turn = r.wait(b"n").expect("a record is in flight");
+        assert_eq!(turn.try_recv(), Ok(None));
+        // The record failed: nothing applied, the name is free, waiters woken.
+        drop(rec);
+        assert_eq!(turn.try_recv(), Ok(Some(())));
+        assert!(r.wait(b"n").is_none());
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now), Acquired::Record(_)));
+    }
+
+    #[test]
+    fn a_forced_acquire_deposes_the_writer_after_its_grace() {
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        let Acquired::RevokePending { eta } = r.acquire(b"n", B, MODE_WRITE, true, false, now) else { panic!() };
+        assert_eq!(eta, FORCE);
+        assert_eq!(r.drain(A), vec![Event { name: b"n".to_vec(), version: FORCE.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN }]);
+        // Unforced, a writer is still a conflict; forced, the grace runs on.
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now), Acquired::Conflict(_)));
+        let later = now + FORCE / 2;
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, later), Acquired::RevokePending { .. }));
+        let after = now + FORCE;
+        let Acquired::Depose(depose) = r.acquire(b"n", B, MODE_WRITE, true, false, after) else { panic!() };
+        let v2 = r.apply(&depose.pending, after);
+        drop(depose);
+        assert_eq!(r.drain(A), vec![Event { name: b"n".to_vec(), version: v2, kind: EVENT_LEASE_REVOKED }]);
+        assert!(grant(&mut r, b"n", B, MODE_WRITE, after) > v2);
+        assert!(v2 > v1);
+        // Only WRITE is preempted.
+        grant(&mut r, b"x", A, MODE_EXCLUSIVE, now);
+        assert!(matches!(r.acquire(b"x", B, MODE_WRITE, true, false, now), Acquired::Conflict(_)));
+    }
+
+    /// The writer being deposed can neither renew its way out of the grace
+    /// nor change mode out of the forced acquire's reach.
+    #[test]
+    fn a_pending_deposition_is_not_undone_by_its_writer() {
+        let (mut r, now) = reg();
+        grant(&mut r, b"n", A, MODE_WRITE, now);
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, now), Acquired::RevokePending { .. }));
+        let later = now + FORCE / 2;
+        granted(r.acquire(b"n", A, MODE_WRITE, false, false, later));
+        r.heartbeat(A, &[b"n"], later);
+        assert!(matches!(r.acquire(b"n", A, MODE_EXCLUSIVE, false, false, later), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"n", A, MODE_REPLACE, false, false, later), Acquired::Conflict(_)));
+        // Its own STABLE would refuse the force.
+        assert!(matches!(r.acquire(b"n", A, MODE_STABLE, false, false, later), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, now + FORCE), Acquired::Depose(_)));
+    }
+
+    #[test]
+    fn only_write_is_preempted() {
+        let (mut r, now) = reg();
+        grant(&mut r, b"x", A, MODE_EXCLUSIVE, now);
+        assert!(matches!(r.acquire(b"x", B, MODE_WRITE, true, false, now), Acquired::Conflict(_)));
+    }
+
+    #[test]
+    fn after_an_open_writers_wait_on_existing_keys_only() {
+        let (mut r, now) = reg();
+        let v_old = grant(&mut r, b"mine", A, MODE_WRITE, now);
+        r.opened(now, Duration::from_secs(6));
+        let pending = |a: Acquired| matches!(a, Acquired::RevokePending { .. });
+        assert!(pending(r.acquire(b"k", B, MODE_WRITE, false, true, now)));
+        assert!(pending(r.acquire(b"k", B, MODE_EXCLUSIVE, false, true, now)));
+        // A new key has no reader to wait for; REPLACE and readers never wait.
+        assert!(matches!(r.acquire(b"new", B, MODE_WRITE, false, false, now), Acquired::Record(_)));
+        assert!(matches!(r.acquire(b"r", B, MODE_REPLACE, false, true, now), Acquired::Record(_)));
+        assert!(matches!(r.acquire(b"k2", B, MODE_STABLE, false, true, now), Acquired::Granted(_)));
+        // The holder renews what it holds, but does not upgrade.
+        assert_eq!(granted(r.acquire(b"mine", A, MODE_WRITE, false, true, now)).version, v_old);
+        assert!(pending(r.acquire(b"mine", A, MODE_EXCLUSIVE, false, true, now)));
+        // Forced, even on a missing key: its readers cannot be judged yet.
+        grant(&mut r, b"gone", A, MODE_WRITE, now);
+        assert!(pending(r.acquire(b"gone", B, MODE_WRITE, true, false, now)));
+        assert!(matches!(r.acquire(b"k", B, MODE_WRITE, false, true, now + Duration::from_secs(6)), Acquired::Record(_)));
+    }
+
+    #[test]
+    fn expiry_drops_writers_by_record_and_readers_in_memory() {
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        let reader = ClientKey { kind: 2, uuid: [0xc; 16] };
+        granted(r.acquire(b"n", reader, MODE_READ, false, false, now + TTL / 2));
+        assert!(r.tick(now + TTL / 2).is_empty());
+        let drops = r.tick(now + TTL);
+        assert_eq!(drops.len(), 1);
+        // A failed drop leaves the writer; the next scan finds it again.
+        drop(drops);
+        let drops = r.tick(now + TTL);
+        let v2 = r.apply(&drops[0].pending, now + TTL);
+        drop(drops);
+        assert!(v2 > v1);
+        let revoked = Event { name: b"n".to_vec(), version: v2, kind: EVENT_LEASE_REVOKED };
+        assert_eq!(r.drain(reader), vec![revoked.clone()]);
+        assert_eq!(r.drain(A), vec![revoked]);
+        // The reader lapses with no record.
+        assert!(r.tick(now + TTL / 2 + TTL).is_empty());
+        assert!(r.entries.is_empty());
+    }
+
+    #[test]
+    fn a_reopen_restores_the_checkpoint_and_replays_only_later_records() {
+        let (mut src, now) = reg();
+        let v_kept = grant(&mut src, b"kept", A, MODE_WRITE, now);
+        let commit = |r: &mut Registry, rec: Record| {
+            r.apply(&rec.pending, now);
+            rec.pending.clone()
+        };
+        let Acquired::Record(rec) = src.acquire(b"dropped", A, MODE_WRITE, false, false, now) else { panic!() };
+        let dropped = commit(&mut src, rec);
+        let ckpt = src.snapshot();
+        // After the checkpoint: one release, one grant.
+        let Released::Record(rec) = src.release(b"dropped", A) else { panic!() };
+        let release = commit(&mut src, rec);
+        let Acquired::Record(rec) = src.acquire(b"later", B, MODE_WRITE, false, false, now) else { panic!() };
+        let later = commit(&mut src, rec);
+
+        let (mut r, now) = reg();
+        r.restore(&ckpt, |_| true, now);
+        // The log from before the checkpoint's cursor holds the covered
+        // record too; it is skipped, the later ones are applied.
+        for p in [&dropped, &release, &later] {
+            r.replay(&Replayed::Change(p.clone()), |_| true, now);
+        }
+        r.opened(now, Duration::ZERO);
+        let hb = r.heartbeat(A, &[b"kept", b"dropped"], now);
+        assert_eq!(hb[0], (true, v_kept));
+        // An idle name keeps no version; it reads the applied one, past its drop.
+        assert!(!hb[1].0 && hb[1].1 >= release.rec(), "{hb:?}");
+        assert_eq!(r.heartbeat(B, &[b"later"], now), vec![(true, later.rec())]);
+        assert!(grant(&mut r, b"new", B, MODE_WRITE, now) > later.rec());
+
+        // A split child keeps its own names.
+        let (mut child, now) = reg();
+        child.restore(&ckpt, |n| n.starts_with(b"k"), now);
+        assert_eq!(child.heartbeat(A, &[b"kept", b"dropped"], now).iter().map(|h| h.0).collect::<Vec<_>>(), vec![true, false]);
+    }
+
+    /// A writer restored at an open has a whole TTL from the open, however long
+    /// the replay before it took, and hears its expiry without having polled.
+    #[test]
+    fn a_restored_writer_has_a_full_ttl_from_the_open() {
+        let (mut src, t0) = reg();
+        let v = grant(&mut src, b"n", A, MODE_WRITE, t0);
+        let ckpt = src.snapshot();
+        let (mut r, _) = reg();
+        r.restore(&ckpt, |_| true, t0);
+        let open = t0 + 2 * TTL;
+        r.opened(open, Duration::ZERO);
+        assert!(r.tick(open + Duration::from_secs(1)).is_empty(), "expired by the time spent recovering");
+        let drops = r.tick(open + TTL);
+        assert_eq!(drops.len(), 1);
+        let v2 = r.apply(&drops[0].pending, open + TTL);
+        assert!(v2 > v);
+        assert_eq!(r.drain(A), vec![Event { name: b"n".to_vec(), version: v2, kind: EVENT_LEASE_REVOKED }]);
+    }
+
+    /// A restored writer deposed before it polls still finds the event when
+    /// it does, a scan later; the replay leaves no old event behind.
+    #[test]
+    fn a_restored_writer_hears_its_deposition_and_nothing_older() {
+        let (mut src, now) = reg();
+        grant(&mut src, b"n", A, MODE_WRITE, now);
+        let ckpt = src.snapshot();
+        // After the checkpoint: A deposed by a forced acquire, then A again.
+        src.acquire(b"n", B, MODE_WRITE, true, false, now);
+        let Acquired::Depose(depose) = src.acquire(b"n", B, MODE_WRITE, true, false, now + FORCE) else { panic!() };
+        src.apply(&depose.pending, now + FORCE);
+        let depose = {
+            let ended = depose;
+            ended.pending.clone()
+        };
+        let Acquired::Record(again) = src.acquire(b"n", A, MODE_WRITE, false, false, now + FORCE) else { panic!() };
+        src.apply(&again.pending, now + FORCE);
+
+        let (mut r, _) = reg();
+        r.restore(&ckpt, |_| true, now);
+        for p in [&depose, &again.pending] {
+            r.replay(&Replayed::Change(p.clone()), |_| true, now);
+        }
+        let open = now + FORCE;
+        r.opened(open, Duration::ZERO);
+        assert!(r.drain(A).is_empty(), "the replay delivered an old revocation");
+        // Deposed again, after the open: heard a scan later.
+        r.acquire(b"n", B, MODE_WRITE, true, false, open);
+        let Acquired::Depose(d) = r.acquire(b"n", B, MODE_WRITE, true, false, open + FORCE) else { panic!() };
+        let v = r.apply(&d.pending, open + FORCE);
+        drop(d);
+        assert!(r.tick(open + FORCE + Duration::from_secs(1)).is_empty());
+        let events = r.drain(A);
+        assert_eq!(events.last(), Some(&Event { name: b"n".to_vec(), version: v, kind: EVENT_LEASE_REVOKED }), "{events:?}");
+    }
+
+    /// The checkpoint's `seq` is past `applied_rec` while a record is in
+    /// flight; that record commits after the checkpoint and must replay.
+    #[test]
+    fn a_record_in_flight_at_the_checkpoint_is_replayed() {
+        let (mut src, now) = reg();
+        let Acquired::Record(rec) = src.acquire(b"n", A, MODE_WRITE, false, false, now) else { panic!() };
+        let ckpt = src.snapshot();
+        assert!(ckpt.seq > ckpt.applied_rec);
+        src.apply(&rec.pending, now);
+        let (mut r, _) = reg();
+        r.restore(&ckpt, |_| true, now);
+        r.replay(&Replayed::Change(rec.pending.clone()), |_| true, now);
+        assert_eq!(r.heartbeat(A, &[b"n"], now), vec![(true, rec.pending.rec())]);
+    }
+
+    /// A merged open loads both sources' records: every slot, and numbers
+    /// above both.
+    #[test]
+    fn a_merge_restores_both_sides_and_numbers_go_on_above_both() {
+        let (mut left, now) = reg();
+        let (mut right, _) = reg();
+        let vl = grant(&mut left, b"b", A, MODE_WRITE, now);
+        for n in [&b"q1"[..], b"q2", b"q3"] {
+            grant(&mut right, n, B, MODE_WRITE, now);
+        }
+        let (lc, rc) = (left.snapshot(), right.snapshot());
+        let (mut m, _) = reg();
+        // The higher side first: a restore that overwrote instead of taking
+        // the max would lose it.
+        assert!(rc.seq > lc.seq);
+        m.restore(&rc, |_| true, now);
+        m.restore(&lc, |_| true, now);
+        m.opened(now, Duration::ZERO);
+        assert_eq!(m.heartbeat(A, &[b"b"], now), vec![(true, vl)]);
+        assert!(m.heartbeat(B, &[b"q1", b"q2", b"q3"], now).iter().all(|h| h.0));
+        assert!(grant(&mut m, b"new", A, MODE_WRITE, now) > lc.seq.max(rc.seq));
+    }
+
+    #[test]
+    fn a_newer_poll_replaces_the_parked_one_and_an_overflow_says_so() {
+        let (mut r, now) = reg();
+        let Err(mut first) = r.poll(A, now) else { panic!("empty inbox parks") };
+        let Err(mut second) = r.poll(A, now) else { panic!() };
+        assert_eq!(first.try_recv(), Ok(Some(false)));
+        grant(&mut r, b"n", B, MODE_WRITE, now);
+        granted(r.acquire(b"n", A, MODE_READ, false, false, now));
+        let Released::Record(rel) = r.release(b"n", B) else { panic!() };
+        r.apply(&rel.pending, now);
+        assert_eq!(second.try_recv(), Ok(Some(true)));
+        assert_eq!(r.drain(A).len(), 1);
+        for i in 0..=MAX_INBOX_EVENTS as u64 {
+            r.inboxes.get_mut(&A).unwrap().push(Event { name: vec![], version: i, kind: EVENT_WRITER_CLOSED });
+        }
+        assert_eq!(r.drain(A), vec![Event { name: vec![], version: 0, kind: EVENT_META_CHANGED }]);
+    }
+}

@@ -177,6 +177,17 @@ crate::params! {
         /// Hedge a sealed-extent replica read after this many ms (0 = off).
         read_hedge_ms: u64 = 0, [0, 60_000];
 
+        // ── Leases ───────────────────────────────────────────────────────
+        /// A lease not renewed for this long ends (a writer slot is dropped).
+        lease_ttl_secs: u64 = 30, [1, 3600];
+        /// A forced WRITE acquire deposes the current writer after this
+        /// grace, which the writer hears about at once.
+        lease_revoke_grace_ms: u64 = 5000, [0, 60_000];
+        /// After a partition opens, no WRITE or EXCLUSIVE is granted on an
+        /// existing key for this long: readers from before the open register
+        /// again first. At least the client heartbeat interval (5 s).
+        lease_grace_ms: u64 = 6000, [0, 600_000];
+
         // ── Stream client (the PS's appends and reads to extent nodes) ───
         /// A replica that failed an append is avoided for this long.
         stream_bad_nodes_ttl_secs: u64 = 30, [1, 600];

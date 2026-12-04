@@ -980,6 +980,18 @@ pub fn extract_part_id(msg_type: u8, payload: &[u8]) -> u64 {
         MSG_MERGE_FREEZE => rkyv_decode::<MergeFreezeReq>(payload)
             .map(|r| r.part_id)
             .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_ACQUIRE => rkyv_decode::<crate::lease_rpc::LeaseAcquireReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_RELEASE => rkyv_decode::<crate::lease_rpc::LeaseReleaseReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_HEARTBEAT => rkyv_decode::<crate::lease_rpc::LeaseHeartbeatReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_POLL => rkyv_decode::<crate::lease_rpc::LeasePollReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
         MSG_ROLL_TAILS => rkyv_decode::<RollTailsReq>(payload)
             .map(|r| r.part_id)
             .unwrap_or(0),
@@ -1093,6 +1105,23 @@ mod msg_type_tests {
             }],
         });
         assert_eq!(extract_part_id(MSG_BATCH_DELETE, &payload), 77);
+    }
+
+    /// Every lease request routes by its head's partition (without an arm,
+    /// every frame is a NotFound misroute).
+    #[test]
+    fn extract_part_id_covers_lease_requests() {
+        use crate::lease_rpc::*;
+        let head = LeaseHead { part_id: 78, region_epoch: 1, client: ClientId { kind: 1, uuid: [2; 16], host: "h".into() } };
+        let cases = [
+            (MSG_LEASE_ACQUIRE, rkyv_encode(&LeaseAcquireReq { head: head.clone(), items: vec![] })),
+            (MSG_LEASE_RELEASE, rkyv_encode(&LeaseReleaseReq { head: head.clone(), names: vec![] })),
+            (MSG_LEASE_HEARTBEAT, rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: vec![] })),
+            (MSG_LEASE_POLL, rkyv_encode(&LeasePollReq { head, wait_ms: 1 })),
+        ];
+        for (m, payload) in cases {
+            assert_eq!(extract_part_id(m, &payload), 78, "msg {m:#04x}");
+        }
     }
 }
 

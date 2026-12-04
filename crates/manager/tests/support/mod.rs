@@ -4,6 +4,8 @@
 //! Provides helper functions for starting components, RPC helpers,
 //! and a ShutdownHandle for controlled node lifecycle management.
 
+pub mod leases;
+
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};

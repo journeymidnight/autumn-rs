@@ -6563,6 +6563,24 @@ Phase 1 is complete. Future work tracked under separate features:
   "another daemon needs to write NOW" doesn't have to wait for
   the current writer to close.
 
+### Leases issued by partition servers
+
+The partition that owns a lease name issues the lease
+(`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`, wire 95); the
+manager's inode leases above are still what the clients use. Writer slots are
+records in the partition's log and a table in its checkpoint; readers are
+kept in memory. autumn-ps flags (startup only): `--lease-ttl-secs` (30),
+`--lease-revoke-grace-ms` (5000, a forced WRITE acquire waits this long),
+`--lease-grace-ms` (6000, after a partition opens no WRITE / EXCLUSIVE on an
+existing key for this long).
+
+Check:
+
+```bash
+cargo test -p autumn-partition-server --lib lease::
+cargo nextest run -p autumn-manager --test system_ps_leases --test system_ps_lease_expiry
+```
+
 ## Zero-copy model load
 
 Serve a model that lives in autumn straight into GPU memory via the pinned

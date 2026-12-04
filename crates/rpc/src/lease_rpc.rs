@@ -45,3 +45,167 @@ pub struct LeaseCheckpoint {
     /// The names whose writer slot is held.
     pub entries: Vec<LeaseRecord>,
 }
+
+// ── messages ────────────────────────────────────────────────────────────────
+//
+// A client sends these to the partition its lease names fall in, like a key
+// (`ClusterClient` routes by name). Every request but the long poll carries a
+// list (one operation is a list of one) of names in that partition; each item
+// is answered on its own, and the records the list needs go out in one group
+// commit. A request with a stale `region_epoch` or a name out of range is
+// refused as a whole (`FailedPrecondition`), and the client refreshes its
+// routing.
+
+/// Grant leases: `LeaseAcquireReq` -> `LeaseAcquireResp`.
+pub const MSG_LEASE_ACQUIRE: u8 = 0x63;
+/// Give up every mode held on each name: `LeaseReleaseReq` -> `LeaseReleaseResp`.
+pub const MSG_LEASE_RELEASE: u8 = 0x64;
+/// Renew this client's leases on each name: `LeaseHeartbeatReq` ->
+/// `LeaseHeartbeatResp`. Writes nothing.
+pub const MSG_LEASE_HEARTBEAT: u8 = 0x65;
+/// Long poll of this client's inbox in the partition: `LeasePollReq` ->
+/// `LeasePollResp`. A newer poll from the same client answers the older one
+/// with no events.
+pub const MSG_LEASE_POLL: u8 = 0x66;
+
+/// Per-item codes.
+pub const LEASE_OK: u8 = 0;
+/// Another client's holding refuses the mode.
+pub const LEASE_CONFLICT: u8 = 1;
+/// Ask again after `eta_ms`: a forced acquire's grace, or the partition's
+/// grace after it opened.
+pub const LEASE_REVOKE_PENDING: u8 = 2;
+/// `with_value` and the name's key does not exist: nothing granted.
+pub const LEASE_NOT_FOUND: u8 = 3;
+/// A mode that does not exist.
+pub const LEASE_INVALID: u8 = 4;
+/// Not settled, ask again: the record did not commit (or its outcome is
+/// unknown), the partition is frozen or the name moved, or (`with_value`) the
+/// grant stands but the value could not be read. Asking again for what is
+/// held renews it.
+pub const LEASE_UNAVAILABLE: u8 = 5;
+
+/// Inbox event kinds.
+pub const EVENT_WRITER_CLOSED: u8 = 1;
+/// The writer slot was taken away (its TTL, or a forced acquire).
+pub const EVENT_LEASE_REVOKED: u8 = 2;
+/// Events were lost (the inbox overflowed): everything held in this partition
+/// must be read again. Its name is empty.
+pub const EVENT_META_CHANGED: u8 = 3;
+/// To a writer a forced acquire will depose; `version` carries the grace in ms.
+pub const EVENT_WILL_REVOKE_IN: u8 = 4;
+
+/// Who holds a lease: a client process. `host` is for diagnostics only.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ClientId {
+    pub kind: u8,
+    pub uuid: [u8; 16],
+    pub host: String,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseHead {
+    pub part_id: u64,
+    pub region_epoch: u64,
+    pub client: ClientId,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AcquireItem {
+    pub name: Vec<u8>,
+    pub mode: u8,
+    /// Depose another client's WRITE after a grace (WRITE only).
+    pub force: bool,
+    /// Also answer the value of the key `name` (read after the grant);
+    /// grant nothing when it does not exist.
+    pub with_value: bool,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseAcquireReq {
+    pub head: LeaseHead,
+    pub items: Vec<AcquireItem>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AcquireResult {
+    pub code: u8,
+    pub message: String,
+    /// The name's version: a writer's lease epoch; for a reader a hint.
+    pub version: u64,
+    pub writer_present: bool,
+    pub ttl_ms: u32,
+    /// `LEASE_REVOKE_PENDING`: when to ask again.
+    pub eta_ms: u32,
+    pub value: Option<Vec<u8>>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseAcquireResp {
+    pub code: u8,
+    pub message: String,
+    pub items: Vec<AcquireResult>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseReleaseReq {
+    pub head: LeaseHead,
+    pub names: Vec<Vec<u8>>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseResult {
+    pub code: u8,
+    pub message: String,
+    /// The name's version after the release.
+    pub version: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseReleaseResp {
+    pub code: u8,
+    pub message: String,
+    pub items: Vec<ReleaseResult>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseHeartbeatReq {
+    pub head: LeaseHead,
+    pub names: Vec<Vec<u8>>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HeartbeatResult {
+    /// False: this client holds nothing on the name any more.
+    pub held: bool,
+    pub version: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseHeartbeatResp {
+    pub code: u8,
+    pub message: String,
+    pub ttl_ms: u32,
+    pub items: Vec<HeartbeatResult>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeasePollReq {
+    pub head: LeaseHead,
+    /// At most 10 000.
+    pub wait_ms: u32,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseEvent {
+    pub name: Vec<u8>,
+    pub version: u64,
+    pub kind: u8,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeasePollResp {
+    pub code: u8,
+    pub message: String,
+    pub events: Vec<LeaseEvent>,
+}

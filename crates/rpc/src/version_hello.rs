@@ -523,6 +523,10 @@ fn known_ps_opcode(opcode: u8) -> bool {
             | MSG_ROLL_TAILS
             | MSG_DIAG_TRACE_KEY
             | MSG_DIAG_PARTITION_VP
+            | crate::lease_rpc::MSG_LEASE_ACQUIRE
+            | crate::lease_rpc::MSG_LEASE_RELEASE
+            | crate::lease_rpc::MSG_LEASE_HEARTBEAT
+            | crate::lease_rpc::MSG_LEASE_POLL
     )
 }
 

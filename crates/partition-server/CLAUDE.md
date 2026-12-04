@@ -125,8 +125,7 @@ conn):
 │         request→response→write inline via write_all             │
 │         (no FU, no Box::pin, no write_vectored)                 │
 │       at_cap          → await completion alone (back-pressure)  │
-│       n_inflight == 1 → await completion (avoid select cost)    │
-│       n_inflight > 1  → select(read, inflight.next())           │
+│       otherwise       → select(read, inflight.next())           │
 │    (D) on EOF: drain remaining inflight + final flush + return  │
 └─────────────────────────────────────────────────────────────────┘
 ```
@@ -643,6 +642,129 @@ and the cap was unreachable.
 For ≥ 64 KiB reads where each value needs its own dest, callers still use the
 client `get_many_into` (per-key `MSG_GET` into caller-owned dests, fan-out via
 `fan_out_collect`).
+
+## Leases issued by this partition (`lease/`)
+
+A partition issues the leases whose names fall in its range (`lease_rpc.rs`:
+`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`). No client uses them
+yet; the data-partition side (validation, owner probe, invalidation, the
+broadcast at open) comes next.
+
+- `registry.rs` is the table, pure: modes READ, WRITE, STABLE, REPLACE,
+  EXCLUSIVE and the conflict table `CONFLICTS[requested][held]`; only WRITE
+  against WRITE is preempted (`force`). A writer-slot change is decided there
+  as a `Pending` record; readers and STABLE readers live in memory only.
+- `service.rs` serves the requests on the connection task, like a read: the
+  decision is made under one borrow, and a record it needs is queued with
+  `lease::queue` into `PartitionData.lease_writes`, which `take_queued_writes`
+  moves into the pending writes with GC's relocations. The items of one
+  request run together, so their records ride one group commit.
+- The record is `OP_LEASE` (0x09): key = the lease name, value = the change,
+  encoded once when queued. Phase 1 writes it like a fence bump (no range
+  check, no in-flight key, never in the memtable); Phase 3 decodes the same
+  bytes with `lease::decode`, applies them and answers the waiting request
+  with the name's version. The replay uses the same `decode`.
+- A grant's version is its record number (`rec = ++seq`); a mode change of
+  the same holder keeps it; a drop sets the version to its record number.
+  A reader is answered the version as a hint.
+
+INVARIANT: lease records commit in record-number order. A record is decided
+and queued under one borrow, `lease_writes` and the pending writes are FIFO,
+and Phase 3 runs in launch order. The replay skips every record at or below
+the checkpoint's `applied_rec` (the checkpoint already holds it); a record
+committed after one with a higher number would be skipped and lost. A record
+that fails is not in the log and leaves a gap, which is harmless.
+
+A name with a record in flight is busy: its turn (`TurnGuard`) rides in the
+record's responder and ends however the record ends — applied, failed, or
+dropped with the write loop — waking the requests that wait for it. They ask
+again, so a request never acts on a decision made before the record before it
+landed.
+
+- **Checkpoint**: `TableLocations.leases` (`LeaseCheckpoint`: writer slots,
+  `seq`, `applied_rec`), taken by every publisher under the borrow that takes
+  the tables (`snapshot_log_state`). Lease records count as dead WAL after a
+  flush like any other record.
+- **Recovery**: every loaded checkpoint record is restored, keeping the names
+  in the partition's range (a split child keeps its half, a merged open takes
+  both sides'); the replay applies `OP_LEASE` records above `applied_rec`,
+  outside the seq dedup. When the partition is reachable (registered with
+  the manager, `lease::start`) numbers continue above everything seen,
+  restored writers get a full TTL from then however long the replay took,
+  the expiry scan starts, and the grace starts (`--lease-grace-ms`, 6 s): no
+  WRITE or EXCLUSIVE on an existing key, an upgrade included, so readers that
+  held a name before the open (memory only, lost) can register again. Whether
+  the key exists is looked up only for such a request inside the grace. A
+  forced acquire waits out the grace whatever the key.
+- **In-place split**: the left side keeps its table and drops the names now
+  outside its range; the right child opens from the freeze checkpoint.
+- **Freeze, and a split while a request waits**: while the partition is
+  frozen for a split or merge no grant is made and no writer slot released
+  (`LEASE_UNAVAILABLE`; the client asks again), and nothing is decided for a
+  name no longer in its range (`still_ours`). Both are checked under the
+  deciding borrow on every pass, so a request that waited is checked again.
+  A record queued before the freeze and taken during it is refused the same
+  way. Giving a reader back changes memory alone and is done while frozen
+  (a `with_value` miss must not leave a reader behind); heartbeats and polls
+  go on, so holders keep their deadlines; the expiry scan pauses.
+- **Waiting**: a condition that clears within 100 ms (`HOLD_UP`) is waited
+  for; otherwise `LEASE_REVOKE_PENDING` with `eta_ms`. A forced acquire tells
+  the writer (`EVENT_WILL_REVOKE_IN`) and deposes it at the first request
+  after `--lease-revoke-grace-ms` (5 s): a drop record, then the grant. The
+  writer cannot undo that: renewing keeps the deposition pending, and a mode
+  change (out of WRITE, beyond the force's reach) and its own STABLE (which
+  would refuse the force) are refused until it ends. It ends only with a
+  release, an expiry or the deposition: if the forcer never comes back, the
+  next forced acquire, whenever it comes, deposes at once.
+- **`with_value`**: the key is read after the grant, so a change committed
+  after it reaches the holder as an event; a missing key gives back
+  everything the client holds on the name (for a writer slot, a drop record)
+  and answers `LEASE_NOT_FOUND`. A read that fails answers
+  `LEASE_UNAVAILABLE` with the grant standing; asking again renews it.
+- **Expiry** (`lease::expiry_loop`, one task per partition, once a second,
+  holds a `Weak`): a writer slot past `--lease-ttl-secs` (30) is dropped by a
+  record (one that fails is found again next second), readers past theirs go,
+  idle inboxes go.
+- **Poll**: one parked poll per client; a newer one replaces it (the old one
+  answers empty, `false` on its waker); an event wakes it (`true`). An inbox
+  past 1024 events keeps one `EVENT_META_CHANGED`. An inbox is made by a
+  poll and where a client starts to hold something or is told something (a
+  reader's grant, a writer's applied record, a restored writer at the open,
+  `EVENT_WILL_REVOKE_IN`), never while installing a record, so the replay
+  leaves no old event in it; it goes once its client holds nothing, has no
+  poll parked and has not been seen (made, polled, heartbeat) for a TTL. A
+  writer deposed before its first poll finds the event when it polls.
+- **Known limits**: a request queued during a graceful shutdown's drain waits
+  for the partition thread to end; the client id is the client's own word
+  (a capability holder that knows another client's uuid can poll its inbox
+  or release its leases inside its own prefixes).
+
+Gates: names are checked as keys by `authz_check` (and an acquire by Layer
+A); a poll needs a valid capability. Cost to the write path: one more op
+compare per record in Phase 1 and Phase 3; a partition that issues no lease
+pays a 1 s tick over an empty table.
+
+Tests: `lease::registry::tests` (modes, versions, turns, force and a
+deposition the writer cannot undo, grace, expiry, a full TTL from the open,
+a restored writer hearing its deposition and no replayed event, restore and
+replay with a record in flight at the checkpoint, a merge, poll),
+`lease::tests` (codec),
+`authz::tests::authz_check_gates_lease_names_and_polls`,
+`layer_a_refuses_a_lease_outside_every_namespace`;
+`crates/manager/tests/system_ps_leases.rs` (conflicts and events; writer
+slots across a restart from the checkpoint and the log, the grace; a forced
+deposition; a split; no grant or writer release while frozen, a reader given
+back) and `system_ps_lease_expiry.rs`. Ablations red: replay skipping lease
+records, a checkpoint without the table, no grace at open, no expiry scan, a
+`with_value` miss not given back, no deadline reset at the open, a renew, a
+mode change or its own STABLE undoing a deposition, no inbox at the open, an
+inbox made while installing (old events), an inbox gone before it was seen
+for a TTL, replay starting at the checkpoint's `seq`, a restore overwriting
+`seq`, a reader release refused while frozen. Not covered by a test: the
+re-check of a request that waited across an in-place split, and the refusal
+of a writer release decided while frozen (a record that reaches the write
+loop while it is frozen is refused there too; the decision-time check is for
+a record the loop takes only after the split unfroze).
 
 ## Open-tail size probe for the cluster overview
 

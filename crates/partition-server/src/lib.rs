@@ -12,6 +12,7 @@ pub mod metrics;
 mod plog_load;
 mod clock;
 mod mem_tier;
+mod lease;
 pub use metrics::{LatHist, PartitionMetrics, LAT_BUCKET_BOUNDS_NS};
 
 use background::*;
@@ -760,6 +761,17 @@ fn record_carries_value_pointer(op: u8, value_len: usize) -> bool {
 /// (`op & OP_VALUE_POINTER == 0`).
 const OP_FENCE_BUMP: u8 = 0x08;
 
+/// WAL record op of a lease record (`lease::decode`): key = the lease name,
+/// value = the change. Like a fence bump it never enters the memtable and
+/// skips the range check and the replay's seq dedup; it applies to the lease
+/// table by its own record number.
+const OP_LEASE: u8 = 0x09;
+
+/// A record that lives only in the log: it carries no user key.
+fn wal_only(op: u8) -> bool {
+    op == OP_FENCE_BUMP || op == OP_LEASE
+}
+
 /// Record op of a put (an inline value).
 const OP_PUT: u8 = 1;
 
@@ -1157,6 +1169,11 @@ pub(crate) struct PartitionData {
     /// GC relocations waiting to join `partition_loop`'s pending writes;
     /// GC queues them and wakes the loop with `split_wake_tx`.
     pub(crate) gc_relocations: Vec<WriteRequest>,
+    /// The leases this partition issues.
+    pub(crate) leases: lease::registry::Registry,
+    /// Lease records waiting to join the pending writes, in the order they
+    /// were decided (`lease::queue`).
+    lease_writes: Vec<WriteRequest>,
     log_stream_id: u64,
     row_stream_id: u64,
     meta_stream_id: u64,
@@ -1922,6 +1939,11 @@ pub(crate) enum WriteOp {
     /// (`background::relocation_verdict`). Boxed: every queued write is moved
     /// through `pending`, and these fields would grow them all.
     Relocate(Box<Relocation>),
+    /// A lease record (`lease::queue`), encoded once: the name and the change.
+    Lease {
+        name: Bytes,
+        value: Bytes,
+    },
 }
 
 pub(crate) struct Relocation {
@@ -2107,6 +2129,12 @@ pub(crate) enum WriteResponder {
         accum: Rc<RelocateAccum>,
         idx: usize,
     },
+    /// A lease record. Phase 3 answers it with the name's version after the
+    /// change (`send_lease`); the name's turn ends when it goes, answered or not.
+    Lease {
+        outer: oneshot::Sender<Result<u64, String>>,
+        _turn: lease::registry::TurnGuard,
+    },
 }
 
 impl WriteResponder {
@@ -2151,6 +2179,16 @@ impl WriteResponder {
                 false
             }
             WriteResponder::Fence | WriteResponder::WriteBehind { .. } => false,
+            // Answered with its version by `send_lease`; its writer's reply
+            // is a frame of its own, not a slot of this batch.
+            WriteResponder::Lease { .. } => false,
+        }
+    }
+
+    /// A lease record applied: the name's version after it.
+    pub(crate) fn send_lease(self, version: u64) {
+        if let WriteResponder::Lease { outer, .. } = self {
+            let _ = outer.send(Ok(version));
         }
     }
 
@@ -2191,6 +2229,11 @@ impl WriteResponder {
                 accum.record(idx, RelocateStatus::Abort(msg));
                 return;
             }
+            WriteResponder::Lease { outer, .. } => {
+                tracing::warn!(?status, "lease record not applied: {msg}");
+                let _ = outer.send(Err(msg));
+                return;
+            }
         };
         let _ = outer.send(Err((status, msg)));
     }
@@ -2198,7 +2241,7 @@ impl WriteResponder {
     /// Reply failure — propagate the error string as Internal to the outer
     /// resp_tx. "key is out of range" is InvalidArgument per existing semantics.
     pub(crate) fn send_err(self, msg: String) {
-        if let WriteResponder::WriteBehind { .. } | WriteResponder::Relocate { .. } = self {
+        if let WriteResponder::WriteBehind { .. } | WriteResponder::Relocate { .. } | WriteResponder::Lease { .. } = self {
             self.send_status(StatusCode::Internal, msg);
             return;
         }
@@ -2230,7 +2273,8 @@ impl WriteResponder {
             WriteResponder::BatchPut { .. }
             | WriteResponder::Fence
             | WriteResponder::WriteBehind { .. }
-            | WriteResponder::Relocate { .. } => {
+            | WriteResponder::Relocate { .. }
+            | WriteResponder::Lease { .. } => {
                 unreachable!("handled above")
             }
         };
@@ -2343,7 +2387,7 @@ impl WriteRequest {
         match &self.op {
             WriteOp::Put { user_key, .. } => Some(user_key),
             WriteOp::Delete { user_key } => Some(user_key),
-            WriteOp::FenceBump { .. } | WriteOp::Relocate(_) => None,
+            WriteOp::FenceBump { .. } | WriteOp::Relocate(_) | WriteOp::Lease { .. } => None,
         }
     }
 
@@ -2367,6 +2411,7 @@ impl WriteRequest {
             WriteOp::Relocate(r) => fixed + r.user_key.len() + r.value.len(),
             WriteOp::Delete { user_key } => fixed + user_key.len(),
             WriteOp::FenceBump { .. } => fixed + 8,
+            WriteOp::Lease { name, value } => fixed + name.len() + value.len(),
         }
     }
 
@@ -2381,12 +2426,14 @@ impl WriteRequest {
             WriteOp::Relocate(r) => r.user_key.to_vec(),
             WriteOp::Delete { user_key } => user_key.clone(),
             WriteOp::FenceBump { ino, .. } => ino.to_be_bytes().to_vec(),
+            WriteOp::Lease { .. } => unreachable!("a lease record is built with its own responder"),
         };
         let resp = match &op {
             WriteOp::Put { .. } => WriteResponder::Put { outer, key },
             WriteOp::Relocate(_) => unreachable!("a relocation is built with its own responder"),
             WriteOp::Delete { .. } => WriteResponder::Delete { outer, key },
             WriteOp::FenceBump { .. } => WriteResponder::Fence,
+            WriteOp::Lease { .. } => unreachable!("a lease record is built with its own responder"),
         };
         Self { op, resp }
     }
@@ -6086,6 +6133,34 @@ fn push_one_frame_to_inflight(
         }
     }
 
+    // Leases are decided here, in memory; a record a decision needs joins the
+    // write loop's next group commit (`lease::queue`) and this request waits
+    // for it. A long poll holds its slot until an event or its wait ends.
+    if matches!(
+        msg_type,
+        autumn_rpc::lease_rpc::MSG_LEASE_ACQUIRE
+            | autumn_rpc::lease_rpc::MSG_LEASE_RELEASE
+            | autumn_rpc::lease_rpc::MSG_LEASE_HEARTBEAT
+            | autumn_rpc::lease_rpc::MSG_LEASE_POLL
+    ) {
+        if let Some(part) = part {
+            let part_c = part.clone();
+            inflight.push(
+                async move {
+                    let frame = match crate::lease::service::serve(msg_type, payload, &part_c).await {
+                        Ok(p) => Frame::response(req_id, msg_type, p),
+                        Err((code, message)) => {
+                            Frame::error(req_id, msg_type, autumn_rpc::RpcError::encode_status(code, &message))
+                        }
+                    };
+                    (frame.encode(), Vec::new())
+                }
+                .boxed_local(),
+            );
+            return;
+        }
+    }
+
     // Mode B fix: RANGE / HEAD are reads — serve them locally too so a flush-
     // wedged partition_loop (imm-full back-pressure) can't take reads down.
     if msg_type == MSG_RANGE || msg_type == MSG_HEAD {
@@ -6713,6 +6788,7 @@ async fn partition_thread_main(
         recovered_floors,
         recovered_ckpt_vp,
         ckpt_records,
+        recovered_leases,
     ) = recover_partition(
             part_id,
             &rg,
@@ -6840,6 +6916,8 @@ async fn partition_thread_main(
         inflight_write_keys: HashMap::new(),
         write_behind_retry: Vec::new(),
         gc_relocations: Vec::new(),
+        leases: recovered_leases,
+        lease_writes: Vec::new(),
         log_stream_id,
         row_stream_id,
         meta_stream_id,
@@ -7171,6 +7249,8 @@ async fn partition_thread_main(
     // `PartitionHandle.part_addr` — the self-heal's source of truth —
     // matches what was registered with the manager.
     let _ = ready_tx.send(Ok(advertise_addr.clone()));
+    // Reachable from here: the lease TTLs and the grace start now.
+    lease::start(part_id, &part, Instant::now(), Duration::from_millis(params().lease_grace_ms.get()));
 
     // accept loop: own the listener on this runtime, spawn
     // `handle_ps_connection` on this runtime for every new fd. The accept
@@ -7430,7 +7510,7 @@ async fn partition_loop(
         while let Some(Some(())) = split_wake_rx.next().now_or_never() {}
         // After the wake drain: a wake GC sends after this line is still
         // there for the idle select below.
-        take_gc_relocations(&part, &mut pending);
+        take_queued_writes(&part, &mut pending);
 
         let n_inflight = inflight.len();
         let at_cap = n_inflight >= cap;
@@ -7801,7 +7881,7 @@ async fn partition_loop(
 
     // Shutdown: drain in-flight batches, flush residual pending, then (if the
     // loop exited via `drain_rx`) run the graceful imm drain + ack.
-    take_gc_relocations(&part, &mut pending);
+    take_queued_writes(&part, &mut pending);
     drain_and_shutdown(
         &part,
         part_id,
@@ -7929,28 +8009,31 @@ fn freeze_draining(part: &Rc<RefCell<PartitionData>>) -> bool {
     p.merge_freeze.is_draining() || p.split_drain_ack.borrow().is_some()
 }
 
-/// Move GC's queued relocations into `pending`, behind every write already
-/// there.
-fn take_gc_relocations(part: &Rc<RefCell<PartitionData>>, pending: &mut PendingWrites) {
-    if part.borrow().gc_relocations.is_empty() {
-        return;
+/// Move GC's queued relocations and the queued lease records into `pending`,
+/// behind every write already there.
+fn take_queued_writes(part: &Rc<RefCell<PartitionData>>, pending: &mut PendingWrites) {
+    {
+        let p = part.borrow();
+        if p.gc_relocations.is_empty() && p.lease_writes.is_empty() {
+            return;
+        }
     }
-    let (relocations, frozen) = {
+    let (queued, frozen) = {
         let mut p = part.borrow_mut();
-        (
-            std::mem::take(&mut p.gc_relocations),
-            p.merge_freeze.is_halted() || p.frozen_for_split.get().is_some(),
-        )
+        let mut queued = std::mem::take(&mut p.gc_relocations);
+        queued.append(&mut p.lease_writes);
+        (queued, p.merge_freeze.is_halted() || p.frozen_for_split.get().is_some())
     };
-    // Not expected: a freeze takes the maintenance gate GC runs under. If a
-    // relocation got here anyway it must not reach the log past the freeze
-    // checkpoint; refused, GC ends its round without a punch.
+    // Nothing reaches the log past the freeze checkpoint. A relocation is not
+    // expected here (a freeze takes the maintenance gate GC runs under);
+    // refused, GC ends its round without a punch. A lease record refused is
+    // not granted, and its writer asks again once the freeze is over.
     if frozen {
-        for w in relocations {
+        for w in queued {
             w.resp.send_unavailable("partition frozen for split/merge".to_string());
         }
     } else {
-        pending.extend(relocations);
+        pending.extend(queued);
     }
 }
 
@@ -9841,6 +9924,7 @@ async fn recover_partition(
     HashMap<u64, u64>,
     Option<(u64, u64)>,
     usize,
+    lease::registry::Registry,
 )> {
     let mut tables: Vec<TableMeta> = Vec::new();
     let mut sst_readers: Vec<Arc<SstReader>> = Vec::new();
@@ -9867,6 +9951,18 @@ async fn recover_partition(
             let f = fence_floors.entry(ino).or_insert(0);
             *f = (*f).max(epoch);
         }
+    }
+    // The lease table: every record loaded (a merge's sources hold disjoint
+    // names), the names in this range (a split child keeps its half); then
+    // the replay below applies the later records.
+    let lease_now = Instant::now();
+    let mut leases = lease::registry::Registry::new(
+        Duration::from_secs(params().lease_ttl_secs.get()),
+        Duration::from_millis(params().lease_revoke_grace_ms.get()),
+        lease_now,
+    );
+    for r in &meta_records {
+        leases.restore(&r.leases, |n| in_range(rg, n), lease_now);
     }
 
     // We need log_stream.extent_ids early to map each vp_head to its
@@ -10370,6 +10466,15 @@ async fn recover_partition(
                     // ts-dedup (max-merge is idempotent — re-applying a bump
                     // already covered by the checkpoint snapshot is a no-op)
                     // and never enter the memtable.
+                    if op == OP_LEASE {
+                        match lease::decode(parse_key(&key), &value) {
+                            Ok(r) => leases.replay(&r, |n| in_range(rg, n), lease_now),
+                            // Written by this binary's own encoder and
+                            // checked by the record CRC: not expected.
+                            Err(e) => tracing::error!(error = %e, "replay: lease record skipped"),
+                        }
+                        continue;
+                    }
                     if op == OP_FENCE_BUMP {
                         let uk = parse_key(&key);
                         if uk.len() == 8 && value.len() == 8 {
@@ -10551,6 +10656,7 @@ async fn recover_partition(
         fence_floors,
         single_ckpt_vp,
         meta_records.len(),
+        leases,
     ))
 }
 
@@ -10885,13 +10991,19 @@ pub(crate) fn in_range(rg: &Range, key: &[u8]) -> bool {
 /// failed before its record committed left a same-epoch retry with nothing to
 /// raise, so it was acknowledged with no record anywhere. The snapshot here
 /// still takes the admitted floors, for the reason above.
-pub(crate) fn snapshot_fence_floors(p: &PartitionData) -> Vec<(u64, u64)> {
-    p.fence_floors
-        .admitted
-        .borrow()
-        .iter()
-        .map(|(&ino, &epoch)| (ino, epoch))
-        .collect()
+/// What a checkpoint holds beside the tables: the state some log records
+/// build up (fence floors, the lease table). Captured under the same borrow
+/// as the tables.
+pub(crate) struct LogState {
+    fence_floors: Vec<(u64, u64)>,
+    leases: autumn_rpc::lease_rpc::LeaseCheckpoint,
+}
+
+pub(crate) fn snapshot_log_state(p: &PartitionData) -> LogState {
+    LogState {
+        fence_floors: p.fence_floors.admitted.borrow().iter().map(|(&ino, &epoch)| (ino, epoch)).collect(),
+        leases: p.leases.snapshot(),
+    }
 }
 
 pub(crate) async fn save_table_locs_raw(
@@ -10900,9 +11012,9 @@ pub(crate) async fn save_table_locs_raw(
     tables: &[TableMeta],
     vp_extent_id: u64,
     vp_offset: u64,
-    // Lease write fencing: fence-floor snapshot, captured by the caller
-    // under the SAME borrow as `tables`, both under `publish_lock`.
-    fence_floors: Vec<(u64, u64)>,
+    // Captured by the caller under the SAME borrow as `tables`, both under
+    // `publish_lock`.
+    state: LogState,
     kind: u32,
 ) -> Result<(u64, u64)> {
     let locs = TableLocations {
@@ -10917,8 +11029,8 @@ pub(crate) async fn save_table_locs_raw(
         vp_extent_id,
         vp_offset,
         kind,
-        fence_floors,
-        leases: Default::default(),
+        fence_floors: state.fence_floors,
+        leases: state.leases,
     };
     if kind == CHECKPOINT_KIND_FREEZE {
         cut_before_newest_record(stream_client, meta_stream_id).await?;
@@ -11079,7 +11191,7 @@ async fn publish_freeze_checkpoint(part: &Rc<RefCell<PartitionData>>) -> Result<
     let _publish = publish_lock.lock().await;
     let (tables, floors) = {
         let p = part.borrow();
-        (p.tables.clone(), snapshot_fence_floors(&p))
+        (p.tables.clone(), snapshot_log_state(&p))
     };
     let meta_end = save_table_locs_raw(
         &sc,
@@ -11333,7 +11445,7 @@ async fn commit_flush_outcome_inner(
             tables,
             p.stream_client.clone(),
             p.meta_stream_id,
-            snapshot_fence_floors(&p),
+            snapshot_log_state(&p),
         )
     };
     if flush_checkpoint_failpoint() {
@@ -11503,7 +11615,7 @@ async fn publish_merged_checkpoint(part: &Rc<RefCell<PartitionData>>) -> Result<
             p.meta_stream_id,
             p.tables.clone(),
             (p.vp_extent_id, p.vp_offset),
-            snapshot_fence_floors(&p),
+            snapshot_log_state(&p),
         )
     };
     save_table_locs_raw(&sc, meta_stream_id, &tables, vp.0, vp.1, floors, CHECKPOINT_KIND_NORMAL).await?;

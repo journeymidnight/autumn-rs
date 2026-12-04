@@ -89,8 +89,8 @@ pub fn shard_for_extent(extent_id: u64, shard_count: u32) -> u32 {
 ///      corruption.
 /// ─────────────────────────────────────────────────────────────────────────
 ///
-/// The wire schema is `manager_rpc.rs`, `partition_rpc.rs`, `frame.rs`,
-/// `extent_rpc.rs` and `cap_token.rs`. Adding, removing, reordering or
+/// The wire schema is `manager_rpc.rs`, `partition_rpc.rs`, `lease_rpc.rs`,
+/// `frame.rs`, `extent_rpc.rs` and `cap_token.rs`. Adding, removing, reordering or
 /// retyping any field of an `Archive` type in those files — or changing what
 /// an existing field MEANS — is a wire change. (`client_hello.rs` is wire too,
 /// but FROZEN rather than versioned: it is the negotiation channel, so it is
@@ -112,7 +112,7 @@ pub fn shard_for_extent(extent_id: u64, shard_count: u32) -> u32 {
 /// Bump it on every wire change. There is no separate "oldest cluster peer"
 /// constant: peers compare for EQUALITY, so a floor pinned to this value would
 /// say nothing.
-pub const WIRE_VERSION: u32 = 94;
+pub const WIRE_VERSION: u32 = 95;
 
 /// The oldest CLIENT this binary serves — the floor of the client window
 /// `[MIN_CLIENT_WIRE_VERSION, WIRE_VERSION]`.
@@ -442,7 +442,7 @@ mod wire_version_tests {
         assert!(client_compat_check(3, 2).is_err());
     }
 
-    /// The window is `[87, 94]`: wire 87 added `evict_rank` to `PutReq` and
+    /// The window is `[87, 95]`: wire 87 added `evict_rank` to `PutReq` and
     /// `BatchPutOp` in place, which every client sends (a deliberate choice:
     /// a stop-world upgrade with every embedded client rebuilt rather than a
     /// second form of each write); wire 88 dropped a retired count from
@@ -452,6 +452,8 @@ mod wire_version_tests {
     /// unreadable-log-record report and its operator drop, wire 93 the
     /// confirmed stream / extent info reads, and wire 94 the owner epoch an
     /// extent is allocated with, none of which a client sends or decodes.
+    /// Wire 95 added the partition servers' lease messages: new opcodes a
+    /// client may send, no existing form changed.
     ///
     /// Pinned to literals so neither constant moves by accident. **If this
     /// fails because you bumped `WIRE_VERSION`: that is correct and expected.**
@@ -460,7 +462,7 @@ mod wire_version_tests {
     #[test]
     fn the_client_window_and_its_floor_are_where_they_belong() {
         assert_eq!(MIN_CLIENT_WIRE_VERSION, 87, "read this test's comment");
-        assert_eq!(WIRE_VERSION, 94, "read this test's comment");
+        assert_eq!(WIRE_VERSION, 95, "read this test's comment");
     }
 
     /// The check that actually decides whether a stale SERVER joins is the one

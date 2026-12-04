@@ -273,6 +273,10 @@ pub fn is_client_surface_ps_msg(msg_type: u8) -> bool {
             | MSG_CLIENT_AUTH
             | MSG_COMPARE_WRITE
             | MSG_GET_AM
+            | crate::lease_rpc::MSG_LEASE_ACQUIRE
+            | crate::lease_rpc::MSG_LEASE_RELEASE
+            | crate::lease_rpc::MSG_LEASE_HEARTBEAT
+            | crate::lease_rpc::MSG_LEASE_POLL
     )
 }
 
@@ -520,6 +524,10 @@ mod tests {
             partition_rpc::MSG_CLIENT_AUTH,
             partition_rpc::MSG_COMPARE_WRITE,
             partition_rpc::MSG_GET_AM,
+            crate::lease_rpc::MSG_LEASE_ACQUIRE,
+            crate::lease_rpc::MSG_LEASE_RELEASE,
+            crate::lease_rpc::MSG_LEASE_HEARTBEAT,
+            crate::lease_rpc::MSG_LEASE_POLL,
         ] {
             assert!(is_client_surface_ps_msg(m), "ps msg {m:#x}");
         }

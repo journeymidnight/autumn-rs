@@ -2148,6 +2148,7 @@ pub(crate) async fn start_write_batch(
                     Bytes::copy_from_slice(&epoch.to_le_bytes()).into(),
                     0u64,
                 ),
+                WriteOp::Lease { name, value } => (name, crate::OP_LEASE, value.into(), 0u64),
                 WriteOp::Relocate(r) => match relocation_verdict(&p, &r.user_key, &r.scanned, &r.readers) {
                     None => (r.user_key, 1u8, r.value, r.expires_at),
                     Some(status) => {
@@ -2159,7 +2160,7 @@ pub(crate) async fn start_write_batch(
                     }
                 },
             };
-            if op != crate::OP_FENCE_BUMP && !in_range(&p.rg, &user_key) {
+            if !crate::wal_only(op) && !in_range(&p.rg, &user_key) {
                 req.resp.send_err("key is out of range".to_string());
                 continue;
             }
@@ -2168,10 +2169,10 @@ pub(crate) async fn start_write_batch(
             let internal_key = key_with_ts(&user_key, seq);
             // Mark this key in-flight (seq assigned, not yet in the memtable) so
             // a concurrent GC value-relocation can't shadow it (see
-            // `inflight_write_keys`). Fence-bump records never enter the memtable
+            // `inflight_write_keys`). Log-only records never enter the memtable
             // (Phase 3 skips them) and carry no VP, so GC never relocates them —
             // exclude them to keep the add/remove symmetric.
-            if op != crate::OP_FENCE_BUMP {
+            if !crate::wal_only(op) {
                 let kh = inflight_key_hash(&user_key);
                 *p.inflight_write_keys.entry(kh).or_insert(0) += 1;
                 inflight_key_hashes.push(kh);
@@ -2207,12 +2208,13 @@ pub(crate) async fn start_write_batch(
     // by total batch payload. Each ValidatedEntry contributes
     // `value.len()` bytes to the CRC compute (the dominant cost); keys
     // and headers are tens of bytes per record, negligible.
-    // GC relocations are paced by GC's own rate limit, not as foreground writes.
+    // GC relocations are paced by GC's own rate limit, not as foreground
+    // writes; lease records are not data.
     let (mut total_value_bytes, mut fg_value_bytes, mut fg_ops) = (0u64, 0u64, 0u64);
     for e in &valid {
         let n = e.value.len() as u64;
         total_value_bytes += n;
-        if !matches!(e.resp, crate::WriteResponder::Relocate { .. }) {
+        if !matches!(e.resp, crate::WriteResponder::Relocate { .. } | crate::WriteResponder::Lease { .. }) {
             fg_value_bytes += n;
             fg_ops += 1;
         }
@@ -2450,6 +2452,7 @@ pub(crate) async fn finish_write_batch(
     // frame bytes. No inner oneshot; `handle_put` is gone.
     let phase3_started_at = Instant::now();
     let mut responders: Vec<crate::WriteResponder> = Vec::new();
+    let mut lease_replies: Vec<(crate::WriteResponder, u64)> = Vec::new();
     let batch_ops = bd.record_sizes.len() as u64;
     let record_sizes = bd.record_sizes;
     // BUG1: total log_stream bytes this batch appended
@@ -2471,6 +2474,8 @@ pub(crate) async fn finish_write_batch(
         let responders_ref = &mut responders;
         let mut durable_bumps: Vec<(u64, u64)> = Vec::new();
         let durable_bumps_ref = &mut durable_bumps;
+        let mut lease_records: Vec<(Bytes, autumn_transport::RegBytes, crate::WriteResponder)> = Vec::new();
+        let lease_records_ref = &mut lease_records;
         let mut deletes: u64 = 0;
         let deletes_ref = &mut deletes;
         // Keys the memory tier must hear about once applied (`mem_tier.rs`).
@@ -2499,6 +2504,10 @@ pub(crate) async fn finish_write_batch(
                     durable_bumps_ref.push((u64::from_be_bytes(ino), u64::from_le_bytes(epoch)));
                 }
                 responders_ref.push(entry.resp);
+                return None;
+            }
+            if entry.op == crate::OP_LEASE {
+                lease_records_ref.push((entry.user_key, entry.value, entry.resp));
                 return None;
             }
 
@@ -2573,6 +2582,21 @@ pub(crate) async fn finish_write_batch(
         for (ino, epoch) in durable_bumps {
             p.fence_floors.mark_durable(ino, epoch);
         }
+        // The lease records in this batch are committed: apply them, in
+        // record order, from the bytes the log holds.
+        let now = if lease_records.is_empty() { phase3_started_at } else { Instant::now() };
+        for (name, value, resp) in lease_records {
+            match crate::lease::decode(&name, &value) {
+                Ok(crate::lease::registry::Replayed::Change(change)) => {
+                    lease_replies.push((resp, p.leases.apply(&change, now)));
+                }
+                Ok(crate::lease::registry::Replayed::Base(rec)) => {
+                    p.leases.applied_base(rec);
+                    lease_replies.push((resp, rec));
+                }
+                Err(e) => resp.send_err(e),
+            }
+        }
         // Phase 3 committed these keys to the memtable — release their in-flight
         // marks now, under THIS borrow (NO await between the insert and the
         // release), so a concurrent GC value-relocation always sees each key in
@@ -2601,6 +2625,9 @@ pub(crate) async fn finish_write_batch(
         if resp.send_ok() {
             replies += 1;
         }
+    }
+    for (resp, version) in lease_replies {
+        resp.send_lease(version);
     }
 
     Ok(BatchStats {
@@ -3020,7 +3047,7 @@ async fn checkpoint_and_truncate_row_prefix(
         let now = p.durable_ckpt_vp.get();
         (
             p.tables.clone(),
-            crate::snapshot_fence_floors(&p),
+            crate::snapshot_log_state(&p),
             compaction_checkpoint_cursor(
                 now,
                 durable_cursor_swept(now, durable, &log_ids),
@@ -3530,7 +3557,7 @@ pub(crate) async fn do_compact(
             (compact_vp_eid, compact_vp_off),
             &publish_log_ids,
         );
-        (tables, sst_readers, crate::snapshot_fence_floors(&p), base)
+        (tables, sst_readers, crate::snapshot_log_state(&p), base)
     };
     // Under the lock: no publisher can change the tables or the cursor.
     let seals = anchor_seals(&part_sc, base, &publish_log_ids).await;

@@ -97,6 +97,11 @@ use autumn_rpc::client_hello::{is_client_surface_mgr_msg, is_client_surface_ps_m
 use autumn_rpc::error::{RpcError, StatusCode};
 use autumn_rpc::extent_rpc::{self as en, ReadAmReq, ReadReq, ReadResp};
 use autumn_rpc::frame;
+use autumn_rpc::lease_rpc::{
+    self as lease, AcquireItem, AcquireResult, ClientId, HeartbeatResult, LeaseAcquireReq, LeaseAcquireResp, LeaseEvent,
+    LeaseHead, LeaseHeartbeatReq, LeaseHeartbeatResp, LeasePollReq, LeasePollResp, LeaseReleaseReq, LeaseReleaseResp,
+    ReleaseResult,
+};
 use autumn_rpc::manager_rpc::{
     self as mgr, rkyv_decode, rkyv_encode, AcquireLeaseReq, AcquireLeaseResp, AllocInodesReq,
     AllocInodesResp, ClientRegion, ClientRegionsResp, ClusterDfReq, ClusterDfResp, DiskCapWire,
@@ -116,6 +121,15 @@ use autumn_rpc::partition_rpc::{
 
 /// `(form name, encoding)`. Read this file's header before touching a value.
 const GOLDEN: &[(&str, &str)] = &[
+    // partition leases
+    ("LeaseAcquireReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000520101001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
+    ("LeaseAcquireResp", "616371756972652d6d6573736167656974656d2d6d6573736167657468652d76616c756500000000080000008c000000e3ffffff00000000585756555453525101000000646362617473727101000000cbffffff09000000070000008f000000a4ffffffc4ffffff01000000"),
+    ("LeaseReleaseReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
+    ("LeaseReleaseResp", "72656c656173652d6d6573736167656974656d2d6d6573736167650000000000080000008c000000ebffffff000000005857565554535251070000008f000000c4ffffffdcffffff01000000"),
+    ("LeaseHeartbeatReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
+    ("LeaseHeartbeatResp", "6865617274626561742d6d65737361676500000000000000010000000000000058575655545352510700000091000000d4ffffff64636261e0ffffff01000000"),
+    ("LeasePollReq", "6c656173652d686f73740000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000ccffffff000000006463626100000000"),
+    ("LeasePollResp", "706f6c6c2d6d6573736167656c656173652d6e616d650000f4ffffff0a00000058575655545352516300000000000000070000008c000000ccffffffdcffffff01000000"),
     // partition surface
     ("PutResp", "7075742d6d6573736167657468652d6b65790000070000008b000000e8ffffffebffffff07000000"),
     ("GetAmReq", "7468652d6b6579001817161514131211f0ffffff070000002423222134333231484746454443424158575655545352516867666564636261"),
@@ -283,8 +297,97 @@ fn a_position() -> ValuePosition {
     }
 }
 
+fn a_lease_head() -> LeaseHead {
+    LeaseHead {
+        part_id: 0x1112131415161718,
+        region_epoch: 0x2122232425262728,
+        client: ClientId {
+            kind: 0x31,
+            uuid: [0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f],
+            host: "lease-host".to_string(),
+        },
+    }
+}
+
 fn forms() -> Vec<Frozen> {
     vec![
+        // ── partition leases ────────────────────────────────────────────────
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_ACQUIRE)],
+            Req,
+            LeaseAcquireReq,
+            LeaseAcquireReq {
+                head: a_lease_head(),
+                items: vec![AcquireItem { name: b"lease-name".to_vec(), mode: 0x52, force: true, with_value: true }],
+            }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_ACQUIRE)],
+            Resp,
+            LeaseAcquireResp,
+            LeaseAcquireResp {
+                code: 7,
+                message: "acquire-message".to_string(),
+                items: vec![AcquireResult {
+                    code: 8,
+                    message: "item-message".to_string(),
+                    version: 0x5152535455565758,
+                    writer_present: true,
+                    ttl_ms: 0x61626364,
+                    eta_ms: 0x71727374,
+                    value: Some(b"the-value".to_vec()),
+                }],
+            }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_RELEASE)],
+            Req,
+            LeaseReleaseReq,
+            LeaseReleaseReq { head: a_lease_head(), names: vec![b"lease-name".to_vec()] }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_RELEASE)],
+            Resp,
+            LeaseReleaseResp,
+            LeaseReleaseResp {
+                code: 7,
+                message: "release-message".to_string(),
+                items: vec![ReleaseResult { code: 8, message: "item-message".to_string(), version: 0x5152535455565758 }],
+            }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_HEARTBEAT)],
+            Req,
+            LeaseHeartbeatReq,
+            LeaseHeartbeatReq { head: a_lease_head(), names: vec![b"lease-name".to_vec()] }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_HEARTBEAT)],
+            Resp,
+            LeaseHeartbeatResp,
+            LeaseHeartbeatResp {
+                code: 7,
+                message: "heartbeat-message".to_string(),
+                ttl_ms: 0x61626364,
+                items: vec![HeartbeatResult { held: true, version: 0x5152535455565758 }],
+            }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_POLL)],
+            Req,
+            LeasePollReq,
+            LeasePollReq { head: a_lease_head(), wait_ms: 0x61626364 }
+        ),
+        frozen!(
+            &[(Ps, lease::MSG_LEASE_POLL)],
+            Resp,
+            LeasePollResp,
+            LeasePollResp {
+                code: 7,
+                message: "poll-message".to_string(),
+                events: vec![LeaseEvent { name: b"lease-name".to_vec(), version: 0x5152535455565758, kind: 0x63 }],
+            }
+        ),
         // ── partition surface ───────────────────────────────────────────────
         frozen!(
             &[(Ps, ps::MSG_PUT)],

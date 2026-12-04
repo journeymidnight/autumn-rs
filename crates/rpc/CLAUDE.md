@@ -792,7 +792,7 @@ overflows the frame.
 
 ## Wire version, and the two checks over it
 
-`WIRE_VERSION` (currently **94**: the owner epoch an extent is allocated with) is the schema this binary speaks.
+`WIRE_VERSION` (currently **95**: partition-server lease messages) is the schema this binary speaks.
 `MIN_CLIENT_WIRE_VERSION` (**87**: that change was made in place, so every client is rebuilt — chosen
 over a second form of each write; `client_surface_freeze.rs` re-recorded those two forms)
 is the oldest CLIENT it serves. Both are maintained
@@ -820,7 +820,7 @@ is routine rather than exotic — a client built from newer sources often runs
 ahead of a cluster nobody has upgraded yet. The refusal says which way round it is,
 because the fix differs (deploy the cluster vs rebuild the client).
 
-**The window is `[87, 94]`.** It was open from 43 to 78, widened by raising
+**The window is `[87, 95]`.** It was open from 43 to 78, widened by raising
 the CEILING; wire 79 replaced the read messages every older client sends
 (`GET_BULK`, `GET_REDIRECT`, `GET_REDIRECT_MANY`, `BATCH_GET_BULK`, the extent
 node's `READ_BYTES_BULK`) with `MSG_GET`, `MSG_BATCH_GET` and `MSG_READ`, and
@@ -1146,6 +1146,18 @@ the bytes of the bulk forms they replace (`client_surface_freeze.rs` records
 `CompareWriteReq` and `BatchPutReq` with the bytes of `CompareWriteBulkReq` and
 `BatchPutBulkReq`), so only names changed on them; the floor rose because a
 wire-80 client sends the deleted forms for small values.
+
+## Leases issued by partition servers (wire 95)
+
+`lease_rpc.rs`: `MSG_LEASE_ACQUIRE` (0x63), `MSG_LEASE_RELEASE` (0x64),
+`MSG_LEASE_HEARTBEAT` (0x65), `MSG_LEASE_POLL` (0x66), each request a list of
+lease names in one partition (`LeaseHead`: part, region epoch, client id),
+answered item by item. On the client surface (a Client connection may send
+them; `client_surface_freeze.rs` records their forms); routed by
+`extract_part_id`; gated by the PS's authz (names as keys) and, for ACQUIRE,
+Layer A. New opcodes and types only: the client floor stays 87. Bumped so a
+client can tell a cluster that serves them. The persisted shapes in the same
+file (`LeaseRecord`, `LeaseCheckpoint`) are the checkpoint's, not the wire's.
 
 ## An extent is allocated with its owner's epoch (wire 94)
 

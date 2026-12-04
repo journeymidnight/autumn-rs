@@ -94,7 +94,7 @@ fn map_storage_error(e: &anyhow::Error) -> (StatusCode, String) {
 /// (get / head / range / batch_get). `req_epoch == 0` skips the check
 /// (bootstrap / tests / legacy callers). On mismatch returns a
 /// `FailedPrecondition` so the SDK's `Err`-arm refresh+retry engages.
-fn check_region_epoch(part_id: u64, have: u64, req_epoch: u64) -> Result<(), (StatusCode, String)> {
+pub(crate) fn check_region_epoch(part_id: u64, have: u64, req_epoch: u64) -> Result<(), (StatusCode, String)> {
     if req_epoch != 0 && req_epoch != have {
         return Err((
             StatusCode::FailedPrecondition,
@@ -597,7 +597,7 @@ pub(crate) fn ps_bulk_head(req_id: u32, code: u8, msg: &str, value_len: usize) -
 // (see below) BEFORE the only `.await` (`resolve_value`). The lint flags the
 // borrow because an await exists later in the fn; it doesn't track the drop.
 #[allow(clippy::await_holding_refcell_ref)]
-async fn get_value(
+pub(crate) async fn get_value(
     read: KeyRead,
     part: &Rc<RefCell<PartitionData>>,
 ) -> Result<GetOutcome, (StatusCode, String)> {
@@ -1070,7 +1070,7 @@ fn mem_tier_get(p: &PartitionData, key: &[u8]) -> Option<(u8, autumn_transport::
     Some((crate::OP_PUT, value, expires_at))
 }
 
-async fn lookup_live(
+pub(crate) async fn lookup_live(
     part: &Rc<RefCell<PartitionData>>,
     key: &[u8],
 ) -> Result<Option<(u8, Bytes)>, (StatusCode, String)> {
@@ -2066,6 +2066,9 @@ async fn split_part(
                 break;
             }
         }
+        // The lease names now in the new partition are its own (it opens
+        // with a grace); readers here keep theirs.
+        p.leases.retain(|n| in_range(&new_rg, n));
         p.rg = new_rg;
         if overlap {
             p.set_has_overlap(1);

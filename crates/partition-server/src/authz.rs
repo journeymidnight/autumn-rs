@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub use autumn_rpc::cap_token::BoundPrincipal;
+use autumn_rpc::lease_rpc;
 use autumn_rpc::manager_rpc::GetAuthzConfigResp;
 use autumn_rpc::partition_rpc::{
     self, BatchGetReq, BatchPutReq, CompareWriteReq, DeleteReq, GetReq, HeadReq, PutReq,
@@ -321,6 +322,24 @@ pub fn authz_check(
             }
             None
         }
+        // A lease name is used as a key is: each must be in a granted prefix.
+        lease_rpc::MSG_LEASE_ACQUIRE => {
+            let r = partition_rpc::rkyv_decode::<lease_rpc::LeaseAcquireReq>(payload).ok()?;
+            r.items.iter().find_map(|i| check_key(&i.name, principal, inner, now))
+        }
+        lease_rpc::MSG_LEASE_RELEASE => {
+            let r = partition_rpc::rkyv_decode::<lease_rpc::LeaseReleaseReq>(payload).ok()?;
+            r.names.iter().find_map(|n| check_key(n, principal, inner, now))
+        }
+        lease_rpc::MSG_LEASE_HEARTBEAT => {
+            let r = partition_rpc::rkyv_decode::<lease_rpc::LeaseHeartbeatReq>(payload).ok()?;
+            r.names.iter().find_map(|n| check_key(n, principal, inner, now))
+        }
+        // Names no key: a valid capability is enough.
+        lease_rpc::MSG_LEASE_POLL => match principal {
+            None => denied("a lease poll requires a capability token (no CLIENT_AUTH on this connection)"),
+            Some(p) => autumn_rpc::cap_token::still_valid(p, &inner.keys, now, inner.clock_skew_secs).err().and_then(denied),
+        },
         // Catch-all = ADMIT ungated. Correct ONLY for non-key-scoped ops
         // (maintenance / split / merge / discards / diag) and CLIENT_AUTH (bound
         // by the connection loop). A new KEYED data RPC landing here is an authz
@@ -395,6 +414,11 @@ pub fn check_layer_a(
                 }
             }
             None
+        }
+        // A grant persists state under its name, as a write does under its key.
+        lease_rpc::MSG_LEASE_ACQUIRE => {
+            let r = partition_rpc::rkyv_decode::<lease_rpc::LeaseAcquireReq>(payload).ok()?;
+            r.items.iter().find(|i| !in_a_namespace(&i.name, &inner.namespaces)).and_then(|i| reject(&i.name))
         }
         // Not a put-class op → Layer-A does not apply (delete/get/range/admin).
         _ => None,
@@ -561,6 +585,37 @@ mod tests {
                 .is_some(),
             "a key outside the grant anywhere in the batch must refuse the frame"
         );
+    }
+
+    /// A lease name is gated as a key is, item by item, and a long poll needs a
+    /// capability: without their arms these requests fall to `_ => None`, which
+    /// admits, so any connection could take or break another principal's
+    /// leases (ablation: drop an arm and its half of this test fails).
+    #[test]
+    fn authz_check_gates_lease_names_and_polls() {
+        use autumn_rpc::lease_rpc::*;
+        let inner = inner_with();
+        let p = acme();
+        let now = 999_000;
+        let head = LeaseHead { part_id: 1, region_epoch: 0, client: ClientId { kind: 1, uuid: [0; 16], host: String::new() } };
+        let item = |name: &[u8]| AcquireItem { name: name.to_vec(), mode: MODE_WRITE, force: false, with_value: false };
+        let acquire = |names: &[&[u8]]| {
+            rkyv_encode(&LeaseAcquireReq { head: head.clone(), items: names.iter().map(|n| item(n)).collect() })
+        };
+        assert!(authz_check(MSG_LEASE_ACQUIRE, &acquire(&[b"mem/acme/1"]), Some(&p), &inner, now).is_none());
+        assert!(authz_check(MSG_LEASE_ACQUIRE, &acquire(&[b"mem/acme/1", b"mem/other/1"]), Some(&p), &inner, now).is_some());
+        let names = |n: &[u8]| vec![b"mem/acme/1".to_vec(), n.to_vec()];
+        let release = rkyv_encode(&LeaseReleaseReq { head: head.clone(), names: names(b"mem/other/1") });
+        assert!(authz_check(MSG_LEASE_RELEASE, &release, Some(&p), &inner, now).is_some());
+        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/other/1") });
+        assert!(authz_check(MSG_LEASE_HEARTBEAT, &heartbeat, Some(&p), &inner, now).is_some());
+        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/acme/2") });
+        assert!(authz_check(MSG_LEASE_HEARTBEAT, &heartbeat, Some(&p), &inner, now).is_none());
+        let poll = rkyv_encode(&LeasePollReq { head, wait_ms: 0 });
+        assert!(authz_check(MSG_LEASE_POLL, &poll, None, &inner, now).is_some());
+        assert!(authz_check(MSG_LEASE_POLL, &poll, Some(&p), &inner, now).is_none());
+        // A capability past its expiry polls no more.
+        assert!(authz_check(MSG_LEASE_POLL, &poll, Some(&p), &inner, 2_000_000).is_some());
     }
 
     #[test]
@@ -837,6 +892,25 @@ mod tests {
         .to_vec();
         assert!(matches!(
             check_layer_a(MSG_BATCH_PUT, &bad, &inner),
+            Some((StatusCode::NamespaceUnknown, _, _))
+        ));
+    }
+
+    /// A grant writes a record under its name: it must name a registered
+    /// namespace, as a write's key must (ablation: drop the Layer-A arm).
+    #[test]
+    fn layer_a_refuses_a_lease_outside_every_namespace() {
+        use autumn_rpc::lease_rpc::*;
+        let inner = inner_with_namespaces(vec![b"fs/".to_vec()]);
+        let acquire = |name: &[u8]| {
+            rkyv_encode(&LeaseAcquireReq {
+                head: LeaseHead { part_id: 1, region_epoch: 0, client: ClientId { kind: 1, uuid: [0; 16], host: String::new() } },
+                items: vec![AcquireItem { name: name.to_vec(), mode: MODE_READ, force: false, with_value: false }],
+            })
+        };
+        assert!(check_layer_a(MSG_LEASE_ACQUIRE, &acquire(b"fs/1"), &inner).is_none());
+        assert!(matches!(
+            check_layer_a(MSG_LEASE_ACQUIRE, &acquire(b"scratch/1"), &inner),
             Some((StatusCode::NamespaceUnknown, _, _))
         ));
     }
