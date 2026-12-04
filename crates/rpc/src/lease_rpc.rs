@@ -209,3 +209,94 @@ pub struct LeasePollResp {
     pub message: String,
     pub events: Vec<LeaseEvent>,
 }
+
+// ── between partition servers (Peer connections only) ───────────────────────
+//
+// M is the partition that issues a lease, P a partition holding data written
+// under it. P asks M whether a writer's epoch is still the writer's
+// (`MSG_LEASE_VALIDATE`) and may accept that writer's writes for a while;
+// before M grants the slot to another writer it tells those P instances to
+// forget (`MSG_LEASE_INVALIDATE`), and when M opens it tells every partition of
+// its namespace to forget what earlier instances of M confirmed
+// (`MSG_LEASE_INVALIDATE_RANGE`).
+
+/// P → M: `LeaseValidateReq` -> `LeaseValidateResp`.
+pub const MSG_LEASE_VALIDATE: u8 = 0x67;
+/// M → P: `LeaseInvalidateReq` -> `LeaseInvalidateResp`.
+pub const MSG_LEASE_INVALIDATE: u8 = 0x68;
+/// M → every partition of its namespace, at open:
+/// `LeaseInvalidateRangeReq` -> `LeaseInvalidateResp`.
+pub const MSG_LEASE_INVALIDATE_RANGE: u8 = 0x69;
+
+/// A partition instance is its partition and the owner epoch it opened with
+/// (every open acquires a higher one).
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PeerHead {
+    /// The partition the request is for.
+    pub part_id: u64,
+    pub from_part: u64,
+    pub from_owner_epoch: i64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ValidateItem {
+    pub name: Vec<u8>,
+    pub epoch: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseValidateReq {
+    pub head: PeerHead,
+    pub items: Vec<ValidateItem>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ValidateResult {
+    /// The name has a writer and `epoch` is its version.
+    pub valid: bool,
+    /// The name's committed version (the applied record number when it has
+    /// no entry).
+    pub version: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseValidateResp {
+    pub code: u8,
+    pub message: String,
+    /// The answering instance's owner epoch.
+    pub m_owner_epoch: i64,
+    pub items: Vec<ValidateResult>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct InvalidateItem {
+    pub name: Vec<u8>,
+    /// Forget confirmations of epochs below this.
+    pub version: u64,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseInvalidateReq {
+    pub head: PeerHead,
+    /// The P instance that was given the confirmations; an older instance
+    /// answers `FailedPrecondition`.
+    pub target_owner_epoch: i64,
+    pub items: Vec<InvalidateItem>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseInvalidateRangeReq {
+    /// `from_owner_epoch` is the new instance of M: confirmations given by
+    /// older instances are forgotten.
+    pub head: PeerHead,
+    pub start: Vec<u8>,
+    /// Empty = unbounded.
+    pub end: Vec<u8>,
+}
+
+/// The answer to both invalidations: `code` OK is the ack.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct LeaseInvalidateResp {
+    pub code: u8,
+    pub message: String,
+}

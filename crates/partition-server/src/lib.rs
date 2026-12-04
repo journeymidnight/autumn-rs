@@ -13,6 +13,7 @@ mod plog_load;
 mod clock;
 mod mem_tier;
 mod lease;
+pub use lease::peer::lease_broadcasts_sent;
 pub use metrics::{LatHist, PartitionMetrics, LAT_BUCKET_BOUNDS_NS};
 
 use background::*;
@@ -1174,6 +1175,12 @@ pub(crate) struct PartitionData {
     /// Lease records waiting to join the pending writes, in the order they
     /// were decided (`lease::queue`).
     lease_writes: Vec<WriteRequest>,
+    /// The owner probe behind lease validations (`lease::peer`).
+    prober: lease::peer::Prober,
+    /// Connections to other partitions (lease invalidations).
+    peer_pool: Rc<ConnPool>,
+    /// Every partition's range and address, from the PS's region sync.
+    peer_routes: Arc<lease::peer::PeerRoutes>,
     log_stream_id: u64,
     row_stream_id: u64,
     meta_stream_id: u64,
@@ -2133,7 +2140,7 @@ pub(crate) enum WriteResponder {
     /// change (`send_lease`); the name's turn ends when it goes, answered or not.
     Lease {
         outer: oneshot::Sender<Result<u64, String>>,
-        _turn: lease::registry::TurnGuard,
+        _turn: Option<lease::registry::TurnGuard>,
     },
 }
 
@@ -2739,6 +2746,9 @@ pub struct PartitionServer {
     /// until `retry_after` (exponential backoff, capped); cleared on a
     /// successful open and pruned for partitions no longer assigned.
     open_backoff: Rc<RefCell<HashMap<u64, OpenBackoff>>>,
+    /// Every partition's range and address, for partition-to-partition lease
+    /// requests; refreshed by every region sync.
+    peer_routes: Arc<lease::peer::PeerRoutes>,
     /// Maintenance outcomes no load report had carried when the partition's
     /// handle was dropped for a reload (a poisoned split whose manager did not
     /// answer, a region change), handed to its next open so the next report
@@ -3678,6 +3688,7 @@ impl PartitionServer {
                             plog_load: plog_load.clone(),
                             authz: std::sync::Arc::new(crate::authz::AuthzState::new()),
                             open_backoff: Rc::new(RefCell::new(HashMap::new())),
+                            peer_routes: Default::default(),
                             carried_outcomes: Rc::new(RefCell::new(HashMap::new())),
                             block_cache: block_cache.clone(),
                             mem_tier: mem_tier.clone(),
@@ -4282,7 +4293,9 @@ impl PartitionServer {
                 compio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+        let fetched_at = Instant::now();
         let resp = self.fetch_regions(&self.manager_addr().to_string()).await?;
+        self.peer_routes.set(&resp.regions, &resp.part_addrs, fetched_at);
 
         // Tuple shape mirrors `PartitionHandle.opened_with`:
         //   (rg, log_stream, row_stream, meta_stream, region_epoch)
@@ -4777,6 +4790,7 @@ impl PartitionServer {
         // share the authz runtime with the partition thread's
         // connection tasks (they enforce per-request; the main thread refreshes).
         let authz_for_thread = self.authz.clone();
+        let peer_routes_for_thread = self.peer_routes.clone();
         // build the metrics Arc on the main thread so we can keep
         // a clone in PartitionHandle for the report loop. The other clone
         // is moved into the partition thread and threaded into PartitionData.
@@ -4833,6 +4847,7 @@ impl PartitionServer {
                         concurrency_for_thread,
                         opened_with_for_thread,
                         authz_for_thread,
+                        peer_routes_for_thread,
                     )
                     .await
                     {
@@ -6142,6 +6157,9 @@ fn push_one_frame_to_inflight(
             | autumn_rpc::lease_rpc::MSG_LEASE_RELEASE
             | autumn_rpc::lease_rpc::MSG_LEASE_HEARTBEAT
             | autumn_rpc::lease_rpc::MSG_LEASE_POLL
+            | autumn_rpc::lease_rpc::MSG_LEASE_VALIDATE
+            | autumn_rpc::lease_rpc::MSG_LEASE_INVALIDATE
+            | autumn_rpc::lease_rpc::MSG_LEASE_INVALIDATE_RANGE
     ) {
         if let Some(part) = part {
             let part_c = part.clone();
@@ -6635,6 +6653,7 @@ async fn partition_thread_main(
     opened_with_shared: std::sync::Arc<parking_lot::Mutex<(Range, u64, u64, u64, u64)>>,
     // shared authz runtime for this partition's connection tasks.
     authz: std::sync::Arc<crate::authz::AuthzState>,
+    peer_routes: Arc<lease::peer::PeerRoutes>,
 ) -> Result<()> {
     // D-r7: per-partition rate controller. Built inside the
     // partition thread; each partition gets its own Mutex/state.
@@ -6918,6 +6937,9 @@ async fn partition_thread_main(
         gc_relocations: Vec::new(),
         leases: recovered_leases,
         lease_writes: Vec::new(),
+        prober: Default::default(),
+        peer_pool: Rc::new(ConnPool::new()),
+        peer_routes,
         log_stream_id,
         row_stream_id,
         meta_stream_id,

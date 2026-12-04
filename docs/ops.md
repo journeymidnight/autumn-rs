@@ -6572,13 +6572,24 @@ records in the partition's log and a table in its checkpoint; readers are
 kept in memory. autumn-ps flags (startup only): `--lease-ttl-secs` (30),
 `--lease-revoke-grace-ms` (5000, a forced WRITE acquire waits this long),
 `--lease-grace-ms` (6000, after a partition opens no WRITE / EXCLUSIVE on an
-existing key for this long).
+existing key for this long), `--lease-validate-ttl-ms` (5000, below half the
+lease TTL: how long another partition may act on one confirmation of a
+writer, and the longest a new writer waits for a partition that cannot be
+told to forget). Partitions answer each other on Peer connections
+(`MSG_LEASE_VALIDATE` / `INVALIDATE` / `INVALIDATE_RANGE`); a partition that
+has issued leases tells its namespace to forget earlier confirmations each
+time it opens, and grants no writer slot until they acked (or the validate
+TTL passed). A validation is answered only after the partition proved it
+still owns its log (a length probe of its log tail at its owner epoch); a
+refused probe moves the log to a new extent (`lease owner probe refused` at
+WARN).
 
 Check:
 
 ```bash
 cargo test -p autumn-partition-server --lib lease::
-cargo nextest run -p autumn-manager --test system_ps_leases --test system_ps_lease_expiry
+cargo nextest run -p autumn-manager --test system_ps_leases --test system_ps_lease_expiry \
+  --test system_ps_lease_peers
 ```
 
 ## Zero-copy model load

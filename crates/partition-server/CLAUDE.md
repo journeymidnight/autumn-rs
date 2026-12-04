@@ -646,9 +646,10 @@ client `get_many_into` (per-key `MSG_GET` into caller-owned dests, fan-out via
 ## Leases issued by this partition (`lease/`)
 
 A partition issues the leases whose names fall in its range (`lease_rpc.rs`:
-`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`). No client uses them
-yet; the data-partition side (validation, owner probe, invalidation, the
-broadcast at open) comes next.
+`MSG_LEASE_ACQUIRE` / `RELEASE` / `HEARTBEAT` / `POLL`), and answers other
+partitions about them (`MSG_LEASE_VALIDATE` / `INVALIDATE` /
+`INVALIDATE_RANGE`, below). No client uses them yet, and writes are not yet
+checked against them (the fence floors still are).
 
 - `registry.rs` is the table, pure: modes READ, WRITE, STABLE, REPLACE,
   EXCLUSIVE and the conflict table `CONFLICTS[requested][held]`; only WRITE
@@ -739,6 +740,78 @@ landed.
   (a capability holder that knows another client's uuid can poll its inbox
   or release its leases inside its own prefixes).
 
+### Between partitions (`lease/peer.rs`)
+
+M issues a lease; P holds data written under it. P will ask M whether a
+writer's epoch is the writer's (`MSG_LEASE_VALIDATE`, Peer only) and accept
+that writer's writes for `--lease-validate-ttl-ms` (5 s, below half the
+lease TTL) on the answer; the asking side comes with the write check. M:
+
+- **Proves it still owns its log before it answers** (`confirm_owner`): a
+  `MSG_COMMIT_LENGTH` at its owner epoch to every replica of the extent its
+  log worker appends to (`StreamClient::worker_tail` / `probe_tail_owner`;
+  with no such tail it first commits a `LEASE_BASE` record, which makes the
+  worker take one, a fresh extent born at this epoch if the tail is sealed).
+  A takeover fenced at least one replica of that tail, and every extent
+  allocated after it is born fenced, so a deposed instance gets
+  `CODE_LOCKED_BY_OTHER` from some replica (a sealed extent answers OK at an
+  epoch at or above its fence: the fence, not the seal, is what refuses).
+  Every replica must answer OK, and the whole probe (tail, base record,
+  replicas) is bounded at 2 s. A refusal or an unreachable replica answers
+  `Unavailable` and then rolls the log through its worker (a damaged `.meta`
+  refuses too, so a refusal is not proof of a newer owner: the rightful owner
+  answers again on the new tail, a deposed one is refused the roll by the
+  manager and reopens); a timeout, or a base record that did not commit,
+  answers `Unavailable` only. One probe runs at a time; a request answers
+  only from a probe sent after it arrived (`join_probe`). Nothing is written
+  for leases until someone asks, so partitions nobody validates against
+  write nothing. While frozen for a split or merge a validation answers
+  `Unavailable` before any probe, and a refusal that lands after a freeze
+  began does not roll (the freeze captured where the log ends).
+- **Decides after the probe, under one borrow**: frozen → `Unavailable`, a
+  name a split moved away → `FailedPrecondition` (never "invalid": P asks the
+  new owner). A valid answer is recorded in the entry's `validators` under
+  the P instance `(part, owner epoch)`, with the version and the time P's
+  word has certainly lapsed (answer time + TTL + 500 ms).
+- **Tells them to forget before the next writer**: a committed drop of a
+  validated writer queues `Invalidation`s (`take_invalidations`, run after
+  Phase 3), each sent in the background (`send_invalidations`) until P acks
+  or its word lapses; an instance older than the one told answers
+  `FailedPrecondition` (not an ack), a partition absent from a region table
+  fetched after it last confirmed (merged away) counts as acked; absent from
+  an older table it may only be too new for it, and is asked again. A grant to a new holder waits while the name
+  has live validators: held once up to 100 ms for an ack (`gate_wait`), then
+  `LEASE_REVOKE_PENDING` with an eta of at most 200 ms. An invalidation for
+  an old version leaves a newer confirmation to the same instance.
+- **After an open with leases issued before** (`applied_rec > 0`, so kvc and
+  lane partitions never do this), tells every partition of its namespace
+  (`{ns}/`, from its range; the whole key space when its range is not inside
+  one) to forget what earlier instances confirmed (`broadcast_open`,
+  `MSG_LEASE_INVALIDATE_RANGE`, on connections of its own); no writer slot is
+  granted (renewals are) until all acked or the open is a validation
+  lifetime old. The targets are the table the PS fetched before opening the
+  partition: one created between that fetch and the end of the open is not
+  told (accepted: it would also have to have validated with the previous
+  instance in that window).
+- **Routes** come from the PS's region sync (`PeerRoutes`, every region and
+  its listener), shared with the partition threads.
+
+P (until the write check exists): `MSG_LEASE_INVALIDATE` refuses when this
+instance is older than the one named, else acks; `MSG_LEASE_INVALIDATE_RANGE`
+acks.
+
+Not covered by a test: a real deposed PS refusing to confirm (the probe
+refusal is tested by raising the tail's fence on the extent node), a probe
+timing out, the re-check after the probe, the frozen roll-skip on its own
+(the freeze test is red only with the pre-check removed too).
+
+Residual: a region table served by a manager leader cut off from etcd (it
+answers from memory for `--routable-stale-ttl-secs`) can lack a partition
+split off since, which then reads as gone and its invalidation as acked;
+it takes that stale leader, a split, a validation and a drop together.
+A request may wait for the probe in flight, its roll and its own probe: P's
+validate timeout (with the write check) must cover that.
+
 Gates: names are checked as keys by `authz_check` (and an acquire by Layer
 A); a poll needs a valid capability. Cost to the write path: one more op
 compare per record in Phase 1 and Phase 3; a partition that issues no lease
@@ -754,13 +827,28 @@ replay with a record in flight at the checkpoint, a merge, poll),
 `crates/manager/tests/system_ps_leases.rs` (conflicts and events; writer
 slots across a restart from the checkpoint and the log, the grace; a forced
 deposition; a split; no grant or writer release while frozen, a reader given
-back) and `system_ps_lease_expiry.rs`. Ablations red: replay skipping lease
+back) and `system_ps_lease_expiry.rs`; `lease::peer::tests` (a probe answers only
+requests that arrived before it), registry tests for validators, the gate and
+the broadcast, and `system_ps_lease_peers.rs` (an ack lets the next writer
+in; an instance that cannot be told holds it until its word lapses; a
+partition gone from a fresh region table does not; a refused owner probe
+answers `Unavailable` and the log moves; the first validation after an open
+commits a base record and takes a tail, across two reopens; a frozen
+validation moves nothing; only a partition that issued leases broadcasts,
+and only to its namespace; after an open a writer waits out a partition on a
+gone PS), `lease::peer::tests` (an older table cannot call a partition
+gone).
+Ablations red: replay skipping lease
 records, a checkpoint without the table, no grace at open, no expiry scan, a
 `with_value` miss not given back, no deadline reset at the open, a renew, a
 mode change or its own STABLE undoing a deposition, no inbox at the open, an
 inbox made while installing (old events), an inbox gone before it was seen
 for a TTL, replay starting at the checkpoint's `seq`, a restore overwriting
-`seq`, a reader release refused while frozen. Not covered by a test: the
+`seq`, a reader release refused while frozen, no invalidation sent, no
+validators gate, no owner probe, no roll after a refusal, broadcasting
+without having issued, no broadcast gate, an older P instance acking, a
+gone partition not counted as acked, no base record, the namespace rule,
+the freeze pre-check and the frozen roll-skip together. Not covered by a test: the
 re-check of a request that waited across an in-place split, and the refusal
 of a writer release decided while frozen (a record that reaches the write
 loop while it is frozen is refused there too; the decision-time check is for

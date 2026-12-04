@@ -87,21 +87,40 @@ pub(crate) struct Writer {
     pub pending_revoke_at: Option<Instant>,
 }
 
+/// A data partition's instance: its partition and the owner epoch it opened
+/// with.
+pub(crate) type PeerInstance = (u64, i64);
+
+/// A confirmation this partition gave a data partition instance: the writer
+/// version it confirmed, and when that instance's cache of it has certainly
+/// lapsed (by this partition's clock).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Validated {
+    pub version: u64,
+    pub until: Instant,
+    /// When it was last confirmed: the instance existed then.
+    pub at: Instant,
+}
+
 #[derive(Debug)]
 pub(crate) struct Entry {
     pub version: u64,
     pub writer: Option<Writer>,
     pub readers: HashMap<ClientKey, Instant>,
     pub stable: HashMap<ClientKey, Instant>,
+    /// Data partition instances that may still accept the writer's writes on
+    /// this partition's word. A new writer waits until each acked an
+    /// invalidation or its `until` passed.
+    pub validators: HashMap<PeerInstance, Validated>,
 }
 
 impl Entry {
     fn new(version: u64) -> Self {
-        Entry { version, writer: None, readers: HashMap::new(), stable: HashMap::new() }
+        Entry { version, writer: None, readers: HashMap::new(), stable: HashMap::new(), validators: HashMap::new() }
     }
 
     fn idle(&self) -> bool {
-        self.writer.is_none() && self.readers.is_empty() && self.stable.is_empty()
+        self.writer.is_none() && self.readers.is_empty() && self.stable.is_empty() && self.validators.is_empty()
     }
 
     /// Another client's holding that refuses `mode` for `me`.
@@ -196,6 +215,10 @@ pub(crate) enum Acquired {
     Conflict(&'static str),
     /// Ask again after `eta`.
     RevokePending { eta: Duration },
+    /// A new writer must wait for data partitions to forget the previous
+    /// writer, or for the broadcast after an open: ask again when `gate_wait`
+    /// fires, or answer `eta`.
+    AwaitGate { eta: Duration },
     /// A record for this name is in flight: wait for its turn (`wait`) and ask
     /// again.
     Busy,
@@ -254,6 +277,28 @@ impl Inbox {
     }
 }
 
+/// To send: data partition instance `to` must forget confirmations of
+/// `name` below `version` (until `until`, after which it has anyway).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Invalidation {
+    pub name: Vec<u8>,
+    pub version: u64,
+    pub to: PeerInstance,
+    pub until: Instant,
+    /// When `to` was last known to exist.
+    pub since: Instant,
+}
+
+/// The broadcast after an open: the partitions that have not acked yet.
+#[derive(Debug)]
+pub(crate) struct Reopen {
+    pub pending: HashSet<u64>,
+    pub until: Instant,
+}
+
+/// The longest a new writer is told to wait before asking again.
+const GATE_ETA_MAX: Duration = Duration::from_millis(200);
+
 pub(crate) struct Registry {
     pub entries: HashMap<Vec<u8>, Entry>,
     /// Versions and record numbers come from it.
@@ -270,6 +315,11 @@ pub(crate) struct Registry {
     /// After an open: no WRITE / EXCLUSIVE on an existing key before this,
     /// so readers that held the name before can register again.
     pub grace_until: Instant,
+    /// Invalidations a committed drop needs sent (`take_invalidations`).
+    invalidations: Vec<Invalidation>,
+    pub reopen: Option<Reopen>,
+    /// Requests waiting for a gate to open; woken whenever one may have.
+    gate_waiters: Vec<oneshot::Sender<()>>,
 }
 
 impl Registry {
@@ -284,6 +334,9 @@ impl Registry {
             ttl,
             revoke_grace,
             grace_until: now,
+            invalidations: Vec::new(),
+            reopen: None,
+            gate_waiters: Vec::new(),
         }
     }
 
@@ -397,6 +450,17 @@ impl Registry {
         if let Some(what) = entry.conflict_without_writer(client, mode) {
             return Acquired::Conflict(what);
         }
+        // A new writer only once no data partition can still accept the
+        // previous one's writes on an earlier word of this partition's.
+        if mine.is_none() {
+            entry.validators.retain(|_, v| v.until > now);
+            if let Some(last) = entry.validators.values().map(|v| v.until).max() {
+                return Acquired::AwaitGate { eta: (last - now).min(GATE_ETA_MAX) };
+            }
+        }
+        if let Some(r) = self.reopen.as_ref().filter(|r| r.until > now && !r.pending.is_empty()) {
+            return Acquired::AwaitGate { eta: (r.until - now).min(GATE_ETA_MAX) };
+        }
         // Granted at a new version, or (the same holder changing its mode)
         // at the version it holds.
         let version = match mine {
@@ -486,6 +550,11 @@ impl Registry {
                 let Some(e) = self.entries.get_mut(name) else { return *rec };
                 let deposed = e.writer.take();
                 e.version = *rec;
+                let invalidations: Vec<Invalidation> = e
+                    .validators
+                    .iter()
+                    .map(|(to, v)| Invalidation { name: name.clone(), version: *rec, to: *to, until: v.until, since: v.at })
+                    .collect();
                 let kind = match why {
                     DropWhy::Closed => EVENT_WRITER_CLOSED,
                     DropWhy::Revoked => EVENT_LEASE_REVOKED,
@@ -498,6 +567,7 @@ impl Registry {
                 if e.idle() {
                     self.entries.remove(name);
                 }
+                self.invalidations.extend(invalidations);
                 for c in told {
                     if let Some(inbox) = self.inboxes.get_mut(&c) {
                         inbox.push(Event { name: name.clone(), version, kind });
@@ -514,9 +584,13 @@ impl Registry {
         let mut drops = Vec::new();
         let mut expired = Vec::new();
         let turns = self.turns.clone();
+        let mut gate_moved = false;
         for (name, e) in self.entries.iter_mut() {
             e.readers.retain(|_, d| *d > now);
             e.stable.retain(|_, d| *d > now);
+            let before = e.validators.len();
+            e.validators.retain(|_, v| v.until > now);
+            gate_moved |= e.validators.len() != before;
             if e.writer.as_ref().is_some_and(|w| w.deadline <= now) && !turns.borrow().held.contains_key(name) {
                 expired.push(name.clone());
             }
@@ -544,6 +618,13 @@ impl Registry {
                 .collect();
             self.inboxes.retain(|c, inbox| holding.contains(c) || !idle(inbox));
         }
+        if self.reopen.as_ref().is_some_and(|r| r.until <= now) {
+            self.reopen = None;
+            gate_moved = true;
+        }
+        if gate_moved {
+            self.wake_gate();
+        }
         drops
     }
 
@@ -567,6 +648,77 @@ impl Registry {
     /// The events a woken poll takes.
     pub(crate) fn drain(&mut self, client: ClientKey) -> Vec<Event> {
         self.inboxes.get_mut(&client).map(Inbox::drain).unwrap_or_default()
+    }
+
+    /// Partition instance `from` asks whether `epoch` is `name`'s writer's.
+    /// Answers (valid, the name's committed version); a valid answer is
+    /// recorded, so a later writer waits for `from` to forget it (`until`:
+    /// when `from` certainly has).
+    pub(crate) fn validate(&mut self, name: &[u8], epoch: u64, from: PeerInstance, now: Instant, until: Instant) -> (bool, u64) {
+        let Some(e) = self.entries.get_mut(name) else { return (false, self.applied_rec) };
+        if e.writer.is_none() || e.version != epoch {
+            return (false, e.version);
+        }
+        let v = e.validators.entry(from).or_insert(Validated { version: epoch, until, at: now });
+        v.version = epoch;
+        v.until = v.until.max(until);
+        v.at = v.at.max(now);
+        (true, epoch)
+    }
+
+    /// Invalidations committed drops need sent.
+    pub(crate) fn take_invalidations(&mut self) -> Vec<Invalidation> {
+        std::mem::take(&mut self.invalidations)
+    }
+
+    /// `inv` was acked, or its target's cache has lapsed: the confirmation it
+    /// was for is gone. A newer confirmation for the same instance stays.
+    pub(crate) fn invalidated(&mut self, inv: &Invalidation) {
+        let Some(e) = self.entries.get_mut(&inv.name) else { return };
+        if e.validators.get(&inv.to).is_some_and(|v| v.version < inv.version) {
+            e.validators.remove(&inv.to);
+            if e.idle() {
+                self.entries.remove(&inv.name);
+            }
+            self.wake_gate();
+        }
+    }
+
+    /// Opened with writer slots granted before: every partition in `pending`
+    /// must ack the broadcast, or `until` pass, before a writer is granted.
+    pub(crate) fn broadcast_started(&mut self, pending: HashSet<u64>, until: Instant) {
+        self.reopen = Some(Reopen { pending, until });
+    }
+
+    pub(crate) fn broadcast_acked(&mut self, part: u64) {
+        if let Some(r) = self.reopen.as_mut() {
+            if r.pending.remove(&part) && r.pending.is_empty() {
+                self.reopen = None;
+                self.wake_gate();
+            }
+        }
+    }
+
+    /// Resolves when a gate may have opened (an ack, a lapse); the waiter
+    /// asks again.
+    pub(crate) fn gate_wait(&mut self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        // A waiter gives up after a while; what it left is dropped here.
+        self.gate_waiters.retain(|w| !w.is_canceled());
+        self.gate_waiters.push(tx);
+        rx
+    }
+
+    fn wake_gate(&mut self) {
+        for w in self.gate_waiters.drain(..) {
+            let _ = w.send(());
+        }
+    }
+
+    /// A record that changes nothing, for the owner probe (it makes the log
+    /// worker take an open tail of this instance's): its number.
+    pub(crate) fn base_record(&mut self) -> u64 {
+        self.next_rec()
     }
 
     /// The held writer slots for a checkpoint.
@@ -987,6 +1139,96 @@ mod tests {
         assert_eq!(m.heartbeat(A, &[b"b"], now), vec![(true, vl)]);
         assert!(m.heartbeat(B, &[b"q1", b"q2", b"q3"], now).iter().all(|h| h.0));
         assert!(grant(&mut m, b"new", A, MODE_WRITE, now) > lc.seq.max(rc.seq));
+    }
+
+    const P: PeerInstance = (7, 70);
+    const T: Duration = Duration::from_secs(5);
+
+    /// A data partition told the writer's epoch is valid must forget it (an
+    /// ack) before the next writer is granted; one that cannot be told holds
+    /// it back until its word lapses.
+    #[test]
+    fn a_new_writer_waits_until_data_partitions_forgot_the_last() {
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        assert_eq!(r.validate(b"n", v1, P, now, now + T), (true, v1));
+        assert_eq!(r.validate(b"n", v1 + 1, P, now, now + T), (false, v1));
+        assert_eq!(r.validate(b"other", 3, P, now, now + T).0, false);
+        let Released::Record(rel) = r.release(b"n", A) else { panic!() };
+        let v2 = r.apply(&rel.pending, now);
+        drop(rel);
+        let invs = r.take_invalidations();
+        assert_eq!(invs, vec![Invalidation { name: b"n".to_vec(), version: v2, to: P, until: now + T, since: now }]);
+        // Invalid now that the writer is gone.
+        assert_eq!(r.validate(b"n", v1, P, now, now + T), (false, v2));
+        let Acquired::AwaitGate { eta } = r.acquire(b"n", B, MODE_WRITE, false, false, now) else { panic!() };
+        assert_eq!(eta, GATE_ETA_MAX);
+        let mut opened = r.gate_wait();
+        r.invalidated(&invs[0]);
+        assert_eq!(opened.try_recv(), Ok(Some(())));
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now), Acquired::Record(_)));
+
+        // Not acked: granted once the word lapsed.
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        r.validate(b"n", v1, P, now, now + T);
+        let Released::Record(rel) = r.release(b"n", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now + T / 2), Acquired::AwaitGate { .. }));
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now + T), Acquired::Record(_)));
+    }
+
+    /// An invalidation for an old writer does not take away the confirmation
+    /// the same data partition instance got for the writer after it.
+    #[test]
+    fn a_late_invalidation_leaves_a_newer_confirmation() {
+        let (mut r, now) = reg();
+        let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
+        r.validate(b"n", v1, P, now, now + T);
+        let Released::Record(rel) = r.release(b"n", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        let old = r.take_invalidations().remove(0);
+        // Its word lapsed; the next writer is confirmed to the same instance.
+        let later = now + T;
+        let v3 = grant(&mut r, b"n", B, MODE_WRITE, later);
+        assert_eq!(r.validate(b"n", v3, P, now, later + T), (true, v3));
+        r.invalidated(&old);
+        let Released::Record(rel) = r.release(b"n", B) else { panic!() };
+        r.apply(&rel.pending, later);
+        drop(rel);
+        assert_eq!(r.take_invalidations().len(), 1, "the newer confirmation was lost");
+    }
+
+    /// After an open with leases issued before, no writer is granted until
+    /// the namespace acked the broadcast or its time passed; a holder renews.
+    #[test]
+    fn after_an_open_writers_wait_for_the_broadcast() {
+        let (mut src, now) = reg();
+        let v = grant(&mut src, b"held", A, MODE_WRITE, now);
+        let ckpt = src.snapshot();
+        let (mut r, _) = reg();
+        r.restore(&ckpt, |_| true, now);
+        r.opened(now, Duration::ZERO);
+        r.broadcast_started([1, 2].into(), now + T);
+        assert!(matches!(r.acquire(b"new", B, MODE_WRITE, false, false, now), Acquired::AwaitGate { .. }));
+        assert!(matches!(r.acquire(b"held", A, MODE_EXCLUSIVE, false, false, now), Acquired::AwaitGate { .. }));
+        assert_eq!(granted(r.acquire(b"held", A, MODE_WRITE, false, false, now)).version, v);
+        granted(r.acquire(b"read", B, MODE_READ, false, false, now));
+        let mut opened = r.gate_wait();
+        r.broadcast_acked(1);
+        assert_eq!(opened.try_recv(), Ok(None));
+        r.broadcast_acked(2);
+        assert_eq!(opened.try_recv(), Ok(Some(())));
+        assert!(matches!(r.acquire(b"new", B, MODE_WRITE, false, false, now), Acquired::Record(_)));
+        // Unacked: its time passing opens it (the scan wakes the waiters).
+        let (mut r, now) = reg();
+        r.broadcast_started([1].into(), now + T);
+        let mut opened = r.gate_wait();
+        r.tick(now + T);
+        assert_eq!(opened.try_recv(), Ok(Some(())));
+        assert!(matches!(r.acquire(b"new", B, MODE_WRITE, false, false, now + T), Acquired::Record(_)));
     }
 
     #[test]

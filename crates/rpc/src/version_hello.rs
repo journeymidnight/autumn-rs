@@ -527,6 +527,9 @@ fn known_ps_opcode(opcode: u8) -> bool {
             | crate::lease_rpc::MSG_LEASE_RELEASE
             | crate::lease_rpc::MSG_LEASE_HEARTBEAT
             | crate::lease_rpc::MSG_LEASE_POLL
+            | crate::lease_rpc::MSG_LEASE_VALIDATE
+            | crate::lease_rpc::MSG_LEASE_INVALIDATE
+            | crate::lease_rpc::MSG_LEASE_INVALIDATE_RANGE
     )
 }
 

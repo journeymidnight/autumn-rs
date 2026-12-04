@@ -51,3 +51,35 @@ pub async fn poll(c: &RpcClient, part: u64, who: u8, wait_ms: u32) -> Vec<LeaseE
     let bytes = c.call_timeout(MSG_LEASE_POLL, rkyv_encode(&req), CALL).await.expect("poll");
     rkyv_decode::<LeasePollResp>(&bytes).expect("decode LeasePollResp").events
 }
+
+/// `MSG_LEASE_VALIDATE` to partition `part` as if from partition instance
+/// `(from_part, from_owner_epoch)`.
+pub async fn try_validate(
+    c: &RpcClient,
+    part: u64,
+    from: (u64, i64),
+    items: &[(&[u8], u64)],
+) -> Result<LeaseValidateResp, String> {
+    let req = LeaseValidateReq {
+        head: PeerHead { part_id: part, from_part: from.0, from_owner_epoch: from.1 },
+        items: items.iter().map(|(n, e)| ValidateItem { name: n.to_vec(), epoch: *e }).collect(),
+    };
+    let bytes = c.call_timeout(MSG_LEASE_VALIDATE, rkyv_encode(&req), CALL).await.map_err(|e| e.to_string())?;
+    Ok(rkyv_decode::<LeaseValidateResp>(&bytes).expect("decode LeaseValidateResp"))
+}
+
+/// Acquire until it is granted (or refused for good), retrying
+/// `LEASE_REVOKE_PENDING` after its eta; the grant and how many answers
+/// asked to wait.
+pub async fn acquire_waiting(c: &RpcClient, part: u64, who: u8, it: AcquireItem, budget: Duration) -> (AcquireResult, u32) {
+    let deadline = std::time::Instant::now() + budget;
+    let mut waits = 0;
+    loop {
+        let r = acquire(c, part, who, it.clone()).await;
+        if r.code != LEASE_REVOKE_PENDING || std::time::Instant::now() >= deadline {
+            return (r, waits);
+        }
+        waits += 1;
+        compio::time::sleep(Duration::from_millis(r.eta_ms as u64)).await;
+    }
+}

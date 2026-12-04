@@ -1155,7 +1155,11 @@ lease names in one partition (`LeaseHead`: part, region epoch, client id),
 answered item by item. On the client surface (a Client connection may send
 them; `client_surface_freeze.rs` records their forms); routed by
 `extract_part_id`; gated by the PS's authz (names as keys) and, for ACQUIRE,
-Layer A. New opcodes and types only: the client floor stays 87. Bumped so a
+Layer A. Between partitions, Peer only: `MSG_LEASE_VALIDATE` (0x67),
+`MSG_LEASE_INVALIDATE` (0x68), `MSG_LEASE_INVALIDATE_RANGE` (0x69), each with
+a `PeerHead` (target part, sender part and owner epoch); in
+`known_ps_opcode`, outside the client surface. New opcodes and types only:
+the client floor stays 87. Bumped so a
 client can tell a cluster that serves them. The persisted shapes in the same
 file (`LeaseRecord`, `LeaseCheckpoint`) are the checkpoint's, not the wire's.
 

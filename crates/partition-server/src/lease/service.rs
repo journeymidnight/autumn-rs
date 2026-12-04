@@ -73,6 +73,9 @@ pub(crate) async fn serve(msg_type: u8, payload: Bytes, part: &Rc<RefCell<Partit
         MSG_LEASE_RELEASE => release(payload, part).await,
         MSG_LEASE_HEARTBEAT => heartbeat(payload, part),
         MSG_LEASE_POLL => poll(payload, part).await,
+        MSG_LEASE_VALIDATE => super::peer::validate(payload, part).await,
+        MSG_LEASE_INVALIDATE => super::peer::invalidate(payload, part),
+        MSG_LEASE_INVALIDATE_RANGE => super::peer::invalidate_range(payload),
         _ => Err((StatusCode::InvalidArgument, format!("not a lease request: {msg_type:#04x}"))),
     }
 }
@@ -100,9 +103,16 @@ enum Next {
     /// that commits.
     Depose(Committed),
     Sleep(Duration),
+    /// A gate before a new writer: held once, until it may have opened.
+    Gate(oneshot::Receiver<()>),
+}
+
+fn revoke_pending(eta: Duration) -> AcquireResult {
+    AcquireResult { eta_ms: eta.as_millis().clamp(1, u32::MAX as u128) as u32, ..answer(LEASE_REVOKE_PENDING, String::new()) }
 }
 
 async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item: &AcquireItem) -> AcquireResult {
+    let mut gate_held = false;
     let (version, writer_present) = loop {
         // The grace after an open guards existing keys only.
         let in_grace = matches!(item.mode, MODE_WRITE | MODE_EXCLUSIVE) && Instant::now() < part.borrow().leases.grace_until;
@@ -127,10 +137,13 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
                 Acquired::Depose(r) => Next::Depose(queue(p, r)),
                 Acquired::Busy => Next::WaitTurn(p.leases.wait(&item.name)),
                 Acquired::RevokePending { eta } if eta <= HOLD_UP => Next::Sleep(eta),
-                Acquired::RevokePending { eta } => Next::Answer(AcquireResult {
-                    eta_ms: eta.as_millis().clamp(1, u32::MAX as u128) as u32,
-                    ..answer(LEASE_REVOKE_PENDING, String::new())
-                }),
+                Acquired::RevokePending { eta } => Next::Answer(revoke_pending(eta)),
+                // Acks usually come within a millisecond: wait for one once.
+                Acquired::AwaitGate { .. } if !gate_held => {
+                    gate_held = true;
+                    Next::Gate(p.leases.gate_wait())
+                }
+                Acquired::AwaitGate { eta } => Next::Answer(revoke_pending(eta)),
                 Acquired::Conflict(what) => Next::Answer(answer(LEASE_CONFLICT, format!("refused: {what}"))),
                 Acquired::InvalidMode => Next::Answer(answer(LEASE_INVALID, format!("no lease mode {}", item.mode))),
             }
@@ -155,6 +168,9 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
                 Err(_) => return answer(LEASE_UNAVAILABLE, "the partition closed before the deposition committed".to_string()),
             },
             Next::Sleep(d) => compio::time::sleep(d).await,
+            Next::Gate(opened) => {
+                let _ = select(opened, Box::pin(compio::time::sleep(HOLD_UP))).await;
+            }
         }
     };
     let ttl_ms = part.borrow().leases.ttl.as_millis().min(u32::MAX as u128) as u32;

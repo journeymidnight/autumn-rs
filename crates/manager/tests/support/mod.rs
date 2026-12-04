@@ -252,6 +252,18 @@ pub fn start_partition_server_stoppable(
     mgr_addr: SocketAddr,
     ps_addr: SocketAddr,
 ) -> (ShutdownFlag, std::thread::JoinHandle<()>) {
+    let started = spawn_partition_server_stoppable(ps_id, mgr_addr, ps_addr);
+    wait_accepting(ps_addr, "partition server");
+    started
+}
+
+/// `start_partition_server_stoppable` without the wait: a PS that is assigned
+/// no partition yet binds no listener.
+pub fn spawn_partition_server_stoppable(
+    ps_id: u64,
+    mgr_addr: SocketAddr,
+    ps_addr: SocketAddr,
+) -> (ShutdownFlag, std::thread::JoinHandle<()>) {
     let flag = ShutdownFlag::new();
     let flag_thread = flag.clone();
     let handle = std::thread::spawn(move || {
@@ -277,7 +289,6 @@ pub fn start_partition_server_stoppable(
             }
         });
     });
-    wait_accepting(ps_addr, "partition server");
     (flag, handle)
 }
 

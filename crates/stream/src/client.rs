@@ -857,6 +857,20 @@ pub struct AppendResult {
     pub end: u64,
 }
 
+/// What `StreamClient::probe_tail_owner` found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TailOwner {
+    /// Every replica answered OK at this writer's epoch.
+    Confirmed,
+    /// A replica refused (a newer owner's fence, a damaged `.meta`, an
+    /// unknown extent) or could not be reached. A sealed extent answers OK at
+    /// an epoch at or above its fence, so what refuses a deposed writer is
+    /// the fence its successor's takeover raised.
+    Refused(String),
+    /// Not every replica answered in time.
+    TimedOut,
+}
+
 #[derive(Debug, Clone)]
 struct StreamTail {
     extent: ExtentInfo,
@@ -1618,6 +1632,9 @@ enum StreamSubmitMsg {
     /// Seal the tail at the worker's drained commit and move to a fresh
     /// extent (`MSG_ROLL_TAILS`, the row stream's barrier).
     RollTail { resp: oneshot::Sender<Result<()>> },
+    /// The extent this worker appends to and its replicas; None before its
+    /// first append, after a failure it has not rolled past, or when fenced.
+    Tail { resp: oneshot::Sender<Option<(u64, Vec<String>)>> },
     /// Explicit shutdown.  Dropping the last Sender also exits the worker
     /// via channel close — this variant is kept for symmetry / tests.
     #[allow(dead_code)]
@@ -1973,6 +1990,13 @@ async fn apply_stream_submit_msg(
                 roll_tail(ctx, state, inflight).await
             };
             let _ = resp.send(r);
+        }
+        StreamSubmitMsg::Tail { resp } => {
+            let tail = match (&state.tail, state.fenced || state.roll_pending) {
+                (Some(t), false) => Some((t.extent.extent_id, t.replica_addrs.clone())),
+                _ => None,
+            };
+            let _ = resp.send(tail);
         }
         StreamSubmitMsg::Append {
             payload_parts,
@@ -3731,6 +3755,50 @@ impl StreamClient {
     pub async fn append(&self, stream_id: u64, payload: &[u8]) -> Result<AppendResult> {
         self.append_payload(stream_id, Bytes::copy_from_slice(payload))
             .await
+    }
+
+    /// The extent this client's worker for `stream_id` appends to, with its
+    /// replicas; None when no worker has an open tail of its own.
+    pub async fn worker_tail(&self, stream_id: u64) -> Option<(u64, Vec<String>)> {
+        let tx = self.existing_stream_worker(stream_id)?;
+        let (resp, rx) = oneshot::channel();
+        let mut tx = tx;
+        tx.send(StreamSubmitMsg::Tail { resp }).await.ok()?;
+        rx.await.ok().flatten()
+    }
+
+    /// Whether this writer still owns the stream whose open tail `extent_id`
+    /// is: every replica answers a length probe at this writer's epoch with
+    /// OK (each probe raises the replica's fence to that epoch, as an append
+    /// would). A replica holding a newer owner's epoch answers
+    /// `CODE_LOCKED_BY_OTHER`. Bounded by `within`.
+    pub async fn probe_tail_owner(&self, extent_id: u64, replicas: &[String], within: Duration) -> TailOwner {
+        if replicas.is_empty() {
+            return TailOwner::Refused(format!("extent {extent_id}: no replicas"));
+        }
+        let req = CommitLengthReq { extent_id, owner_epoch: self.owner_epoch };
+        // Each call's own bound is past `within`, so a slow replica reads as
+        // the probe timing out, never as a refusal.
+        let calls = replicas.iter().map(|addr| {
+            let payload = req.encode();
+            async move {
+                let r = self.pool.call_timeout(addr, MSG_COMMIT_LENGTH, payload, within + Duration::from_secs(1)).await;
+                (addr, r)
+            }
+        });
+        let answers = match compio::time::timeout(within, futures::future::join_all(calls)).await {
+            Ok(a) => a,
+            Err(_) => return TailOwner::TimedOut,
+        };
+        for (addr, r) in answers {
+            match r.map(CommitLengthResp::decode) {
+                Ok(Ok(resp)) if resp.code == CODE_OK => {}
+                Ok(Ok(resp)) => return TailOwner::Refused(format!("extent {extent_id} on {addr}: code {}", resp.code)),
+                Ok(Err(e)) => return TailOwner::Refused(format!("extent {extent_id} on {addr}: {e}")),
+                Err(e) => return TailOwner::Refused(format!("extent {extent_id} on {addr}: {e:#}")),
+            }
+        }
+        TailOwner::Confirmed
     }
 
     pub async fn commit_length(&self, stream_id: u64) -> Result<u64> {

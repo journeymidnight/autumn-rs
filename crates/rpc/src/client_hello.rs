@@ -473,6 +473,9 @@ mod tests {
             partition_rpc::MSG_GET_DISCARDS,
             partition_rpc::MSG_DIAG_TRACE_KEY,
             partition_rpc::MSG_DIAG_PARTITION_VP,
+            crate::lease_rpc::MSG_LEASE_VALIDATE,
+            crate::lease_rpc::MSG_LEASE_INVALIDATE,
+            crate::lease_rpc::MSG_LEASE_INVALIDATE_RANGE,
         ] {
             assert!(!is_client_surface_ps_msg(m), "ps msg {m:#x}");
         }

@@ -2453,6 +2453,7 @@ pub(crate) async fn finish_write_batch(
     let phase3_started_at = Instant::now();
     let mut responders: Vec<crate::WriteResponder> = Vec::new();
     let mut lease_replies: Vec<(crate::WriteResponder, u64)> = Vec::new();
+    let mut invalidations = Vec::new();
     let batch_ops = bd.record_sizes.len() as u64;
     let record_sizes = bd.record_sizes;
     // BUG1: total log_stream bytes this batch appended
@@ -2597,6 +2598,10 @@ pub(crate) async fn finish_write_batch(
                 Err(e) => resp.send_err(e),
             }
         }
+        // Drops of validated writers: the data partitions told must forget.
+        if !lease_replies.is_empty() {
+            invalidations = p.leases.take_invalidations();
+        }
         // Phase 3 committed these keys to the memtable — release their in-flight
         // marks now, under THIS borrow (NO await between the insert and the
         // release), so a concurrent GC value-relocation always sees each key in
@@ -2628,6 +2633,9 @@ pub(crate) async fn finish_write_batch(
     }
     for (resp, version) in lease_replies {
         resp.send_lease(version);
+    }
+    if !invalidations.is_empty() {
+        crate::lease::peer::send_invalidations(part, invalidations);
     }
 
     Ok(BatchStats {

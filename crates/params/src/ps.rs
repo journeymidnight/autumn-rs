@@ -187,6 +187,11 @@ crate::params! {
         /// existing key for this long: readers from before the open register
         /// again first. At least the client heartbeat interval (5 s).
         lease_grace_ms: u64 = 6000, [0, 600_000];
+        /// How long a data partition may accept a writer's writes on one
+        /// confirmation from the lease's partition (counted from when it
+        /// asked); also how long a new writer may wait for a data partition
+        /// that cannot be told to forget. Below half the lease TTL.
+        lease_validate_ttl_ms: u64 = 5000, [100, 600_000];
 
         // ── Stream client (the PS's appends and reads to extent nodes) ───
         /// A replica that failed an append is avoided for this long.
@@ -236,6 +241,13 @@ impl crate::CrossCheck for PsParams {
                 "compact-max-files {} is below compact-min-files {}",
                 self.compact_max_files.get(),
                 self.compact_min_files.get()
+            ));
+        }
+        if self.lease_validate_ttl_ms.get().saturating_mul(2) >= self.lease_ttl_secs.get().saturating_mul(1000) {
+            return Err(format!(
+                "lease-validate-ttl-ms {} must be below half of lease-ttl-secs {}",
+                self.lease_validate_ttl_ms.get(),
+                self.lease_ttl_secs.get()
             ));
         }
         if self.compact_blocking_files.get() < self.compact_min_files.get() {

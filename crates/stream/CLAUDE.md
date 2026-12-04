@@ -1320,7 +1320,7 @@ back.
 │  Loop: a failure stops leasing → roll_tail before the next msg; │
 │     else n_inflight==0 → await submit_rx ; at_cap → await       │
 │     inflight ; else select(submit_rx, inflight.next())          │
-│  Messages: Append ; RollTail{resp} ; Shutdown                   │
+│  Messages: Append ; RollTail{resp} ; Tail{resp} ; Shutdown      │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -1443,6 +1443,8 @@ during replay, and `MSG_ROLL_TAILS` then rolls unpinned (no worker yet)
 | `multi_modify_split(mid, part, sealed_lengths, tail_extent_ids, timeout)` | Forward partition split to manager; `tail_extent_ids` = the tails the lengths were captured for (manager refuses `split captured tail moved` if any current tail differs) |
 | `commit_length_with_tail(stream_id)` | `commit_length` + the tail extent id it was measured on (split capture) |
 | `invalidate_stream(stream_id)` | Discard the cached worker; the next append spawns one that loads the tail (used after split to prevent appending beyond a sealed tail) |
+| `worker_tail(stream_id)` | The extent the stream's worker appends to and its replicas (`StreamSubmitMsg::Tail`); None with no worker, before its first append, while fenced or after a failed roll |
+| `probe_tail_owner(extent, replicas, within)` | `MSG_COMMIT_LENGTH` at this writer's epoch to every replica at once: `Confirmed` when all answer OK in time, `Refused` on any refusal or error, `TimedOut`. The PS proves it still owns its log with it before answering a lease validation |
 
 **A read NAMES its payload file.** `ReadReq` carries a `PayloadRef`
 (`payload_location` + `shard_index`) saying WHICH file on the target node to

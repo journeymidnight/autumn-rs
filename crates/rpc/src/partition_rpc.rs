@@ -992,6 +992,15 @@ pub fn extract_part_id(msg_type: u8, payload: &[u8]) -> u64 {
         crate::lease_rpc::MSG_LEASE_POLL => rkyv_decode::<crate::lease_rpc::LeasePollReq>(payload)
             .map(|r| r.head.part_id)
             .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_VALIDATE => rkyv_decode::<crate::lease_rpc::LeaseValidateReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_INVALIDATE => rkyv_decode::<crate::lease_rpc::LeaseInvalidateReq>(payload)
+            .map(|r| r.head.part_id)
+            .unwrap_or(0),
+        crate::lease_rpc::MSG_LEASE_INVALIDATE_RANGE => {
+            rkyv_decode::<crate::lease_rpc::LeaseInvalidateRangeReq>(payload).map(|r| r.head.part_id).unwrap_or(0)
+        }
         MSG_ROLL_TAILS => rkyv_decode::<RollTailsReq>(payload)
             .map(|r| r.part_id)
             .unwrap_or(0),
@@ -1119,6 +1128,13 @@ mod msg_type_tests {
             (MSG_LEASE_HEARTBEAT, rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: vec![] })),
             (MSG_LEASE_POLL, rkyv_encode(&LeasePollReq { head, wait_ms: 1 })),
         ];
+        let peer = PeerHead { part_id: 78, from_part: 5, from_owner_epoch: 6 };
+        let peer_cases = [
+            (MSG_LEASE_VALIDATE, rkyv_encode(&LeaseValidateReq { head: peer.clone(), items: vec![] })),
+            (MSG_LEASE_INVALIDATE, rkyv_encode(&LeaseInvalidateReq { head: peer.clone(), target_owner_epoch: 1, items: vec![] })),
+            (MSG_LEASE_INVALIDATE_RANGE, rkyv_encode(&LeaseInvalidateRangeReq { head: peer, start: vec![], end: vec![] })),
+        ];
+        let cases = cases.into_iter().chain(peer_cases);
         for (m, payload) in cases {
             assert_eq!(extract_part_id(m, &payload), 78, "msg {m:#04x}");
         }

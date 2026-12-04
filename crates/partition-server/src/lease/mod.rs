@@ -7,6 +7,7 @@
 //! and the replay read it back with the same `decode`, so the change applied in
 //! memory is the bytes that were made durable.
 
+pub(crate) mod peer;
 pub(crate) mod registry;
 pub(crate) mod service;
 
@@ -93,8 +94,22 @@ pub(crate) type Committed = oneshot::Receiver<Result<u64, String>>;
 /// must commit in number order. Call it under the borrow that decided `r`.
 pub(crate) fn queue(p: &mut PartitionData, r: Record) -> Committed {
     let (name, value) = encode(&r.pending);
+    push(p, name, value, Some(r.turn))
+}
+
+/// Queue a record that changes nothing (`LEASE_BASE`); like `queue`, under
+/// the borrow that numbers it.
+pub(crate) fn queue_base(p: &mut PartitionData) -> Committed {
+    let rec = p.leases.base_record();
+    let mut v = BytesMut::with_capacity(9);
+    v.put_u8(KIND_BASE);
+    v.put_u64_le(rec);
+    push(p, Bytes::new(), v.freeze(), None)
+}
+
+fn push(p: &mut PartitionData, name: Bytes, value: Bytes, turn: Option<registry::TurnGuard>) -> Committed {
     let (outer, rx) = oneshot::channel();
-    p.lease_writes.push(WriteRequest { op: WriteOp::Lease { name, value }, resp: WriteResponder::Lease { outer, _turn: r.turn } });
+    p.lease_writes.push(WriteRequest { op: WriteOp::Lease { name, value }, resp: WriteResponder::Lease { outer, _turn: turn } });
     if p.split_wake_tx.unbounded_send(()).is_err() {
         // The write loop is gone: nothing will take it. Dropped here, its
         // writer hears the channel closed and the name's turn ends.
@@ -130,9 +145,19 @@ pub(crate) async fn expiry_loop(part: Weak<RefCell<PartitionData>>) {
 
 /// The partition opened (is reachable) at `now`: numbers continue above
 /// every record seen, restored writers get a full TTL, readers from before
-/// get `grace` to register again; then the expiry scan starts.
+/// get `grace` to register again; if it ever issued a lease, the partitions
+/// of its namespace are told to forget what earlier instances confirmed;
+/// then the expiry scan starts.
 pub(crate) fn start(part_id: u64, part: &Rc<RefCell<PartitionData>>, now: Instant, grace: Duration) {
-    part.borrow_mut().leases.opened(now, grace);
+    let issued_before = {
+        let mut p = part.borrow_mut();
+        let issued = p.leases.applied_rec > 0;
+        p.leases.opened(now, grace);
+        issued
+    };
+    if issued_before {
+        peer::broadcast_open(part, now);
+    }
     let weak = Rc::downgrade(part);
     crate::spawn_failstop(format!("lease-expiry[part {part_id}]"), expiry_loop(weak));
 }
