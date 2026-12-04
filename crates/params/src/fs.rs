@@ -10,7 +10,8 @@ crate::params! {
         /// Append flushes one inode keeps in flight (each pins a copy of the
         /// write buffer).
         append_inflight_depth: usize = 2, [1, 64];
-        /// Inode numbers reserved per allocation from the manager.
+        /// Inode numbers taken per allocation from the tree's counter
+        /// (`[0x04]next_inode`), times the mount's shards.
         inode_alloc_batch: u64 = 1000, [1, 1_000_000];
         /// Segment-map pages a session caches before clearing them (256 pages
         /// of up to 1024 segments is about 10 MiB).

@@ -11,10 +11,13 @@
 //!     checkpoint record from 0.4.x's form to the current one (envelope ACK1
 //!     -> ACK2, with an empty lease table)
 //!
-//! autumn-convert fs-v7 --manager HOST:PORT [--credential-file F] [--dry-run]
+//! autumn-convert fs-v7 --manager HOST:PORT --etcd HOST:PORT,... [etcd auth
+//!                    flags as below] [--credential-file F] [--dry-run]
 //!                    [--parallel N]
 //!     every fs client stopped (mounts, S3 gateways, `autumn.Fs`), the cluster
-//!     up: the `fs` tree from schema 5 (0.4.x) to 7 (`autumn_fs::convert_v7`)
+//!     up: the `fs` tree from schema 5 (0.4.x) to 7 (`autumn_fs::convert_v7`),
+//!     and its inode counter raised to the managers' (etcd
+//!     `autumn-rs/fs/next_inode`)
 //!
 //! autumn-convert disk-records --etcd HOST:PORT,... [--etcd-user U
 //!                    --etcd-password-file F] [--etcd-cacert F [--etcd-cert F
@@ -95,9 +98,35 @@ async fn fs_v7_cmd(p: &ConvertParams) -> Result<()> {
         }
         None => autumn_client::ClusterClient::connect(&manager, "fs").await.context("connect to manager")?,
     };
+    // 0.4.x's managers handed out every inode number; the tree takes over
+    // from where they stopped.
+    let etcd = etcd_client(p).await?;
+    // An etcd of another cluster has no counter or a smaller one, and either
+    // would read as "nothing to raise".
+    let resp = client
+        .mgr_call(manager_rpc::MSG_GET_CLUSTER_ID, rkyv_encode(&manager_rpc::GetClusterIdReq {}))
+        .await
+        .context("ask the manager for its cluster id")?;
+    let resp: manager_rpc::GetClusterIdResp = rkyv_decode(&resp).map_err(|e| anyhow!("decode the cluster id: {e}"))?;
+    if resp.code != manager_rpc::CODE_OK {
+        bail!("the manager's cluster id: code {}: {}", resp.code, resp.message);
+    }
+    let theirs = etcd.get(CLUSTER_ID_KEY).await.context("read the cluster id from etcd")?;
+    let theirs = theirs.kvs.first().map(|kv| String::from_utf8_lossy(&kv.value).into_owned());
+    if theirs.as_deref() != Some(resp.cluster_id.as_str()) {
+        let held = theirs.map_or("no cluster id".to_string(), |id| format!("cluster id {id}"));
+        bail!("--etcd holds {held}, the manager is in cluster {}: give the etcd the managers use", resp.cluster_id);
+    }
+    let got = etcd.get(INODE_COUNTER_KEY).await.context("read the managers' inode counter")?;
+    let inode_counter = match got.kvs.first() {
+        None => None,
+        Some(kv) => Some(u64::from_be_bytes(kv.value.as_slice().try_into().map_err(|_| {
+            anyhow!("{INODE_COUNTER_KEY} holds {} bytes, want 8", kv.value.len())
+        })?)),
+    };
     let dry_run = p.dry_run.get();
     let t = Instant::now();
-    let r = autumn_fs::convert_v7::convert(&client, p.parallel.get(), dry_run).await?;
+    let r = autumn_fs::convert_v7::convert(&client, p.parallel.get(), dry_run, inode_counter).await?;
     let secs = t.elapsed().as_secs_f64();
     let mib = r.first_unit_bytes as f64 / (1 << 20) as f64;
     let stamp = match r.stamp {
@@ -115,10 +144,23 @@ async fn fs_v7_cmd(p: &ConvertParams) -> Result<()> {
             r.inodes, r.first_units
         ),
     }
+    match (inode_counter, r.inode_counter) {
+        (Some(from), Some(at)) => println!(
+            "inode counter: {} {at} (the managers' counter: {from})",
+            if dry_run { "would be" } else { "at" }
+        ),
+        _ => println!("inode counter: the managers have none ({INODE_COUNTER_KEY} absent), nothing to raise"),
+    }
     Ok(())
 }
 
-async fn disk_records_cmd(p: &ConvertParams) -> Result<()> {
+/// The managers' inode counter in 0.4.x: the next number they would grant.
+const INODE_COUNTER_KEY: &str = "autumn-rs/fs/next_inode";
+
+/// Where the managers keep the cluster id.
+const CLUSTER_ID_KEY: &str = "autumn-rs/cluster_id";
+
+async fn etcd_client(p: &ConvertParams) -> Result<autumn_etcd::EtcdClient> {
     let mut endpoints: Vec<autumn_etcd::EtcdEndpoint> = Vec::new();
     for item in p.etcd.get().join(",").split(',').filter(|s| !s.trim().is_empty()) {
         let name = autumn_etcd::EtcdEndpoint::new(item).server_name;
@@ -137,7 +179,11 @@ async fn disk_records_cmd(p: &ConvertParams) -> Result<()> {
         p.etcd_user.get(),
         p.etcd_password_file.get().as_deref(),
     )?;
-    let etcd = autumn_etcd::EtcdClient::connect_with(config, Duration::from_secs(10)).await?;
+    Ok(autumn_etcd::EtcdClient::connect_with(config, Duration::from_secs(10)).await?)
+}
+
+async fn disk_records_cmd(p: &ConvertParams) -> Result<()> {
+    let etcd = etcd_client(p).await?;
     let dry_run = p.dry_run.get();
     let report = autumn_manager::disk_convert::convert_disk_records(&etcd, dry_run).await?;
     println!(

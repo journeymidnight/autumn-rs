@@ -24,10 +24,8 @@
 //!
 //! `autumnfs` connects SCOPED to the WHOLE `fs/` namespace so its keys land in the SAME keyspace a
 //! fuse mount uses — a write here is visible to a mount, and vice versa. Inode
-//! numbers come from the MANAGER's
-//! crash-safe GLOBAL counter (`alloc_inodes`), the same source the fuse mount +
-//! PyO3 `autumn.Fs` use, so autumnfs and a mount never hand out colliding inodes
-//! (the pre-SD-3 racy non-CAS KV counter is gone).
+//! numbers come from the tree's counter (`autumn_fs::meta::take_inodes`), the
+//! same source the fuse mount and `autumn.Fs` use, so they never collide.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -239,17 +237,10 @@ async fn lookup_path(state: &mut FsState, path: &str, follow_last: bool) -> Resu
 
 // ─── Inode allocation ────────────────────────────────────────────────────────
 
-/// Allocate an inode number from the MANAGER's global counter — the SAME source
-/// the fuse mount + PyO3 `autumn.Fs` use (M0), so autumnfs's inodes are
-/// cluster-unique and never collide with a mount's. Empty volume = the single
-/// global counter (SD-3 review P1-2: inodes are cluster-unique, not
-/// per-volume, because the lease/fence plane keys by bare ino). Replaces the
-/// pre-SD-3 racy non-CAS get/put on the `next_inode` KV counter.
+/// One inode number from the tree's counter (a one-shot command takes no
+/// batch).
 async fn alloc_inode(cluster: &ClusterClient) -> Result<u64> {
-    cluster
-        .alloc_inodes(1, 0)
-        .await
-        .map_err(|e| anyhow!("alloc_inodes from manager: {e}"))
+    autumn_fs::meta::take_inodes(cluster, 1).await
 }
 
 // ─── Meta builders (re-implemented; the fuse-gated `meta::new_*_meta` would

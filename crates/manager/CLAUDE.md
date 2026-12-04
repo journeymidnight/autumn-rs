@@ -100,7 +100,8 @@ when an operator needs it.
 - **Identity/capacity**: get_cluster_id (`0x45`),
   cluster_df, get_cluster_overview.
 - **Inode leases** (`0x46`–`0x49`): acquire/release/heartbeat_lease,
-  poll_invalidations. **fs inode alloc**: alloc_inodes (`0x53`).
+  poll_invalidations. **fs inode alloc**: alloc_inodes (`0x53`). No client
+  uses either any more (see their sections); both go together.
 - **Namespace/authz**: namespace_create (`0x57`), namespace_delete (`0x58`),
   namespace_list (`0x59`), namespace_set_presplit, principal_list (`0x5A`),
   get_authz_config.
@@ -2784,6 +2785,10 @@ There is no protected-prefix list: with a signing key the PS gates every keyed o
 `CODE_NAMESPACE_UNKNOWN = 10` is the Layer-A reject the PS returns.
 
 ## fs inode allocation
+
+No client calls this any more: the fs tree takes inode numbers from its own
+counter (`[0x04]next_inode`, crates/fs/CLAUDE.md), raised to this one by
+`autumn-convert fs-v7`. It goes with the inode lease service.
 
 `fs_alloc.rs`, `MSG_ALLOC_INODES = 0x53` — the manager grants contiguous inode ranges
 `[base, base+count)` for the fuse fs (replacing a client-side non-CAS RMW that

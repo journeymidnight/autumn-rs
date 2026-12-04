@@ -18,7 +18,7 @@ crate::params! {
         /// An authz credential file, `<principal>\n<hex>` (`fs-v7`, when the
         /// cluster has authz on).
         credential_file: Option<std::path::PathBuf>;
-        /// The managers' etcd endpoints (`disk-records`).
+        /// The managers' etcd endpoints (`disk-records`, `fs-v7`).
         etcd: Vec<String>;
         /// The managers' `--etcd-user`.
         etcd_user: Option<String>;

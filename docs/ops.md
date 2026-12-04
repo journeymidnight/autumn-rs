@@ -1557,8 +1557,8 @@ endpoint is not connected"); clear it before re-mounting with
 scope flag — every inode/dirent/extent key lands under `fs/…` (one global tree).
 A fuse mount, `autumnfs`, and the PyO3 client **all see the SAME filesystem**. To
 run isolated filesystems in one cluster use DISTINCT NAMESPACES (`fsA`/`fsB`, each
-`namespace-create`d). Inode numbers are cluster-unique (a single global counter,
-etcd `autumn-rs/fs/next_inode`); a `schema_version` stamp makes a future
+`namespace-create`d). Inode numbers come from each tree's own counter
+(`[0x04]next_inode`); a `schema_version` stamp makes a future
 incompatible layout fail loud rather than mount empty
 (docs/key_namespace_split_design.md §8).
 
@@ -5884,22 +5884,43 @@ schema-5 build refuses a converted one. Only 0.4.x trees (schema 5) convert;
 a tree written by an unreleased build in between (schema 6) is refused by both
 the mount and the tool. Releases carrying it are a minor version bump.
 
+The same run hands inode numbering to the tree: 0.4.x's managers handed out
+every inode number (etcd `autumn-rs/fs/next_inode`) and the tree's own
+`[0x04]next_inode` was only a lagging hint; 0.5.0 clients take numbers from
+the tree's counter alone. So `fs-v7` reads the managers' counter from etcd
+(`--etcd`, with the managers' etcd auth flags when they use them) and raises
+the tree's counter to it before stamping schema 7; it never lowers it. An
+etcd that does not hold the manager's cluster id is refused (`--etcd holds
+… the manager is in cluster …: give the etcd the managers use`).
+
 ```bash
 # 1. Stop every fs client: fuse mounts, autumn-s3 gateways, autumn.Fs users,
 #    autumnfs. The cluster itself (manager, PS, EN) stays up.
 # 2. Check, then convert. Inode values are rewritten; each striped file's first
 #    unit (up to 8 MiB) is copied beside its inode and its lane key deleted.
-target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001 --dry-run
+AC=(target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001 --etcd 127.0.0.1:2379)
+"${AC[@]}" --dry-run
 # → fs schema 5: 28 schema-5 inodes to convert, all decode; at most 3 first units to move, 16.3 MiB
-target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001
+"${AC[@]}"
 # → fs schema 5 -> 7: 28 inodes converted, 3 first units moved (16.3 MiB) in 0.1 s
-target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001   # again: a no-op
+"${AC[@]}"   # again: a no-op
 # → fs schema 7: nothing to convert
 # 3. Start the new clients.
 ```
 
 (The output above is a test tree: 4 files put by a 0.4.0 `autumnfs`, 3 of them
 striped, 21 copied in by a 0.4.0 mount, which are not striped and do not move.)
+Each run also prints the inode counter, e.g. on a tree whose managers' counter
+was 5000:
+
+```text
+inode counter: would be 5000 (the managers' counter: 5000)     # --dry-run
+inode counter: at 5000 (the managers' counter: 5000)
+inode counter: the managers have none (autumn-rs/fs/next_inode absent), nothing to raise
+```
+
+A file created after it gets a number at or above that one (`stat -c %i`); a
+mount takes a batch per shard, so its first files may be a few above.
 The run's time is mostly the first units: plan for the dry run's byte count at
 the cluster's write rate. Each of `--parallel` hash runs moves up to 8 units at
 once, so the tool holds up to `--parallel` x 128 MiB. The copies left in the lane partitions' logs take

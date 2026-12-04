@@ -522,8 +522,8 @@ mod tests {
 
     #[test]
     fn metadata_spreads_evenly_over_hash_runs() {
-        // The manager hands inode numbers out in batches of 1000 from a
-        // counter; 8 runs of 32 hashes each get about an eighth.
+        // Inode numbers are taken in batches of 1000 from a counter; 8 runs
+        // of 32 hashes each get about an eighth.
         for start in [1u64, 1_000_000, 1 << 40] {
             let mut runs = [0usize; 8];
             for ino in start..start + 8000 {

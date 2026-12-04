@@ -95,6 +95,9 @@ pub struct Report {
     /// Bytes moved. Dry: the sum of `min(size, unit)` over those files, an
     /// upper bound (a sparse file may hold less).
     pub first_unit_bytes: u64,
+    /// The tree's inode counter after the run (dry: what it would be), when
+    /// the manager's counter was given.
+    pub inode_counter: Option<u64>,
 }
 
 /// Inodes read per page.
@@ -128,11 +131,40 @@ async fn stamp_version(client: &ClusterClient, v: u64) -> Result<()> {
         .map_err(|e| anyhow!("stamp schema_version {v}: {e}"))
 }
 
+/// Raise the tree's inode counter (`[0x04]next_inode`) to `next`, the
+/// manager's counter in 0.4.x (etcd `autumn-rs/fs/next_inode`, the next number
+/// it would grant): 0.4.x took every inode number there and kept this key only
+/// as a lagging hint. The value it ends at (unchanged when already at or past
+/// `next`).
+pub async fn raise_inode_counter(client: &ClusterClient, next: u64, dry_run: bool) -> Result<u64> {
+    let k = key::next_inode_key();
+    loop {
+        let cur = client.get(&k).await.map_err(|e| anyhow!("read the inode counter: {e}"))?;
+        let have = match &cur {
+            None => 0,
+            Some(v) => u64::from_be_bytes(
+                v.as_slice().try_into().map_err(|_| anyhow!("the inode counter holds {} bytes, want 8", v.len()))?,
+            ),
+        };
+        if have >= next || dry_run {
+            return Ok(have.max(next));
+        }
+        let value = Bytes::copy_from_slice(&next.to_be_bytes());
+        match client.compare_put(&k, cur.as_deref(), Some(value), WriteOptions::default()).await {
+            Ok(true) => return Ok(next),
+            Ok(false) => continue,
+            Err(e) => bail!("raise the inode counter to {next}: {e}"),
+        }
+    }
+}
+
 /// Convert the tree `client` is scoped to (`fs`). `parallel` hash runs at once.
 /// Dry: decode every old inode, write nothing. On a converted tree it still
 /// looks for schema-5 inodes (a client of the old build that kept running
-/// writes them) and converts them.
-pub async fn convert(client: &ClusterClient, parallel: usize, dry_run: bool) -> Result<Report> {
+/// writes them) and converts them. `inode_counter`: the manager's 0.4.x inode
+/// counter, raised into the tree before schema 7 is stamped (no 0.5 client
+/// takes inode numbers before that).
+pub async fn convert(client: &ClusterClient, parallel: usize, dry_run: bool, inode_counter: Option<u64>) -> Result<Report> {
     let stamp = match client.get(&key::schema_version_key()).await.map_err(|e| anyhow!("read schema_version: {e}"))? {
         None => None,
         Some(v) => Some(u64::from_be_bytes(
@@ -168,6 +200,9 @@ pub async fn convert(client: &ClusterClient, parallel: usize, dry_run: bool) -> 
         .collect()
         .await;
     let mut report = Report { stamp, ..Report::default() };
+    if let Some(next) = inode_counter {
+        report.inode_counter = Some(raise_inode_counter(client, next, dry_run).await?);
+    }
     for r in runs {
         let r = r?;
         report.inodes += r.inodes;

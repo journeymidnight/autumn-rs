@@ -103,7 +103,7 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
   EBUSY。按设计接受（推断，未测量对其他 inode 的影响）。
 - **按名字的请求**（LOOKUP / CREATE / MKDIR / SYMLINK / UNLINK / RMDIR / RENAME）去
   `name_shard(父, 名)`（FNV-1a，同一目录的名字摊开）。CREATE 在那里分配**本片拥有的** ino
-  （`meta::alloc_inode` 跳过别片的号，每次向 manager 要 N 倍批量），所以本挂载建的文件，之后
+  （`meta::alloc_inode` 跳过别片的号，每次从树的计数器 `[0x04]next_inode` 取 N 倍批量），所以本挂载建的文件，之后
   按名字的请求直接落在归属分片上。否则解析名字后把属于 inode 的那部分**只入队**转给归属分片：
   LOOKUP 的后半（`LookupInode`：属性 + lookup 计数）、UNLINK（链接数与数据回收属于 inode）、
   RENAME 覆盖已有文件（被替换者少一个链接）。没有分片会等另一个分片，所以没有死锁。UNLINK

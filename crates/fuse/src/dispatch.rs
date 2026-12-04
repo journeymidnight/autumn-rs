@@ -310,16 +310,8 @@ pub async fn init_root(state: &mut FsState) -> Result<()> {
         return Ok(());
     }
     tracing::info!("created root inode");
-    // SD-3 (review P1-2): do NOT seed a local inode batch here. The
-    // pre-SD-3 mount seeded `[ROOT_INO+1, ROOT_INO+1+inode_alloc_batch)` locally
-    // on a fresh FS — but with per-volume filesystems each volume's fresh mount
-    // would seed the SAME low range, and the lease/fence plane keys by BARE ino,
-    // so those low inodes would COLLIDE across volumes (cross-volume write-lease
-    // conflict). Leaving `next_inode == inode_batch_end` (the FsState::new
-    // default) makes the first `alloc_inode` fetch from the manager's GLOBAL
-    // counter, so every file inode is cluster-unique. The PyO3 `autumn.Fs`
-    // front-end already skips the local seed (it calls `ensure_root`, not
-    // `init_root`), so both front-ends now allocate uniformly through the manager.
+    // No local inode batch: the first `alloc_inode` takes one from the tree's
+    // counter, like every other client of the tree.
     Ok(())
 }
 

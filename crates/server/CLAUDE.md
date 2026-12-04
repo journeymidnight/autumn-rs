@@ -561,7 +561,7 @@ autumnfs [--manager 127.0.0.1:9001] [--transport tcp|ucx] [--credential-file FIL
   trailing `/` follows it there too.
 - **Namespace-first binding**: connects via `ClusterClient::connect(mgr, "fs")`, so the binding prepends `fs/` to every relative fuse key (and strips it off range results) — the same single global keyspace a fuse mount uses, so writes here are visible to a mount. No scope flag; this CLI sees the whole `fs/` namespace.
 - **Authz**: `--credential-file` (`<principal>\n<hex>`, from `autumn-op principal-create`) is REQUIRED when the cluster protects `fs/` (connects via `connect_with_credential`, fails fast if the credential doesn't cover `fs/`); omit on an authz-off cluster.
-- **Inodes** come from the MANAGER's global counter (`alloc_inodes`) — the same crash-safe source the fuse mount and PyO3 `autumn.Fs` use, so no colliding inodes.
+- **Inodes** come from the tree's counter (`autumn_fs::meta::take_inodes`, one number per command) — the same source the fuse mount and PyO3 `autumn.Fs` use, so no colliding inodes.
 - **ls / cat**: PS `handle_range` returns key-only entries, so both do a per-key `cluster.get` after the range scan (fine for one-shot CLI use). **Sizes**: files ≤4 KiB inline in the `InodeMeta`; larger go through the extent path (8 MiB chunks, `extent_key([0x03][ino BE][off BE])`).
 
 ### Format conversions
@@ -577,12 +577,18 @@ format it produces and holds the old form itself:
 `autumn_partition_server::checkpoint_convert`, `autumn_manager::disk_convert`,
 `autumn_fs::convert_v7`.
 
-- `fs-v7 --manager … [--credential-file F] [--dry-run] [--parallel N]`
+- `fs-v7 --manager … --etcd … [etcd auth flags] [--credential-file F] [--dry-run] [--parallel N]`
   (0.4.x → 0.5.0): the `fs` tree from schema 5 to 7
   (`autumn_fs::convert_v7`; crates/fs/CLAUDE.md "Schema version stamp"), every
   fs client stopped, the cluster up. Inode keys move to a new kind byte and each
   striped file's first unit moves beside its inode, the inode last, so a stopped
   run is run again; the stamp goes last. Only 5 converts: 6 was never released.
+  Before the stamp it raises the tree's inode counter (`[0x04]next_inode`) to
+  the managers' 0.4.x counter read from etcd (`autumn-rs/fs/next_inode`):
+  0.5.0 clients take inode numbers from the tree alone. `--etcd` is required
+  and must hold the manager's cluster id (`autumn-rs/cluster_id`; another
+  cluster's etcd is refused before anything is written); the counter is never
+  lowered, and an absent counter key raises nothing.
   Test:
   `crates/manager/tests/system_fs_striped.rs`
   (`a_schema_5_tree_converts_and_an_interrupted_run_finishes`).

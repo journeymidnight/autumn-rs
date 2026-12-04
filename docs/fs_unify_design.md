@@ -2,7 +2,7 @@
 
 `autumn-fuse` (kernel POSIX mount), `autumnfs` (mount-free CLI) and the PyO3
 `autumn.Fs` binding are **one filesystem**, not three namespaces. They share one
-on-disk inode layout, one Rust FS core, one manager-granted inode counter and
+on-disk inode layout, one Rust FS core, one inode counter in the tree and
 one per-inode lease, so a file created through any of them is visible and
 byte-identical through the others and concurrent writers are fenced against each
 other.
@@ -109,14 +109,14 @@ Full protocol: `docs/fs_lease_design.md`.
               ▼                        ▼                        ▼
    ┌───────────────────────────────────────────────────────────────────────┐
    │   SHARED FS CORE  (`core` feature — no fuser)                          │
-   │   namespace: alloc_inode (manager grant) · lookup/readdir/mkdir/…      │
+   │   namespace: alloc_inode (tree counter) · lookup/readdir/mkdir/…       │
    │   data: write_region · read · truncate · extents_snapshot · geom       │
-   │   lease: autumn_client::mgr_lease + lease_tasks (heartbeat/poll/evict) │
+   │   lease: ino_lease + lease_tasks (heartbeat/poll/evict)                │
    │   returns plain InodeMeta/DirentValue (NO fuser types)                 │
    └───────────────────────────────┬───────────────────────────────────────┘
                                    │ ClusterClient (put/get/range, fenced put)
                                    ▼
-                    partition layer (ordered KV) · manager (leases, inode alloc)
+                    partition layer (ordered KV, leases) · manager (routing)
 ```
 
 Two decisions embodied here:
@@ -200,29 +200,19 @@ no Python-side reimplementation to drift.
 
 ## 6. Inode allocation
 
-Inode numbers come from the manager, not from a client-side counter:
-`ClusterClient::alloc_inodes(count, floor)` → `MSG_ALLOC_INODES`
-(`0x53`) → `crates/manager/src/fs_alloc.rs`.
+Inode numbers come from the tree's own counter, `[0x04]next_inode` (strict
+big-endian u64, the next number never handed out; `meta::take_inodes`):
 
-- The authoritative counter is the etcd key `autumn-rs/fs/next_inode` (strict
-  big-endian u64; malformed → refuse loudly).
-- Every grant is a read → `txn_fenced` value-CAS loop with the leader fence
-  prepended, so concurrent allocators can never receive overlapping ranges and a
-  deposed leader's grant loses the transaction.
-- `floor` is a migration floor: the counter is raised to at least this value
-  before granting and never rewinds. The fuse mount passes the legacy
-  `[0x04]next_inode` value on its first batch; that KV key is advisory-only
-  afterwards.
-- Callers refill in `--inode-alloc-batch` = 1000 batches. `handle_alloc_inodes` is
-  leader-gated; a follower refuses with NOT_LEADER.
-- This is deliberately *not* `alloc_ids` (which numbers manager entities
-  replayed from etcd prefixes); inode numbers are fs-layer data with their own
-  key.
-
-There is a single global counter because the lease/fence plane keys on the bare
-ino: inode numbers must be cluster-unique. `AllocInodesReq.volume` stays on the
-frozen client wire but must be empty (the manager refuses anything else).
-Isolation between trees comes from the namespace prefix, not the inode number.
+- A client reads it and moves it on by a batch with a conditional write from
+  the value read, so concurrent allocators never receive overlapping ranges; a
+  lost race reads again.
+- Callers take `--inode-alloc-batch` = 1000 numbers at a time (times a mount's
+  shards); `autumnfs` takes one per command.
+- Numbers are unique within the tree. Lease names are inode keys under the
+  tree's namespace, so nothing needs them unique across trees.
+- A 0.4.x tree's numbers were granted by the managers (etcd
+  `autumn-rs/fs/next_inode`); `autumn-convert fs-v7` raises the tree's counter
+  to theirs.
 
 ---
 

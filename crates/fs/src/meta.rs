@@ -104,10 +104,9 @@ pub fn new_dir_meta(mode: u32, uid: u32, gid: u32) -> InodeMeta {
 ///
 /// Idempotent + fail-loud: a genuinely-absent root is created; a hard KV
 /// error PROPAGATES (never silently recreates the root over a transient
-/// failure via `kv_get`'s absent-vs-error conflation). Does NOT seed the
-/// local inode-alloc cursor — every inode is granted by the manager
-/// (M0), so this is safe for any co-equal writer (the fuse mount's
-/// `init_root` layers its legacy pre-manager batch seed on top).
+/// failure via `kv_get`'s absent-vs-error conflation). Takes no inode
+/// numbers: those come from the tree's counter (`take_inodes`), so this is
+/// safe for any co-equal writer.
 pub async fn ensure_root(state: &mut FsState) -> Result<bool> {
     // SD-3: verify/stamp the volume's layout version BEFORE any
     // root read/write, so an incompatible layout refuses to mount up front.
@@ -684,12 +683,6 @@ fn note_links(state: &mut FsState, ino: u64, m: &InodeMeta) {
 
 /// Allocate a new inode number from the batch allocator.
 ///
-/// M0: batches are granted by the MANAGER
-/// (`ClusterClient::alloc_inodes` — leader-fenced etcd CAS), replacing the
-/// pre-M0 non-CAS read-modify-write on the `[0x04]next_inode` fs KV key,
-/// which handed out duplicate batches under concurrent allocators (two
-/// mounts, or a mount + the Python `autumn.Fs` client).
-///
 /// A shard of a mount (`FsState::shard_of`) takes only the inodes it owns,
 /// one in every `shards` of a batch `shards` times as large.
 pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
@@ -713,48 +706,36 @@ pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
 }
 
 async fn refill_inodes(state: &mut FsState) -> Result<u64> {
-    let batch = (inode_alloc_batch() * state.shard_of.map_or(1, |(shards, _)| shards)).min(u32::MAX as u64);
-    // Batch refill. The legacy KV counter is passed as the migration FLOOR:
-    // a pre-M0 filesystem stored its cursor there, so the manager's grant
-    // never re-issues an inode below it. Missing/short key → no floor.
-    let k = key::next_inode_key();
-    let floor = match state.kv_get(&k).await {
-        Ok(v) if v.len() == 8 => u64::from_be_bytes(v[..8].try_into().unwrap()),
-        _ => ROOT_INO + 1,
-    };
-    // Pass an EMPTY volume so the manager grants from its single GLOBAL inode
-    // counter — inodes stay cluster-unique. The
-    // `floor` above is this tree's own `[0x04]next_inode` cursor — harmless
-    // with a global grant since `max(cur,floor)` only ever RAISES the shared
-    // counter, never rewinds it.
-    let base = state
-        .client
-        .alloc_inodes(batch as u32, floor)
-        .await
-        .context("alloc_inodes from manager")?;
-    // Best-effort: keep the legacy KV cursor roughly current so a disaster
-    // rebuild (etcd state lost, fs data preserved) re-migrates from a recent
-    // floor instead of the pre-M0 value. MONOTONIC-GUARDED: re-read
-    // and only write when our end is higher, so a slow allocator's smaller
-    // batch can't overwrite a concurrent allocator's larger cursor. A
-    // read↔put race window remains (plain KV, no CAS) — which is why this
-    // key is advisory freshness only, NEVER a trusted disaster floor: a
-    // real etcd-lost recovery must offline-scan max(ino) instead. The
-    // manager counter stays authoritative while etcd lives (grants use
-    // max(counter, floor), so a stale floor can't rewind it).
-    let new_end = base + batch;
-    let cur_cursor = match state.kv_get(&k).await {
-        Ok(v) if v.len() == 8 => u64::from_be_bytes(v[..8].try_into().unwrap()),
-        _ => 0,
-    };
-    if new_end > cur_cursor {
-        if let Err(e) = state.kv_put(&k, &new_end.to_be_bytes()).await {
-            tracing::warn!(error = %e, "legacy next_inode cursor update failed (advisory)");
-        }
-    }
+    let batch = inode_alloc_batch() * state.shard_of.map_or(1, |(shards, _)| shards);
+    let base = take_inodes(&state.client, batch).await?;
     state.next_inode = base;
-    state.inode_batch_end = new_end;
+    state.inode_batch_end = base + batch;
     let ino = state.next_inode;
     state.next_inode += 1;
     Ok(ino)
+}
+
+/// Take `count` inode numbers from the tree's counter (`[0x04]next_inode`,
+/// the next number never handed out, BE u64): a conditional write from the
+/// value read to that value plus `count`; the first of them. A lost race
+/// reads again. A write whose outcome is unknown reads again too: if it
+/// landed, its numbers are only skipped.
+pub async fn take_inodes(client: &autumn_client::ClusterClient, count: u64) -> Result<u64> {
+    let k = key::next_inode_key();
+    loop {
+        let cur = client.get(&k).await.map_err(|e| anyhow!("read the inode counter: {e}"))?;
+        let next = match &cur {
+            None => ROOT_INO + 1,
+            Some(v) => u64::from_be_bytes(
+                v.as_slice().try_into().map_err(|_| anyhow!("the inode counter holds {} bytes, want 8", v.len()))?,
+            ),
+        };
+        let end = next.checked_add(count).ok_or_else(|| anyhow!("the inode counter is exhausted at {next}"))?;
+        let value = bytes::Bytes::copy_from_slice(&end.to_be_bytes());
+        match client.compare_put(&k, cur.as_deref(), Some(value), WriteOptions::default()).await {
+            Ok(true) => return Ok(next),
+            Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => continue,
+            Err(e) => return Err(anyhow!("take {count} inode numbers: {e}")),
+        }
+    }
 }

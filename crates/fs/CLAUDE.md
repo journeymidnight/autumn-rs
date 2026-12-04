@@ -26,7 +26,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `key.rs` | KV key encoding/decoding (including the striped key builder) |
 | `schema.rs` | InodeMeta / DirentValue / FileStripe / StripeLayout / ReaddirEntry / WriteBuffer + constants |
 | `geom.rs` | declared stripe geometry read/write (`[0x04]stripe_geom`) |
-| `meta.rs` | inode metadata get/put, `alloc_inode` (numbers from the manager), `ensure_root`/`ensure_schema_version`, S_IF* mode constants |
+| `meta.rs` | inode metadata get/put, `alloc_inode` / `take_inodes` (numbers from the tree's counter), `ensure_root`/`ensure_schema_version`, S_IF* mode constants |
 | `dir.rs` | lookup/readdir/mkdir/rmdir/rename/create/unlink/symlink/readlink/resolve/resolve_follow — returns `(ino, InodeMeta)` / DT_* entries |
 | `extent.rs` | variable-length extent addressing/write/RMW/truncate/delete/`clean_beyond_eof`/`remove_unreachable_inode` |
 | `read.rs` / `write.rs` | chunked read assembly / write buffer + flush |
@@ -65,12 +65,25 @@ The design uses inodes (not a flat path=key): rename is O(1) (only the dirent ch
 hard links work (several dirents point at one inode), and the root inode = 1 (`ROOT_INO` /
 FUSE_ROOT_ID).
 
-**Inode allocation = numbers handed out by the manager**: `ClusterClient::alloc_inodes` →
-`MSG_ALLOC_INODES` (leader-fenced etcd CAS), preallocating `inode_alloc_batch`=1000 per
-batch. A global counter keeps concurrent allocators (two mounts, or a mount + Python
-`autumn.Fs`) from reusing numbers. The `[0x04]next_inode` KV is only a **migration floor**
-(the first batch passes the old value to the manager) + a best-effort write-back per batch
-(advisory-only).
+**Inode allocation = the tree's counter** `[0x04]next_inode` (BE u64, the next number never
+handed out; absent = `ROOT_INO + 1`): `meta::take_inodes` reads it and moves it on by a batch
+with a conditional write from the value read, so concurrent allocators (mounts, shards,
+`autumn.Fs`, `autumnfs`, the S3 gateway) take disjoint ranges; a lost race reads again, and
+a write whose outcome is unknown reads again too (if it landed, its numbers are only
+skipped). A batch is `--inode-alloc-batch` (1000) times the mount's shards: one conditional
+write per batch, on whichever partition holds the key. A counter that is not 8 bytes is an
+error. Numbers are unique within the tree; the tree is the namespace, and lease names are
+inode keys under it, so nothing needs them unique across trees. 0.4.x's managers handed
+out the numbers (etcd `autumn-rs/fs/next_inode`) and kept this key only as a lagging hint;
+`autumn-convert fs-v7` raises it to theirs before stamping schema 7
+(`convert_v7::raise_inode_counter`), after checking `--etcd` holds the manager's cluster id
+(another cluster's etcd has no counter or a smaller one, and the tree would hand numbers
+out again). The allocation loop has no overall bound: each call is bounded, and a CAS
+whose outcome keeps coming back unknown (a partition answering past the 5 s first attempt)
+is asked again, skipping a batch each time (not seen, not capped). Tests: `crates/manager/tests/fs_inode_counter.rs`
+(8 allocators racing take disjoint ranges — red with a plain put; a malformed counter),
+`system_fs_striped::a_schema_5_tree_converts_and_an_interrupted_run_finishes` (the raise,
+dry run, a rerun never lowering it, the first number after it).
 
 **A mount's shards** (`FsState::shard`, the fuse crate's `shard.rs`): a mount runs its
 requests on N states that share the client, the lease identity and every table keyed by
@@ -78,7 +91,7 @@ inode that one shard may write for another (`held_leases`, `invalidations`,
 `meta_invalidated`, `notify_inval_failed`, `unlinked_open` — the unlink and the last close
 of a file can run on different shards); everything else is per shard. Each inode belongs
 to one shard (`state::ino_shard`), so a sharded state's `alloc_inode` hands out only the
-numbers it owns, asking the manager for N batches at a time. For name operations that
+numbers it owns, taking N batches at a time. For name operations that
 resolve on one shard and finish on the inode's owner, `dir::lookup` is split into
 `dir::child` / `dir::entry` (read the name) and `dir::lookup_inode` (attributes + lookup
 count), and `dir::unlink_read` starts from an entry already read. A state that is not a
@@ -401,7 +414,7 @@ binary that embeds the fs layer):
 | `--write-buf-extents` | 8 | per-inode write buffer capacity (in extents); `write_buf_cap()` = it × `MAX_EXTENT` = 64 MiB. When >1, `write_region` splits into several extents and `put_many` groups by wire key and fans out concurrently (client `--batch-put-concurrency`) |
 | `--append-inflight-depth` | 2 | number of append flush batches in flight per inode; 1 batch = 8 extents concurrently. Measured ~6% faster than 1; see the write pipelining section |
 | `--segment-stream-inflight` | 8 | unit puts in flight for a streamed data object (S3 PUT / UploadPart); see "Data objects are a continuous pipeline" |
-| `--inode-alloc-batch` | 1000 | inodes taken from the manager per batch |
+| `--inode-alloc-batch` | 1000 | inode numbers taken from the tree's counter per batch (times the shards) |
 | `--segment-page-cache-cap` | 256 | segment map page cache cap |
 | `--lease-heartbeat-secs` | 5 | lease heartbeat period (the partitions' lease TTL defaults to 30 s) |
 | `--multipart-completed-retention-secs` | 3600 | how long the answer for a completed multipart is retained |

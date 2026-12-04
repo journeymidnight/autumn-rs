@@ -469,12 +469,19 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         let e = meta::ensure_root(&mut refused).await.expect_err("schema 5 mounts");
         assert!(format!("{e:#}").contains("fs-v7"), "{e:#}");
 
-        let dry = convert_v7::convert(&fs, 4, true).await.expect("dry run");
-        assert_eq!(dry, Report { stamp: Some(5), inodes: 6, first_units: 3, first_unit_bytes: UNIT + 2 * 3000 });
-        assert!(!gone(key::inode_key_v5(100)).await && !gone(v5_first(101)).await, "the dry run wrote");
+        // 0.4.x kept the tree's inode counter only as a lagging hint; the
+        // managers' counter (5000 here) is what was handed out.
+        kv(key::next_inode_key(), 50u64.to_be_bytes().to_vec()).await;
+        let counter = || async { u64::from_be_bytes(fs.get(&key::next_inode_key()).await.unwrap().unwrap().try_into().unwrap()) };
 
-        let done = convert_v7::convert(&fs, 4, false).await.expect("convert");
-        assert_eq!(done, Report { stamp: Some(5), inodes: 6, first_units: 2, first_unit_bytes: UNIT + 3000 });
+        let dry = convert_v7::convert(&fs, 4, true, Some(5000)).await.expect("dry run");
+        assert_eq!(dry, Report { stamp: Some(5), inodes: 6, first_units: 3, first_unit_bytes: UNIT + 2 * 3000, inode_counter: Some(5000) });
+        assert!(!gone(key::inode_key_v5(100)).await && !gone(v5_first(101)).await, "the dry run wrote");
+        assert_eq!(counter().await, 50, "the dry run raised the inode counter");
+
+        let done = convert_v7::convert(&fs, 4, false, Some(5000)).await.expect("convert");
+        assert_eq!(done, Report { stamp: Some(5), inodes: 6, first_units: 2, first_unit_bytes: UNIT + 3000, inode_counter: Some(5000) });
+        assert_eq!(counter().await, 5000);
         for ino in [ROOT_INO, 100, 101, 102, 103, 106, 107] {
             assert!(gone(key::inode_key_v5(ino)).await, "inode {ino}'s schema-5 key is left");
         }
@@ -484,6 +491,8 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         assert_eq!(fs.get(&key::first_unit_key(101)).await.unwrap().unwrap(), &striped[..UNIT as usize]);
 
         let mut state = mount(mgr_addr).await;
+        let ino = meta::alloc_inode(&mut state).await.expect("alloc");
+        assert!(ino >= 5000, "inode {ino} may have been handed out by the managers");
         let (_, at) = dir::lookup(&mut state, ROOT_INO, "striped".as_ref()).await.expect("lookup");
         assert_eq!(at.stripe.as_ref().map(|s| (s.lanes, s.first_lane)), Some((4, 0)));
         let got = read::read(&mut state, 100, 0, legacy.len() as u32 + 10).await.expect("read legacy");
@@ -506,20 +515,23 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         assert!(state.kv_get_opt(&key::extent_key_striped(101, UNIT, 4, MAX_EXTENT as u32, 0)).await.unwrap().is_some());
         assert!(gone(v5_first(101)).await, "a write put the first unit back on its lane");
 
-        let again = convert_v7::convert(&fs, 4, false).await.expect("convert again");
-        assert_eq!(again, Report { stamp: Some(schema::SCHEMA_VERSION), ..Report::default() });
+        // A rerun never lowers the counter.
+        let again = convert_v7::convert(&fs, 4, false, Some(4000)).await.expect("convert again");
+        let at = counter().await;
+        assert!(at > 5000, "the counter went back to {at}");
+        assert_eq!(again, Report { stamp: Some(schema::SCHEMA_VERSION), inode_counter: Some(at), ..Report::default() });
 
         // A schema-5 client that kept running writes an old inode: a rerun
         // still finds and converts it.
         kv(key::inode_key_v5(104), v5_inode(meta::S_IFREG | 0o644, 0, None)).await;
-        let late = convert_v7::convert(&fs, 4, false).await.expect("convert a late one");
+        let late = convert_v7::convert(&fs, 4, false, None).await.expect("convert a late one");
         assert_eq!(late, Report { stamp: Some(schema::SCHEMA_VERSION), inodes: 1, ..Report::default() });
         assert!(fs.get(&key::inode_key(104)).await.unwrap().is_some());
 
         // An old key beside a different new one: the new one is kept.
         let newer = fs.get(&key::inode_key(103)).await.unwrap().unwrap();
         kv(key::inode_key_v5(103), v5_inode(meta::S_IFREG | 0o644, 999, None)).await;
-        let e = convert_v7::convert(&fs, 4, false).await.expect_err("overwrote a newer inode");
+        let e = convert_v7::convert(&fs, 4, false, None).await.expect_err("overwrote a newer inode");
         assert!(format!("{e:#}").contains("by hand"), "{e:#}");
         assert_eq!(fs.get(&key::inode_key(103)).await.unwrap().unwrap(), newer);
         fs.delete(&key::inode_key_v5(103), WriteOptions::default()).await.unwrap();
@@ -528,12 +540,12 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         kv(key::inode_key_v5(108), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
         kv(key::first_unit_key(108), small.clone()).await;
         kv(v5_first(108), pattern(23, 3000)).await;
-        let e = convert_v7::convert(&fs, 4, false).await.expect_err("dropped one of two first units");
+        let e = convert_v7::convert(&fs, 4, false, None).await.expect_err("dropped one of two first units");
         assert!(format!("{e:#}").contains("by hand"), "{e:#}");
         assert_eq!(fs.get(&key::first_unit_key(108)).await.unwrap().unwrap(), small);
         assert!(!gone(v5_first(108)).await && !gone(key::inode_key_v5(108)).await);
         fs.delete(&v5_first(108), WriteOptions::default()).await.unwrap();
-        convert_v7::convert(&fs, 4, false).await.expect("convert once the stale one is gone");
+        convert_v7::convert(&fs, 4, false, None).await.expect("convert once the stale one is gone");
         assert!(gone(key::inode_key_v5(108)).await);
 
         // At stamp 7 an inode that will not convert (a different schema-7 one
@@ -541,7 +553,7 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         kv(key::inode_key_v5(111), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
         kv(v5_first(111), small.clone()).await;
         kv(key::inode_key(111), convert_v7::convert_value(&v5_inode(meta::S_IFREG | 0o644, 99, None)).unwrap()).await;
-        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted beside a different inode");
+        let e = convert_v7::convert(&fs, 4, false, None).await.expect_err("converted beside a different inode");
         assert!(format!("{e:#}").contains("by hand"), "{e:#}");
         assert!(gone(key::first_unit_key(111)).await, "the first unit moved for an inode that does not convert");
         assert!(!gone(v5_first(111)).await);
@@ -556,7 +568,7 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         kv(key::inode_key_v5(109), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
         kv(key::first_unit_key(109), small.clone()).await;
         kv(v5_first(109), current_unit.clone()).await;
-        convert_v7::convert(&fs, 4, false).await.expect("convert over an earlier copy");
+        convert_v7::convert(&fs, 4, false, None).await.expect("convert over an earlier copy");
         assert_eq!(fs.get(&key::first_unit_key(109)).await.unwrap().unwrap(), current_unit);
         assert!(gone(v5_first(109)).await && gone(key::inode_key_v5(109)).await);
 
@@ -564,11 +576,11 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         // in the dry run before a conversion and in a rerun.
         kv(key::inode_key_v5(110), v5_inode(meta::S_IFREG | 0o644, 3000, Some(StripeLayout { lanes: 0, unit_bytes: 0 }))).await;
         kv(key::schema_version_key(), 5u64.to_be_bytes().to_vec()).await;
-        let e = convert_v7::convert(&fs, 4, true).await.expect_err("a corrupt stripe passed the dry run");
+        let e = convert_v7::convert(&fs, 4, true, None).await.expect_err("a corrupt stripe passed the dry run");
         assert!(format!("{e:#}").contains("inode 110"), "{e:#}");
         kv(key::schema_version_key(), schema::SCHEMA_VERSION.to_be_bytes().to_vec()).await;
         for dry in [true, false] {
-            let e = convert_v7::convert(&fs, 4, dry).await.expect_err("a corrupt stripe converted");
+            let e = convert_v7::convert(&fs, 4, dry, None).await.expect_err("a corrupt stripe converted");
             assert!(format!("{e:#}").contains("inode 110"), "{e:#}");
         }
         fs.delete(&key::inode_key_v5(110), WriteOptions::default()).await.unwrap();
@@ -577,7 +589,7 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         kv(key::schema_version_key(), convert_v7::CONVERTING.to_be_bytes().to_vec()).await;
         let e = meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.expect_err("mounted mid-run");
         assert!(format!("{e:#}").contains("fs-v7"), "{e:#}");
-        assert_eq!(convert_v7::convert(&fs, 4, false).await.expect("resume").stamp, Some(convert_v7::CONVERTING));
+        assert_eq!(convert_v7::convert(&fs, 4, false, None).await.expect("resume").stamp, Some(convert_v7::CONVERTING));
         meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.expect("mount after the resumed run");
 
         // Before stamp 7 the old key is the inode: a new key from an earlier
@@ -586,20 +598,20 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         let current = v5_inode(meta::S_IFREG | 0o644, 7, None);
         kv(key::inode_key_v5(105), current.clone()).await;
         kv(key::inode_key(105), convert_v7::convert_value(&v5_inode(meta::S_IFREG | 0o644, 3, None)).unwrap()).await;
-        convert_v7::convert(&fs, 4, false).await.expect("convert over an earlier conversion");
+        convert_v7::convert(&fs, 4, false, None).await.expect("convert over an earlier conversion");
         assert_eq!(fs.get(&key::inode_key(105)).await.unwrap().unwrap(), convert_v7::convert_value(&current).unwrap());
         assert!(gone(key::inode_key_v5(105)).await);
 
         // Schema 6 was never released: neither mounted nor converted.
         kv(key::schema_version_key(), 6u64.to_be_bytes().to_vec()).await;
         assert!(meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.is_err(), "schema 6 mounted");
-        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted schema 6");
+        let e = convert_v7::convert(&fs, 4, false, None).await.expect_err("converted schema 6");
         assert!(format!("{e:#}").contains("unreleased"), "{e:#}");
 
         // A gateway's unfinished retire holds a schema-5 inode copy: refused.
         kv(key::schema_version_key(), 5u64.to_be_bytes().to_vec()).await;
         kv(key::retire_base_key(9, 100), b"old".to_vec()).await;
-        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted around an rbase record");
+        let e = convert_v7::convert(&fs, 4, false, None).await.expect_err("converted around an rbase record");
         assert!(format!("{e:#}").contains("rbase"), "{e:#}");
     });
 }
