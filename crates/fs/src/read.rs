@@ -286,7 +286,7 @@ async fn prepare_inner(
             // `get_many_direct` directly on the client, which prepends
             // `fs/` — same as the write side (kv_put_fenced /
             // flush_appends). The bare `key::*` builder is relative.
-            // striped inode → lane key `[0x03][lane][ino][off]`.
+            // striped inode → `FileStripe::key` (first unit beside the inode, the rest on lanes).
             key: extent::extent_key(ino, start, meta.stripe.as_ref()),
             offset: (ov_start - start) as u32,
             length: (ov_end - ov_start) as u32,

@@ -1,10 +1,11 @@
 //! Striped files written in place (`schema::FileStripe`): every new file is
-//! striped, its units spread over the lanes from `ino % lanes`, and the write
-//! path keeps a striped file's bytes right through overwrites, appends from
-//! inside a unit, sparse writes, shrinks and grows. Leftovers of a shrink whose
-//! cleanup did not finish are bounded by `residue_end`: a grow removes them
-//! first and a reclaim deletes up to it. And `convert_v6` turns a schema-5
-//! tree into one this build mounts, again after an interrupted run.
+//! striped, its first unit beside its inode and the others spread over the
+//! lanes from `ino % lanes`, and the write path keeps a striped file's bytes
+//! right through overwrites, appends from inside a unit, sparse writes, shrinks
+//! and grows, also with the first unit split away from its inode. Keys that
+//! landed past the size are bounded by `reach`: a grow removes them first and
+//! a reclaim deletes up to it. And `convert_v7` turns a schema-5 tree into one
+//! this build mounts, again after an interrupted run.
 //!
 //! Driven through `FsState`; no kernel involved.
 
@@ -15,7 +16,7 @@ use std::time::Duration;
 use autumn_client::{ClusterClient, WriteOptions};
 use autumn_rpc::client::RpcClient;
 
-use autumn_fs::convert_v6::{self, InodeMetaV5};
+use autumn_fs::convert_v7::{self, InodeMetaV5, Report};
 use autumn_fs::schema::{self, DirentValue, StripeLayout, DT_REG, MAX_EXTENT, ROOT_INO};
 use autumn_fs::state::FsState;
 use autumn_fs::write::FlushReport;
@@ -98,25 +99,101 @@ async fn create(state: &mut FsState, name: &str) -> u64 {
 }
 
 #[test]
-fn new_files_are_striped_from_their_inode_and_spread() {
+fn a_new_file_s_first_unit_is_beside_its_inode_and_the_rest_on_lanes() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (mgr_addr, _dirs) = boot(231).await;
         let mut state = mount(mgr_addr).await;
-        let mut lanes = std::collections::BTreeSet::new();
+        let mut hashes = std::collections::BTreeSet::new();
         for i in 0..12 {
             let ino = create(&mut state, &format!("small{i}")).await;
             let data = pattern(i, 260_000);
             put(&mut state, ino, 0, &data).await;
             let s = stored(&mut state, ino).await.stripe.expect("a new file is striped");
             assert_eq!((s.lanes, s.unit_bytes, s.first_lane), (24, MAX_EXTENT as u32, (ino % 24) as u8));
-            let k = s.key(ino, 0);
-            assert_eq!(state.kv_get(&k).await.expect("extent"), data, "file {i}'s one extent");
-            lanes.insert(k[1]);
-            // Nothing in the single-partition layout.
+            assert_eq!(state.kv_get(&key::first_unit_key(ino)).await.expect("first unit"), data, "file {i}'s one extent");
+            hashes.insert(key::meta_hash(ino));
+            // Nothing on a lane, nothing in the single-partition layout.
+            let lane0 = key::extent_key_striped(ino, 0, 24, MAX_EXTENT as u32, s.first_lane);
+            assert!(state.kv_get_opt(&lane0).await.expect("probe").is_none(), "file {i}'s first unit is on a lane");
             let (legacy, _) = state.kv_range_page(&key::extent_prefix(ino), &key::extent_prefix(ino), 16).await.expect("scan");
             assert!(legacy.iter().all(|k| key::parse_extent_key(k).is_none()), "file {i} wrote unstriped keys");
         }
-        assert!(lanes.len() >= 10, "12 one-unit files landed on {} lanes: {lanes:?}", lanes.len());
+        assert!(hashes.len() >= 10, "12 one-unit files in {} hash runs: {hashes:?}", hashes.len());
+
+        // A two-unit file: the second unit on the lane after its first lane.
+        let ino = create(&mut state, "two").await;
+        let data = pattern(99, (UNIT + 5) as usize);
+        put(&mut state, ino, 0, &data).await;
+        let s = stored(&mut state, ino).await.stripe.unwrap();
+        assert_eq!(state.kv_get(&key::first_unit_key(ino)).await.expect("first unit"), &data[..UNIT as usize]);
+        let k1 = key::extent_key_striped(ino, UNIT, 24, MAX_EXTENT as u32, s.first_lane);
+        assert_eq!(k1[1], ((ino + 1) % 24) as u8);
+        assert_eq!(state.kv_get(&k1).await.expect("second unit"), &data[UNIT as usize..]);
+    });
+}
+
+/// The partition holding the wire key `key`.
+async fn part_of(mgr: &RpcClient, key: &[u8]) -> u64 {
+    let regions = get_regions(mgr).await;
+    regions
+        .regions
+        .iter()
+        .find(|(_, r)| {
+            let rg = r.rg.as_ref().expect("range");
+            rg.start_key.as_slice() <= key && (rg.end_key.is_empty() || key < rg.end_key.as_slice())
+        })
+        .map(|(id, _)| *id)
+        .expect("a partition holds the key")
+}
+
+#[test]
+fn a_file_split_from_its_first_unit_reads_and_writes_as_before() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr_addr, _dirs) = boot(238).await;
+        let mut state = mount(mgr_addr).await;
+        let ino = create(&mut state, "f").await;
+        let mut model = pattern(20, (UNIT + 3 * MIB) as usize);
+        put(&mut state, ino, 0, &model).await;
+
+        // Cut exactly between the inode and its first unit.
+        let mut cut = b"fs/".to_vec();
+        cut.extend_from_slice(&key::first_unit_key(ino));
+        let mgr = RpcClient::connect(mgr_addr).await.unwrap();
+        let mut inode_wire = b"fs/".to_vec();
+        inode_wire.extend_from_slice(&key::inode_key(ino));
+        let part = part_of(&mgr, &cut).await;
+        let admin = ClusterClient::connect_admin(&mgr_addr.to_string()).await.expect("admin");
+        admin.split_at(part, Some(cut.clone())).await.expect("split");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while part_of(&mgr, &cut).await == part_of(&mgr, &inode_wire).await {
+            assert!(std::time::Instant::now() < deadline, "the split did not land");
+            compio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        // A fresh session reads it, then the first unit is rewritten in place,
+        // shrunk into and grown, all through the partition the inode is not in.
+        let mut b = mount(mgr_addr).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match read::read(&mut b, ino, 0, model.len() as u32 + 10).await {
+                Ok(got) if got == model => break,
+                r => {
+                    assert!(std::time::Instant::now() < deadline, "the right child never served: {:?}", r.map(|g| g.len()));
+                    compio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        }
+        let data = pattern(21, 4096);
+        put(&mut b, ino, 100, &data).await;
+        apply(&mut model, 100, &data);
+        check(&mut b, mgr_addr, ino, &model, "a rewrite of the split-off first unit").await;
+        let first = b.kv_get(&key::first_unit_key(ino)).await.expect("first unit");
+        assert!(first == model[..UNIT as usize], "the first unit is not at the split-off key");
+        write::truncate(&mut b, ino, 5000).await.expect("shrink");
+        model.truncate(5000);
+        check(&mut b, mgr_addr, ino, &model, "a shrink into the first unit").await;
+        dir::unlink(&mut b, ROOT_INO, "f".as_ref()).await.expect("unlink");
+        assert!(b.kv_get_opt(&key::first_unit_key(ino)).await.expect("probe").is_none(), "the first unit outlived the reclaim");
     });
 }
 
@@ -133,7 +210,8 @@ fn a_striped_file_keeps_its_bytes_through_every_kind_of_write() {
         apply(&mut model, 0, &first);
         check(&mut state, mgr_addr, ino, &model, "sequential").await;
         let s = stored(&mut state, ino).await.stripe.expect("striped");
-        for k in 0..3u64 {
+        assert_eq!(s.key(ino, 0), key::first_unit_key(ino));
+        for k in 1..3u64 {
             assert_eq!(s.key(ino, k * UNIT)[1], ((s.first_lane as u64 + k) % 24) as u8, "unit {k}'s lane");
         }
 
@@ -346,7 +424,13 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
             let fs = &fs;
             async move { fs.put(&k, v, WriteOptions::default()).await.expect("put") }
         };
+        let gone = |k: Vec<u8>| {
+            let fs = &fs;
+            async move { fs.get(&k).await.unwrap().is_none() }
+        };
         let dirent = |ino, t| schema::encode_dirent(&DirentValue { child_inode: ino, file_type: t });
+        let geom = StripeLayout { lanes: 4, unit_bytes: MAX_EXTENT as u32 };
+        let v5_first = |ino| key::extent_key_striped(ino, 0, 4, MAX_EXTENT as u32, 0);
         kv(key::schema_version_key(), 5u64.to_be_bytes().to_vec()).await;
         kv(key::inode_key_v5(ROOT_INO), v5_inode(meta::S_IFDIR | 0o755, 0, None)).await;
 
@@ -356,7 +440,6 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         kv(key::extent_key(100, 0), legacy[..UNIT as usize].to_vec()).await;
         kv(key::extent_key(100, UNIT), legacy[UNIT as usize..].to_vec()).await;
         let striped = pattern(12, (2 * UNIT + 77) as usize);
-        let geom = StripeLayout { lanes: 4, unit_bytes: MAX_EXTENT as u32 };
         kv(key::inode_key_v5(101), v5_inode(meta::S_IFREG | 0o644, striped.len() as u64, Some(geom.clone()))).await;
         for (k, c) in striped.chunks(UNIT as usize).enumerate() {
             kv(key::extent_key_striped(101, k as u64 * UNIT, 4, MAX_EXTENT as u32, 0), c.to_vec()).await;
@@ -365,28 +448,40 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         // deleted, 103 done.
         for ino in [102, 103] {
             let v5 = v5_inode(meta::S_IFREG | 0o644, 0, None);
-            kv(key::inode_key(ino), convert_v6::convert_value(&v5).unwrap()).await;
+            kv(key::inode_key(ino), convert_v7::convert_value(&v5).unwrap()).await;
             if ino == 102 {
                 kv(key::inode_key_v5(ino), v5).await;
             }
         }
-        for (name, ino, t) in [("legacy", 100, DT_REG), ("striped", 101, DT_REG), ("half", 102, DT_REG), ("done", 103, DT_REG)] {
-            kv(key::dirent_key(ROOT_INO, name.as_bytes()), dirent(ino, t)).await;
+        // Striped files a run stopped on: 106's first unit copied and the lane
+        // key not yet deleted, 107's moved with its inode not yet converted.
+        let small = pattern(22, 3000);
+        for ino in [106, 107] {
+            kv(key::inode_key_v5(ino), v5_inode(meta::S_IFREG | 0o644, small.len() as u64, Some(geom.clone()))).await;
+            kv(key::first_unit_key(ino), small.clone()).await;
+        }
+        kv(v5_first(106), small.clone()).await;
+        for (name, ino) in [("legacy", 100), ("striped", 101), ("half", 102), ("done", 103), ("copied", 106), ("moved", 107)] {
+            kv(key::dirent_key(ROOT_INO, name.as_bytes()), dirent(ino, DT_REG)).await;
         }
 
         let mut refused = FsState::new(&mgr_addr.to_string()).await.expect("FsState::new");
         let e = meta::ensure_root(&mut refused).await.expect_err("schema 5 mounts");
-        assert!(format!("{e:#}").contains("fs-v6"), "{e:#}");
+        assert!(format!("{e:#}").contains("fs-v7"), "{e:#}");
 
-        let dry = convert_v6::convert(&fs, 4, true).await.expect("dry run");
-        assert_eq!(dry, convert_v6::Report { stamp: Some(5), inodes: 4 });
-        assert!(fs.get(&key::inode_key_v5(100)).await.unwrap().is_some(), "the dry run wrote");
+        let dry = convert_v7::convert(&fs, 4, true).await.expect("dry run");
+        assert_eq!(dry, Report { stamp: Some(5), inodes: 6, first_units: 3, first_unit_bytes: UNIT + 2 * 3000 });
+        assert!(!gone(key::inode_key_v5(100)).await && !gone(v5_first(101)).await, "the dry run wrote");
 
-        let done = convert_v6::convert(&fs, 4, false).await.expect("convert");
-        assert_eq!(done, convert_v6::Report { stamp: Some(5), inodes: 4 });
-        for ino in [ROOT_INO, 100, 101, 102, 103] {
-            assert!(fs.get(&key::inode_key_v5(ino)).await.unwrap().is_none(), "inode {ino}'s schema-5 key is left");
+        let done = convert_v7::convert(&fs, 4, false).await.expect("convert");
+        assert_eq!(done, Report { stamp: Some(5), inodes: 6, first_units: 2, first_unit_bytes: UNIT + 3000 });
+        for ino in [ROOT_INO, 100, 101, 102, 103, 106, 107] {
+            assert!(gone(key::inode_key_v5(ino)).await, "inode {ino}'s schema-5 key is left");
         }
+        for ino in [101, 106] {
+            assert!(gone(v5_first(ino)).await, "inode {ino}'s first unit is left on its lane");
+        }
+        assert_eq!(fs.get(&key::first_unit_key(101)).await.unwrap().unwrap(), &striped[..UNIT as usize]);
 
         let mut state = mount(mgr_addr).await;
         let (_, at) = dir::lookup(&mut state, ROOT_INO, "striped".as_ref()).await.expect("lookup");
@@ -395,54 +490,116 @@ fn a_schema_5_tree_converts_and_an_interrupted_run_finishes() {
         assert!(got == legacy, "the single-partition file reads differently");
         let got = read::read(&mut state, 101, 0, striped.len() as u32 + 10).await.expect("read striped");
         assert!(got == striped, "the striped file reads differently");
+        for ino in [106, 107] {
+            assert_eq!(read::read(&mut state, ino, 0, 4000).await.expect("read"), small, "file {ino}");
+        }
 
-        // A file striped before the conversion is written in place.
+        // A file striped before the conversion is written in place, its first
+        // unit beside the inode and the rest on the lanes it had.
         let mut model = striped.clone();
         let data = pattern(13, 4096);
         put(&mut state, 101, UNIT + 100, &data).await;
         apply(&mut model, UNIT + 100, &data);
+        put(&mut state, 101, 10, &data).await;
+        apply(&mut model, 10, &data);
         check(&mut state, mgr_addr, 101, &model, "after the conversion").await;
         assert!(state.kv_get_opt(&key::extent_key_striped(101, UNIT, 4, MAX_EXTENT as u32, 0)).await.unwrap().is_some());
+        assert!(gone(v5_first(101)).await, "a write put the first unit back on its lane");
 
-        let again = convert_v6::convert(&fs, 4, false).await.expect("convert again");
-        assert_eq!(again, convert_v6::Report { stamp: Some(schema::SCHEMA_VERSION), inodes: 0 });
+        let again = convert_v7::convert(&fs, 4, false).await.expect("convert again");
+        assert_eq!(again, Report { stamp: Some(schema::SCHEMA_VERSION), ..Report::default() });
 
         // A schema-5 client that kept running writes an old inode: a rerun
         // still finds and converts it.
         kv(key::inode_key_v5(104), v5_inode(meta::S_IFREG | 0o644, 0, None)).await;
-        let late = convert_v6::convert(&fs, 4, false).await.expect("convert a late one");
-        assert_eq!(late, convert_v6::Report { stamp: Some(schema::SCHEMA_VERSION), inodes: 1 });
+        let late = convert_v7::convert(&fs, 4, false).await.expect("convert a late one");
+        assert_eq!(late, Report { stamp: Some(schema::SCHEMA_VERSION), inodes: 1, ..Report::default() });
         assert!(fs.get(&key::inode_key(104)).await.unwrap().is_some());
 
         // An old key beside a different new one: the new one is kept.
         let newer = fs.get(&key::inode_key(103)).await.unwrap().unwrap();
         kv(key::inode_key_v5(103), v5_inode(meta::S_IFREG | 0o644, 999, None)).await;
-        let e = convert_v6::convert(&fs, 4, false).await.expect_err("overwrote a newer inode");
+        let e = convert_v7::convert(&fs, 4, false).await.expect_err("overwrote a newer inode");
         assert!(format!("{e:#}").contains("by hand"), "{e:#}");
         assert_eq!(fs.get(&key::inode_key(103)).await.unwrap().unwrap(), newer);
         fs.delete(&key::inode_key_v5(103), WriteOptions::default()).await.unwrap();
 
-        // A run that stopped leaves a stamp neither build mounts.
-        kv(key::schema_version_key(), convert_v6::CONVERTING.to_be_bytes().to_vec()).await;
+        // A first unit at both keys with different bytes: neither is dropped.
+        kv(key::inode_key_v5(108), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
+        kv(key::first_unit_key(108), small.clone()).await;
+        kv(v5_first(108), pattern(23, 3000)).await;
+        let e = convert_v7::convert(&fs, 4, false).await.expect_err("dropped one of two first units");
+        assert!(format!("{e:#}").contains("by hand"), "{e:#}");
+        assert_eq!(fs.get(&key::first_unit_key(108)).await.unwrap().unwrap(), small);
+        assert!(!gone(v5_first(108)).await && !gone(key::inode_key_v5(108)).await);
+        fs.delete(&v5_first(108), WriteOptions::default()).await.unwrap();
+        convert_v7::convert(&fs, 4, false).await.expect("convert once the stale one is gone");
+        assert!(gone(key::inode_key_v5(108)).await);
+
+        // At stamp 7 an inode that will not convert (a different schema-7 one
+        // exists) stops the run before its first unit moves.
+        kv(key::inode_key_v5(111), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
+        kv(v5_first(111), small.clone()).await;
+        kv(key::inode_key(111), convert_v7::convert_value(&v5_inode(meta::S_IFREG | 0o644, 99, None)).unwrap()).await;
+        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted beside a different inode");
+        assert!(format!("{e:#}").contains("by hand"), "{e:#}");
+        assert!(gone(key::first_unit_key(111)).await, "the first unit moved for an inode that does not convert");
+        assert!(!gone(v5_first(111)).await);
+        for k in [key::inode_key_v5(111), v5_first(111), key::inode_key(111)] {
+            fs.delete(&k, WriteOptions::default()).await.unwrap();
+        }
+
+        // Before stamp 7 the lane key is the data: a different copy beside the
+        // inode (an earlier run's, of an older write) is overwritten.
+        kv(key::schema_version_key(), convert_v7::CONVERTING.to_be_bytes().to_vec()).await;
+        let current_unit = pattern(24, 3000);
+        kv(key::inode_key_v5(109), v5_inode(meta::S_IFREG | 0o644, 3000, Some(geom.clone()))).await;
+        kv(key::first_unit_key(109), small.clone()).await;
+        kv(v5_first(109), current_unit.clone()).await;
+        convert_v7::convert(&fs, 4, false).await.expect("convert over an earlier copy");
+        assert_eq!(fs.get(&key::first_unit_key(109)).await.unwrap().unwrap(), current_unit);
+        assert!(gone(v5_first(109)).await && gone(key::inode_key_v5(109)).await);
+
+        // A corrupt schema-5 stripe is named, in the dry run too, not a panic:
+        // in the dry run before a conversion and in a rerun.
+        kv(key::inode_key_v5(110), v5_inode(meta::S_IFREG | 0o644, 3000, Some(StripeLayout { lanes: 0, unit_bytes: 0 }))).await;
+        kv(key::schema_version_key(), 5u64.to_be_bytes().to_vec()).await;
+        let e = convert_v7::convert(&fs, 4, true).await.expect_err("a corrupt stripe passed the dry run");
+        assert!(format!("{e:#}").contains("inode 110"), "{e:#}");
+        kv(key::schema_version_key(), schema::SCHEMA_VERSION.to_be_bytes().to_vec()).await;
+        for dry in [true, false] {
+            let e = convert_v7::convert(&fs, 4, dry).await.expect_err("a corrupt stripe converted");
+            assert!(format!("{e:#}").contains("inode 110"), "{e:#}");
+        }
+        fs.delete(&key::inode_key_v5(110), WriteOptions::default()).await.unwrap();
+
+        // A run that stopped leaves a stamp no build mounts.
+        kv(key::schema_version_key(), convert_v7::CONVERTING.to_be_bytes().to_vec()).await;
         let e = meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.expect_err("mounted mid-run");
-        assert!(format!("{e:#}").contains("fs-v6"), "{e:#}");
-        assert_eq!(convert_v6::convert(&fs, 4, false).await.expect("resume").stamp, Some(convert_v6::CONVERTING));
+        assert!(format!("{e:#}").contains("fs-v7"), "{e:#}");
+        assert_eq!(convert_v7::convert(&fs, 4, false).await.expect("resume").stamp, Some(convert_v7::CONVERTING));
         meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.expect("mount after the resumed run");
 
-        // Before stamp 6 the old key is the inode: a new key from an earlier
+        // Before stamp 7 the old key is the inode: a new key from an earlier
         // conversion of an older read is overwritten, not a reason to stop.
-        kv(key::schema_version_key(), convert_v6::CONVERTING.to_be_bytes().to_vec()).await;
+        kv(key::schema_version_key(), convert_v7::CONVERTING.to_be_bytes().to_vec()).await;
         let current = v5_inode(meta::S_IFREG | 0o644, 7, None);
         kv(key::inode_key_v5(105), current.clone()).await;
-        kv(key::inode_key(105), convert_v6::convert_value(&v5_inode(meta::S_IFREG | 0o644, 3, None)).unwrap()).await;
-        convert_v6::convert(&fs, 4, false).await.expect("convert over an earlier conversion");
-        assert_eq!(fs.get(&key::inode_key(105)).await.unwrap().unwrap(), convert_v6::convert_value(&current).unwrap());
-        assert!(fs.get(&key::inode_key_v5(105)).await.unwrap().is_none());
+        kv(key::inode_key(105), convert_v7::convert_value(&v5_inode(meta::S_IFREG | 0o644, 3, None)).unwrap()).await;
+        convert_v7::convert(&fs, 4, false).await.expect("convert over an earlier conversion");
+        assert_eq!(fs.get(&key::inode_key(105)).await.unwrap().unwrap(), convert_v7::convert_value(&current).unwrap());
+        assert!(gone(key::inode_key_v5(105)).await);
+
+        // Schema 6 was never released: neither mounted nor converted.
+        kv(key::schema_version_key(), 6u64.to_be_bytes().to_vec()).await;
+        assert!(meta::ensure_root(&mut FsState::new(&mgr_addr.to_string()).await.unwrap()).await.is_err(), "schema 6 mounted");
+        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted schema 6");
+        assert!(format!("{e:#}").contains("unreleased"), "{e:#}");
 
         // A gateway's unfinished retire holds a schema-5 inode copy: refused.
         kv(key::schema_version_key(), 5u64.to_be_bytes().to_vec()).await;
         kv(key::retire_base_key(9, 100), b"old".to_vec()).await;
-        let e = convert_v6::convert(&fs, 4, false).await.expect_err("converted around an rbase record");
+        let e = convert_v7::convert(&fs, 4, false).await.expect_err("converted around an rbase record");
         assert!(format!("{e:#}").contains("rbase"), "{e:#}");
     });
 }

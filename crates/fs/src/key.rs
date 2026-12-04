@@ -8,6 +8,7 @@
 //! | 0x04   | FS superblock | [0x04][field bytes]                                |
 //! | 0x05   | Segment page  | [0x05][map_id: u64 BE][page: u32 BE]               |
 //! | 0x06   | Inode meta    | [0x06][meta_hash(ino)][0x03][ino: u64 BE]          |
+//! | 0x06   | First unit    | [0x06][meta_hash(ino)][0x03][ino: u64 BE][0x01]    |
 //! | 0x06   | Dir entry     | [0x06][meta_hash(parent)][0x02][parent BE][name]   |
 //!
 //! Metadata (v5) sits behind a hash byte so it spreads over the partitions
@@ -27,6 +28,8 @@ const PREFIX_META: u8 = 0x06;
 const META_INODE: u8 = 0x03;
 const META_INODE_V5: u8 = 0x01;
 const META_DIRENT: u8 = 0x02;
+/// The byte after an inode key that makes it the key of the file's first unit.
+const FIRST_UNIT: u8 = 0x01;
 const PREFIX_EXTENT: u8 = 0x03;
 const PREFIX_SUPER: u8 = 0x04;
 const PREFIX_SEGMENT_PAGE: u8 = 0x05;
@@ -63,6 +66,16 @@ pub fn inode_key(ino: u64) -> Vec<u8> {
     meta_key(ino, META_INODE, 0)
 }
 
+/// The first unit of a striped file, `[0x06][h(ino)][0x03][ino BE][0x01]`:
+/// the inode key plus one byte, so it sorts right after its inode and a split
+/// separates the two only when cut exactly between them. The file's other
+/// units are lane keys (`extent_key_striped`).
+pub fn first_unit_key(ino: u64) -> Vec<u8> {
+    let mut key = meta_key(ino, META_INODE, 1);
+    key.push(FIRST_UNIT);
+    key
+}
+
 /// Decode inode number from an inode key.
 #[cfg(test)]
 pub fn parse_inode_key(key: &[u8]) -> Option<u64> {
@@ -74,7 +87,7 @@ pub fn parse_inode_key(key: &[u8]) -> Option<u64> {
     }
 }
 
-/// A schema-5 inode key, `[0x06][h(ino)][0x01][ino BE]` (`crate::convert_v6`).
+/// A schema-5 inode key, `[0x06][h(ino)][0x01][ino BE]` (`crate::convert_v7`).
 pub fn inode_key_v5(ino: u64) -> Vec<u8> {
     meta_key(ino, META_INODE_V5, 0)
 }
@@ -686,7 +699,7 @@ mod tests {
             assert!(k.as_slice() >= stripe_lane_boundary(lane).as_slice());
             assert!(k.as_slice() < stripe_lane_boundary(lane + 1).as_slice());
         }
-        // First lane 0 is the layout files striped before schema 6 have.
+        // First lane 0 is the layout files striped by schema 5 have.
         assert_eq!(stripe_lane(5 * unit as u64, lanes, unit, 0), 1);
         // No overflow at the top of the offset range.
         assert_eq!(stripe_lane(u64::MAX, 255, 1, 254), ((u64::MAX % 255 + 254) % 255) as u8);
@@ -696,15 +709,23 @@ mod tests {
     }
 
     #[test]
-    fn new_files_of_one_unit_spread_over_the_lanes() {
+    fn a_file_s_first_unit_sits_beside_its_inode_and_the_rest_on_lanes() {
         use crate::schema::{FileStripe, StripeLayout};
         let declared = StripeLayout { lanes: 24, unit_bytes: 8 << 20 };
-        let mut seen = [0u32; 24];
+        let mut hashes = std::collections::BTreeSet::new();
         for ino in 1000..1000 + 24 * 10 {
-            let k = FileStripe::for_new_file(&declared, ino).key(ino, 0);
-            seen[k[1] as usize] += 1;
+            let s = FileStripe::for_new_file(&declared, ino);
+            let k = s.key(ino, 0);
+            assert_eq!(k, first_unit_key(ino));
+            assert_eq!(k[..11], inode_key(ino)[..], "the inode key is its prefix");
+            assert_eq!(parse_inode_key(&k), None, "not read as an inode");
+            hashes.insert(k[1]);
+            // Unit 1 and on are lane keys, from the file's first lane.
+            let k1 = s.key(ino, 8 << 20);
+            assert_eq!(parse_striped_extent_key(&k1), Some((((ino + 1) % 24) as u8, ino, 8 << 20)));
         }
-        assert!(seen.iter().all(|&n| n == 10), "{seen:?}");
+        assert!(hashes.len() > 100, "one-unit files spread by their inode's hash: {}", hashes.len());
+        assert!(inode_key(7) < first_unit_key(7), "it sorts right after its inode");
     }
 
     #[test]

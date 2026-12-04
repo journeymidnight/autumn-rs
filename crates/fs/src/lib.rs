@@ -11,7 +11,7 @@
 //! into `fuser` replies), the S3 gateway, the `autumnfs` CLI and the PyO3
 //! `autumn.Fs` binding. One implementation, so the front-ends cannot drift.
 
-pub mod convert_v6;
+pub mod convert_v7;
 pub mod dir;
 pub mod extent;
 pub mod geom;

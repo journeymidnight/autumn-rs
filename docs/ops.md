@@ -3733,7 +3733,9 @@ Two pieces of state, different jobs:
 * `InodeMeta.stripe` — each file's ACTUAL geometry, immutable once written. Reads
   consult only this, never the cluster's current shape, so any
   split/merge/rebalance leaves existing files correct. Files without one (made
-  before schema 6 by a mount) keep the single-partition layout.
+  by a 0.4.x mount) keep the single-partition layout. A striped file's first
+  unit (its first 8 MiB) sits beside its inode in a metadata partition; only
+  the units after it are on lanes.
 
 ```bash
 # Create fs cut into 6 lane partitions (6 divides 24 → 4 lanes each) and 6
@@ -3762,10 +3764,10 @@ land only partially (`has_overlap`) if you load first.
 
 Checking that small files spread: copy a few hundred small files through a
 mount while tailing the PS log; the per-partition write summary should show
-every fs lane partition taking writes at a similar rate, none far above the
-rest. Measured (fs `--parts 6`, 64 writers on one mount): busiest partition
-140% busy with the others ~25% before schema 6, ≤ 49% after. A tree written
-before schema 6 converts once ("Upgrading to 0.5.0: fs schema 6").
+every fs metadata partition taking writes at a similar rate, none far above
+the rest (a file under 8 MiB is written only beside its inode, spread by the
+inode's hash). Write a few files over 8 MiB to see the lane partitions take
+the rest. A 0.4.x tree converts once ("Upgrading to 0.5.0: fs schema 7").
 
 ### Declared boundaries: split there first, never merge there
 
@@ -5891,31 +5893,70 @@ that no manager leads (`... changed during the conversion, or a manager
 started`). A rerun reports the converted records as `already converted`;
 `--dry-run` only reads, and runs beside the managers.
 
-#### Upgrading to 0.5.0: fs schema 6 (`autumn-convert fs-v6`)
+#### Upgrading to 0.5.0: fs schema 7 (`autumn-convert fs-v7`)
 
-Schema 6 changed the inode value (the stripe gained `first_lane` and
-`reach`) and moved inode keys to a new kind byte. A schema-6 build
-refuses to mount a schema-5 tree ("on-disk fs schema version 5 != supported 6
-… autumn-convert fs-v6"); a schema-5 build refuses a converted one. Releases
-carrying it are a minor version bump.
+Schema 7 changed the inode value (the stripe gained `first_lane` and
+`reach`), moved inode keys to a new kind byte, and moved each striped file's
+first 8 MiB beside its inode. A schema-7 build refuses to mount a schema-5 tree
+("on-disk fs schema version 5 != supported 7 … autumn-convert fs-v7"); a
+schema-5 build refuses a converted one. Only 0.4.x trees (schema 5) convert;
+a tree written by an unreleased build in between (schema 6) is refused by both
+the mount and the tool. Releases carrying it are a minor version bump.
 
 ```bash
 # 1. Stop every fs client: fuse mounts, autumn-s3 gateways, autumn.Fs users,
 #    autumnfs. The cluster itself (manager, PS, EN) stays up.
-# 2. Check, then convert. No data extent moves; only inode values are rewritten.
-target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001 --dry-run
-# → fs schema 5: 604 inodes to convert, all decode
-target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001
-# → fs schema 5 -> 6: 604 inodes converted in 0.1 s
-target/release/autumn-convert fs-v6 --manager 127.0.0.1:9001   # again: a no-op
-# → fs schema 6: nothing to convert
+# 2. Check, then convert. Inode values are rewritten; each striped file's first
+#    unit (up to 8 MiB) is copied beside its inode and its lane key deleted.
+target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001 --dry-run
+# → fs schema 5: 28 schema-5 inodes to convert, all decode; at most 3 first units to move, 16.3 MiB
+target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001
+# → fs schema 5 -> 7: 28 inodes converted, 3 first units moved (16.3 MiB) in 0.1 s
+target/release/autumn-convert fs-v7 --manager 127.0.0.1:9001   # again: a no-op
+# → fs schema 7: nothing to convert
 # 3. Start the new clients.
 ```
 
-With authz on add `--credential-file F` (a principal granted `fs/`); a cluster
-secret is not needed. A run that stops anywhere (crash, Ctrl-C, an error) is
-just run again: an inode is written at its new key before its old key is
-deleted, and the stamp is written only when no old key is left. Verify by
+(The output above is a test tree: 4 files put by a 0.4.0 `autumnfs`, 3 of them
+striped, 21 copied in by a 0.4.0 mount, which are not striped and do not move.)
+The run's time is mostly the first units: plan for the dry run's byte count at
+the cluster's write rate. Each of `--parallel` hash runs moves up to 8 units at
+once, so the tool holds up to `--parallel` x 128 MiB. The copies left in the lane partitions' logs take
+space until GC reclaims them. With authz on add `--credential-file F` (a
+principal granted `fs/`); a cluster secret is not needed. A run that stops
+anywhere (crash, Ctrl-C, an error) is just run again: a file's first unit moves
+before its inode, an inode is written at its new key before its old key is
+deleted, and the stamp is written only when no old key is left. A rerun
+after the stamp (to pick up files a schema-5 client that kept running wrote)
+stops when both forms of something exist with different bytes:
+
+* `inode N has a schema-7 inode (key A) and a different schema-5 one (key B)`:
+  an old-build client that kept running wrote B, a new client wrote A since.
+  Keep the current one and delete the other. Keeping A, also delete the file's
+  old first unit, `0300` + N as 16 hex digits + `0000000000000000`; nothing
+  reads it any more.
+* `its first unit differs at its schema-5 lane key A and beside the inode at B`:
+  A is normally the current one (B is a copy from a run that stopped before the
+  inode's put); delete B.
+
+Delete by the hex key, relative to `fs/` (with authz on, also pass
+`principal="<name>"` and `credential=bytes.fromhex("<the credential file's
+second line>")` to `connect`), and run again:
+
+```bash
+python3 -c 'import asyncio, autumn
+async def main():
+    c = await autumn.Client.connect("127.0.0.1:9001", "fs")
+    await c.delete(bytes.fromhex("HEXKEY"))
+asyncio.run(main())'
+```
+
+Before the stamp the schema-5 forms are taken as current and nothing stops.
+A dry run that names an inode with `invalid stripe layout` has found a corrupt
+inode, which 0.4.x cannot read either; the run would stop on it at
+`CONVERTING`, which no build mounts. Resolve it before converting: delete its
+inode by the key the message names, as above (its directory entry then dangles,
+and its data keys stay). Verify by
 hand: before converting, `md5sum` a sample of files through the old mount;
 after, the same sums through the new mount, and an overwrite of one old file
 reads back.

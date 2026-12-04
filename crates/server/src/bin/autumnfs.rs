@@ -545,8 +545,9 @@ async fn read_file_to_writer(
     // for the CLI) and bound + pipeline only the VALUE fetch, which dominates.
     let mut extents: Vec<(u64, Vec<u8>)> = Vec::new(); // (offset, extent_key)
     if let Some(s) = &meta.stripe {
-        // extents live under `[0x03][lane][ino][off]`, so a range
-        // scan over `[0x03][ino]` would find NOTHING. Compute the key list from
+        // extents live beside the inode (the first) and under
+        // `[0x03][lane][ino][off]`, so a range scan over `[0x03][ino]` would
+        // find NOTHING. Compute the key list from
         // size + geometry. Step by the file's PERSISTED `unit_bytes` (NOT the
         // MAX_EXTENT constant — see `striped_extent_offsets`) and derive each
         // extent's lane; the window `get_many_into` below then fans the reads

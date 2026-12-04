@@ -153,12 +153,12 @@ pub async fn ensure_schema_version(state: &mut FsState) -> Result<()> {
                 })?;
             if found == schema::SCHEMA_VERSION {
                 Ok(())
-            } else if found == crate::convert_v6::CONVERTING {
-                Err(anyhow!("a schema 5 -> 6 conversion has not finished — refusing to mount (run `autumn-convert fs-v6` again)"))
+            } else if found == crate::convert_v7::CONVERTING {
+                Err(anyhow!("a schema 5 -> 7 conversion has not finished — refusing to mount (run `autumn-convert fs-v7` again)"))
             } else {
                 Err(anyhow!(
                     "on-disk fs schema version {} != supported {} — refusing to mount \
-                     (version 5 converts with `autumn-convert fs-v6`; otherwise use a matching build)",
+                     (version 5 converts with `autumn-convert fs-v7`; otherwise use a matching build)",
                     found,
                     schema::SCHEMA_VERSION
                 ))

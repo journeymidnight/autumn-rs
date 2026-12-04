@@ -35,7 +35,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
 | `lease_tasks.rs` | per-session lease background tasks (heartbeat + invalidation poll + revoked eviction) |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
-| `convert_v6.rs` | schema 5 → 6, run by `autumn-convert fs-v6` |
+| `convert_v7.rs` | schema 5 → 7, run by `autumn-convert fs-v7` |
 
 Invariant: this crate **does not depend on fuser** and knows no kernel reply types; the
 core→fuser conversion lives only in `autumn-fuse`'s `attr.rs`. The PyO3 binding gives the
@@ -141,7 +141,8 @@ file are contiguous and ordered by logical offset.
 | `0x06` | Inode metadata | `[0x06][meta_hash(ino)][0x03][ino: u64 BE]` (schema 5: kind `0x01`) | InodeMeta (rkyv) |
 | `0x06` | Directory entry | `[0x06][meta_hash(parent)][0x02][parent: u64 BE][name]` | DirentValue (rkyv) |
 | `0x03` | File data extent | `[0x03][ino: u64 BE][logical_off: u64 BE]` | raw bytes ≤ 8 MiB (`MAX_EXTENT`) |
-| `0x03` | Striped extent | `[0x03][lane: u8][ino BE][logical_off BE]` | raw bytes ≤ `MAX_EXTENT` |
+| `0x03` | Striped extent | `[0x03][lane: u8][ino BE][logical_off BE]`, units after the first | raw bytes ≤ `MAX_EXTENT` |
+| `0x06` | Striped first unit | `[0x06][meta_hash(ino)][0x03][ino BE][0x01]` (inode key + 1 byte) | raw bytes ≤ `MAX_EXTENT` |
 | `0x04` | FS superblock | `[0x04][field]` | varies (`next_inode` / `schema_version` / `stripe_geom` / `rmtomb/[ino]` / `sess/` / `pend/` / `rbase/[S][ino]`) |
 | `0x05` | Segment map page | `[0x05][map_id BE][page BE]` | segment page (rkyv) |
 
@@ -195,13 +196,39 @@ hundreds of thousands of small blocks to orders of magnitude fewer extents of �
 
 ### Lane striping (every new file)
 
-A file's extents are spread over `lanes` partitions: a large file's units go to
-different partitions, so one file is written and read in parallel past the
-single partition/log_stream ceiling, and small files start on different lanes,
-so many small files do not all land in one partition.
+A file's units after the first are spread over `lanes` partitions, so one
+large file is written and read in parallel past the single
+partition/log_stream ceiling. The first unit sits beside the inode, so a file
+of one unit lives in one partition with its inode, and small files spread over
+the metadata partitions by the inode's hash.
+
+- **First unit** (schema 7): `key::first_unit_key` = the inode key plus a
+  `0x01` byte (`FileStripe::key` for `off` 0). A suffix, not a kind byte: kinds
+  come before the ino, so a kind of its own would put every first unit of a hash
+  run in one block and every inode in another, and any cut inside the run would
+  separate many files from their first units; as a suffix it sorts right after
+  its inode, and only a cut exactly between the two separates them (a split at
+  a median key can still do it: nothing changes but which partition serves
+  each key, `system_fs_striped::a_file_split_from_its_first_unit_reads_and_writes_as_before`).
+  `parse_inode_key` takes 11-byte keys only and runs only in tests; nothing at
+  run time range-scans `[0x06][h][0x03]`. Why: the PS lease design
+  (F-PS-INODE-LEASES) checks a write against the lease table directly in the
+  inode's partition and asks it otherwise, so files of up to one unit, most
+  files, never ask. Cost: the metadata partitions now carry small-file data
+  next to the metadata requests (a first unit of 4 KiB or less is stored inline
+  beside the inode values; larger ones go to the log as value pointers).
+  Measured, 600 x 260 KB through one mount, 3 ENs on one disk, fs `--parts 6`,
+  against the schema-6 build: the PS does the same work per file — writes 6.04
+  -> 5.04 per file (the inode and the data share a partition, one fence-floor
+  record fewer), the same PS write time per file (2.54 vs 2.57 ms), the same gets
+  (6.01 per file reading back) — and reads stay EN-direct. Throughput gaps
+  between the builds followed run order, not the build: cold reads 1390 (old,
+  first) vs 1702 (new, second) files/s, and the reverse with the order reversed.
+  Not measured: a metadata partition's CPU share under a load that saturates it.
 
 - **Per-file stripe**: `InodeMeta.stripe: Option<FileStripe>`. `Some` = striped
-  (`[0x03][lane][ino][off]`, one extent per `unit_bytes` at the unit's start),
+  (one extent per `unit_bytes` at the unit's start: the first beside the inode,
+  the rest `[0x03][lane][ino][off]`),
   `None` = the single-partition layout (`[0x03][ino][off]`, variable-length
   extents). Set at create and never changed (except `reach`); every
   path branches on it, so files of both layouts live side by side.
@@ -209,14 +236,16 @@ so many small files do not all land in one partition.
   `autumn.Fs`) and `autumnfs put` (non-inline). Files converted from schema 5
   keep their layout. `meta::new_file_meta` alone is unstriped (tests build
   single-partition files with it); publish/multipart files are segmented.
-- **Lane**: `key::stripe_lane = (first_lane + off / unit_bytes) % lanes`, the lane
-  byte right after `0x03` so it dominates routing; lane boundaries
-  `[0x03][lane]` are static. `first_lane = ino % lanes` (`FileStripe::for_new_file`,
-  unit = `MAX_EXTENT`): with `(off / unit) % lanes` alone every file under 8 MiB
-  was on lane 0 — measured, one partition at 140% busy while the others idled
-  (64 writers on one mount); after, the busiest at 49%. Files striped before
-  schema 6 have `first_lane` 0, which is the layout they were written with.
-  Data objects of segmented files rotate the same way (`data_extent_key`).
+- **Lane** (units after the first): `key::stripe_lane = (first_lane + off /
+  unit_bytes) % lanes`, the lane byte right after `0x03` so it dominates
+  routing; lane boundaries `[0x03][lane]` are static. `first_lane = ino % lanes`
+  (`FileStripe::for_new_file`, unit = `MAX_EXTENT`), so second units of
+  consecutive files go to different lanes (with `(off / unit) % lanes` alone
+  every file's unit `k` was on lane `k`: one partition at 140% busy while the
+  others idled, 64 writers on one mount). Files striped by schema 5 have
+  `first_lane` 0, the layout their lane keys were written with. Data objects of
+  segmented files rotate the same way (`data_extent_key`), with no unit beside
+  an inode.
 - **Writing** (`extent::write_region_striped`): a write that starts at a unit's
   start and covers everything the unit holds is put as is; anything else reads,
   patches and puts the unit's extent (a read error propagates, as in the
@@ -298,8 +327,8 @@ so many small files do not all land in one partition.
   [0x06][h(3)][0x03][ino=3]  →  InodeMeta{ mode=S_IFREG|0644, nlink=1, size=614400, inline_data=None, stripe=FileStripe{24, 8 MiB, first_lane=3, reach=8 MiB} }
   [0x06][h(1)][0x02][parent=1]["docs"]        →  { child_inode=2, file_type=DT_DIR }
   [0x06][h(2)][0x02][parent=2]["readme.txt"]  →  { child_inode=3, file_type=DT_REG }   (name in the key, not the value)
-  [0x03][lane=3][ino=3][off=0]    →  [≤ 8 MiB raw bytes]
-  [0x04]["next_inode"] / ["schema_version"]=6 / ["stripe_geom"]=StripeLayout(rkyv)
+  [0x06][h(3)][0x03][ino=3][0x01] →  [≤ 8 MiB raw bytes]   (the first unit, beside the inode)
+  [0x04]["next_inode"] / ["schema_version"]=7 / ["stripe_geom"]=StripeLayout(rkyv)
 ```
 
 `DirentValue.child_inode` points at an `InodeMeta`; the ino in an extent key is that InodeMeta's
@@ -360,7 +389,7 @@ most repeated lookups.
 | `INLINE_THRESHOLD` | 4 KiB | small-file inline threshold (matches VALUE_THROTTLE) |
 | `DEFAULT_STRIPE_LANES` | 24 | default lane count when the fs declares no geometry |
 | `ROOT_INO` | 1 | root inode (FUSE_ROOT_ID) |
-| `SCHEMA_VERSION` | 6 | see fail-loud below |
+| `SCHEMA_VERSION` | 7 | see fail-loud below |
 | `DT_REG`/`DT_DIR`/`DT_LNK` | 8/4/10 | dirent types |
 
 Parameters (`FsParams` in `crates/params/src/fs.rs`, process-wide `autumn_fs::params()`, parsed as flags by the
@@ -435,7 +464,7 @@ Open of an inode the first mount wrote and closed does not read a stale `meta`).
      `clean_beyond_eof` → **delete every extent it has already landed**.
 3. Small file `inline_data` → return it directly.
 4. Load the extent map (runtime cache, range-scan on cold start); a striped file first validates its geometry with `checked()`,
-   then a `ChunkSpec` is built for each overlapping extent (striped → lane key, otherwise `[0x03][ino][off]`),
+   then a `ChunkSpec` is built for each overlapping extent (striped → `FileStripe::key`: the first unit beside the inode, the rest lane keys; otherwise `[0x03][ino][off]`),
    sub-range = the exact overlap, holes between extents are zero-filled (sparse semantics).
 5. One batched read fetches every extent slice, multiple extents concurrently (compio spawn; the spawned `execute`
    does not hold `&FsState`).
@@ -550,8 +579,8 @@ only decides **whether to reply EIO**; it **must not** be used to decide whether
 Do not fall back on the assumption "FLUSH always comes before RELEASE anyway" either — the same fuser documentation says
 "filesystems shouldn't assume that flush will always be called ... or that it will be
 called at all", which is exactly the hole this record exists to plug.
-⚠️ The reachable shape of this is **the extent key and the inode key landing in different partitions** (`[0x03]…` and
-`[0x06][h][0x03][ino]` sort far apart and are necessarily separated after a split) with the extent side unavailable; lease revocation is **not** it —
+⚠️ The reachable shape of this is **the extent key and the inode key landing in different partitions** (a lane key `[0x03]…`
+of a file over one unit, an unstriped file's `[0x03][ino]…`, or a first unit a split cut away from its inode) with the extent side unavailable; lease revocation is **not** it —
 `put_inode` carries the fence too, so both sides fail together. The fsync guard in `scripts/fuse_chaos.sh` kills the whole cluster and
 **cannot isolate this one** (the meta put fails too); isolating it for real requires freezing a single partition.
 
@@ -956,27 +985,49 @@ the old cursor never advanced.
 
 ## Schema version stamp (fail-loud)
 
-`schema::SCHEMA_VERSION` = **6**, stored at `[0x04]schema_version` (relative key, i.e.
+`schema::SCHEMA_VERSION` = **7**, stored at `[0x04]schema_version` (relative key, i.e.
 `fs/[0x04]schema_version`). `meta::ensure_schema_version` at mount (the `ensure_root`
 entry) stamps it if missing, checks it if present, and **fails loud and refuses to mount on mismatch**.
-- **5 → 6** (`FileStripe` with `first_lane`/`reach`; inode keys move from kind
-  `0x01` to `0x03`): `autumn-convert fs-v6` (`convert_v6::convert`), run once with every
-  fs client stopped. It pages each hash run `[0x06][h][0x01]`, decodes the frozen
-  schema-5 inode, puts it at the new key, then deletes the old one; the stamp is
-  written last. The key kind says which form a value is in, so a stopped run is
-  simply run again and nothing guesses a format from bytes. Before stamp 6 no
-  schema-6 client mounts, so the old key is the inode: the new key is written over,
-  and the old one is deleted only if it still holds the bytes converted (a
-  compare-and-delete); one that changed meanwhile is converted again on the next
-  page. At stamp 6 (a rerun sweeping for an old-build client that kept running)
-  schema-6 clients may be writing the new key, so it is only created; same bytes =
-  a stopped run's own put, different bytes stop the run for the operator. The run
-  stamps `CONVERTING` (neither build mounts it) before touching anything, and refuses
-  while `[0x04]rbase/` holds an S3 retire's schema-5 inode copy (before stamp 6). Each
-  page restarts at the run's prefix, so a run walks the tombstones of what it already
-  converted: about N²/2048 entries for N inodes in one hash run (not measured at scale). Extents do not move: a striped schema-5 file
-  gets `first_lane` 0. Measured: 604 inodes in 0.1 s on a loopback cluster.
-- Any other stamp (including v4, written by v0.1.0–v0.1.3) is refused.
+- **5 → 7** (0.4.x → 0.5.0: `FileStripe` with `first_lane`/`reach`; inode keys move
+  from kind `0x01` to `0x03`; a striped file's first unit moves beside its inode):
+  `autumn-convert fs-v7` (`convert_v7::convert`), run once with every fs client
+  stopped. Conversions start only from the last release, so 6 (written by
+  unreleased builds only) does not convert. It pages each hash run
+  `[0x06][h][0x01]` and decodes the frozen schema-5 inode; for a striped file it
+  first moves the unit at `[0x03][0][ino][0]` to `key::first_unit_key` (a put, then
+  a plain delete of the lane key once the new key holds the same bytes; how the put
+  treats a copy already there follows the stamp, below), then puts the inode at the
+  new key and deletes the old one;
+  the stamp is written last. The schema-5 inode key is what a rerun finds, so it
+  is deleted after everything else of its file, and nothing guesses a format from
+  bytes. Before stamp 7 no schema-7 client mounts, so the old inode key is the
+  inode: the new key is written over, and the old one is deleted only if it still
+  holds the bytes converted (a compare-and-delete); one that changed meanwhile is
+  converted again on the next page. At stamp 7 (a rerun sweeping for an old-build
+  client that kept running) schema-7 clients may be writing the new keys, so they
+  are only created; same bytes = a stopped run's own put, different bytes stop the
+  run, naming both keys in hex relative to `fs/` (docs/ops.md has the delete). At
+  stamp 7 the inodes of a page are checked before any of their first units moves,
+  so a file whose inode will not convert keeps its first unit on its lane.
+  The lane key's delete is not compared (an expected value is capped at 64 KiB):
+  a schema-5 client writing a first unit during the run can lose that write,
+  which is why every client must be stopped. The run stamps `CONVERTING` (no
+  build mounts it) before touching anything, and refuses while `[0x04]rbase/`
+  holds an S3 retire's schema-5 inode copy (before stamp 7). Each page restarts at
+  the run's prefix, so a run walks the tombstones of what it already converted:
+  about N²/2048 entries for N inodes in one hash run (not measured at scale).
+  `--dry-run` reports the inodes and an upper bound of the first-unit bytes to
+  move (`min(size, unit)` per striped file); moving them is the run's cost, up to
+  one unit per striped file, `MOVES_IN_FLIGHT` (8) at a time per hash run, so up
+  to `--parallel` x 8 units in flight. The old copies stay in the lane
+  partitions' logs until GC. Before stamp 7 a first unit already beside the inode
+  with other bytes (an earlier run's copy of an older write) is overwritten, as
+  the inode is; at stamp 7 the run stops and names both keys. A stripe that does
+  not validate (`StripeLayout::checked`) is named, in the dry run too. Verified
+  by hand with real 0.4.0 clients (docs/ops.md "Upgrading to 0.5.0"): 25 files
+  (3 striped, one of them 3 units), md5 equal after the conversion. Measured (5 → 6 alone,
+  no moves): 604 inodes in 0.1 s on a loopback cluster.
+- Any other stamp (6, and v4, written by v0.1.0–v0.1.3) is refused.
 - A missing stamp means a fresh tree and is stamped. Every current writer (fuse, `autumnfs`,
   autumn-s3, `autumn.Fs`) stamps through `ensure_root`, so an unstamped tree with inodes can
   only come from a pre-v4 tool, which is not supported.

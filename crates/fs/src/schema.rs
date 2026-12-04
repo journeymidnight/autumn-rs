@@ -350,18 +350,20 @@ impl StripeLayout {
     }
 }
 
-/// A file's stripe. The extent at logical offset `off` (a multiple of
-/// `unit_bytes`) lives on lane `(first_lane + off / unit_bytes) % lanes`, key
-/// `[0x03][lane][ino][off]`. Lane partitions are cut at `[0x03][lane]`.
+/// A file's stripe. The first unit (`off` 0) lives beside the inode
+/// (`key::first_unit_key`), in the inode's partition. Every later unit, at a
+/// multiple `off` of `unit_bytes`, lives on lane
+/// `(first_lane + off / unit_bytes) % lanes`, key `[0x03][lane][ino][off]`.
+/// Lane partitions are cut at `[0x03][lane]`.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct FileStripe {
     pub lanes: u8,
     pub unit_bytes: u32,
-    /// The lane of the first unit: `ino % lanes` for a file created since
-    /// schema 6, so files of one unit spread over the lanes as well; 0 for a
-    /// file striped before (its keys were laid out from lane 0).
+    /// The lane unit 0 would have: unit `k` (k >= 1) is on lane
+    /// `(first_lane + k) % lanes`. `ino % lanes` for a file created by this
+    /// build; 0 for one striped by schema 5 (its keys were laid out from lane 0).
     pub first_lane: u8,
-    /// No extent key of the file lies at or past `max(size, reach)`. The keys
+    /// No lane key of the file lies at or past `max(size, reach)`. The keys
     /// are computed, never found by a scan, so this bound is how far a reclaim
     /// deletes and a grow trims: a write that would land a key past it raises
     /// it in the store first (`meta::raise_reach`), and a shrink keeps its old
@@ -391,9 +393,14 @@ impl FileStripe {
         Ok((self.lanes, self.unit_bytes))
     }
 
-    /// The key of the extent at `off` (a multiple of `unit_bytes`).
+    /// The key of the extent at `off` (a multiple of `unit_bytes`): the first
+    /// unit beside the inode, the others on their lanes.
     pub fn key(&self, ino: u64, off: u64) -> Vec<u8> {
-        crate::key::extent_key_striped(ino, off, self.lanes, self.unit_bytes, self.first_lane)
+        if off < self.unit_bytes as u64 {
+            crate::key::first_unit_key(ino)
+        } else {
+            crate::key::extent_key_striped(ino, off, self.lanes, self.unit_bytes, self.first_lane)
+        }
     }
 
     /// Where the unit holding `off` starts.
@@ -580,11 +587,11 @@ pub const ROOT_INO: u64 = 1;
 /// `meta::ensure_schema_version` stamps a fresh filesystem with it and refuses
 /// to mount any other stamp. The layout it names is the one in `key` (metadata
 /// behind a hash byte) with the `InodeMeta` / `DirentValue` encodings here.
-/// Version 5 converts with `autumn-convert fs-v6` (`crate::convert_v6`);
-/// earlier ones are not readable.
+/// Version 5 (0.4.x) converts with `autumn-convert fs-v7` (`crate::convert_v7`);
+/// no other version is readable (6 was only written by unreleased builds).
 ///
 /// BUMP this whenever the key layout / value encoding changes incompatibly.
-pub const SCHEMA_VERSION: u64 = 6;
+pub const SCHEMA_VERSION: u64 = 7;
 
 // File type constants (from libc)
 pub const DT_REG: u8 = 8;

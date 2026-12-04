@@ -113,7 +113,7 @@ pub async fn extents_snapshot(
             return Ok(ext.clone());
         }
     }
-    // A striped inode's extents live under
+    // A striped inode's extents live beside the inode (the first unit) and under
     // `[0x03][lane][ino][off]`, NOT scannable by `[0x03][ino]`, so the map is
     // COMPUTED from size. `stripe` is passed EXPLICITLY by the caller from the
     // AUTHORITATIVE meta — NOT read from `state.inodes` (get_inode returns the
@@ -822,8 +822,9 @@ pub async fn delete_all_extents_with(
     ino: u64,
     lease: autumn_client::WriteLease,
 ) -> Result<()> {
-    // A striped inode's extents live under `[0x03][lane][ino][off]`, which no
-    // scan of `[0x03][ino]` finds: their keys are computed from the stripe, so
+    // A striped inode's extents (the first unit beside the inode, the rest under
+    // `[0x03][lane][ino][off]`) are found by no scan of `[0x03][ino]`: their keys
+    // are computed from the stripe, so
     // the bound must be the furthest any copy names. The cached inode may be
     // stale (another mount wrote the file since), the stored one may lag this
     // session's unpublished writes: take both. Errors propagate: the caller

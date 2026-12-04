@@ -1,13 +1,16 @@
-//! Schema 5 → 6, run once by `autumn-convert fs-v6` with every fs client
-//! stopped (mounts, S3 gateways, `autumn.Fs` users).
+//! Schema 5 (0.4.x) → 7, run once by `autumn-convert fs-v7` with every fs
+//! client stopped (mounts, S3 gateways, `autumn.Fs` users). Schema 6 was only
+//! written by unreleased builds and does not convert.
 //!
 //! An inode moves from `[0x06][h][0x01][ino]` to `[0x06][h][0x03][ino]` and its
-//! stripe becomes a `FileStripe` with `first_lane` 0, which is the lane layout
-//! its extents were written with, so no extent moves. The key kind says which
-//! form a value is in: a run that stops anywhere is run again, and an inode is
-//! put at its new key before its old key is deleted. The run first stamps
-//! `CONVERTING`, which neither build mounts, and stamps 6 last, once no old
-//! key is left.
+//! stripe becomes a `FileStripe` with `first_lane` 0, the lane layout its
+//! extents were written with. A striped file's first unit moves from its lane
+//! key `[0x03][0][ino][0]` to `key::first_unit_key`, beside the inode; its
+//! other units stay. The key kind says which form an inode is in, and per
+//! inode the first unit moves before the inode does, so the schema-5 inode key
+//! the run pages over is the last thing deleted: a run that stops anywhere is
+//! run again. The run first stamps `CONVERTING`, which no build mounts, and
+//! stamps 7 last, once no old key is left.
 
 use anyhow::{anyhow, bail, Context, Result};
 use autumn_client::{ClusterClient, WriteOptions};
@@ -40,7 +43,7 @@ pub struct InodeMetaV5 {
 }
 
 impl InodeMetaV5 {
-    fn into_v6(self) -> InodeMeta {
+    fn into_v7(self) -> InodeMeta {
         InodeMeta {
             mode: self.mode,
             uid: self.uid,
@@ -67,13 +70,16 @@ impl InodeMetaV5 {
     }
 }
 
-/// A schema-5 inode value as schema 6 stores it.
-pub fn convert_value(v5: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_v5(v5: &[u8]) -> Result<InodeMetaV5, String> {
     if v5.is_empty() {
         return Err("empty inode".to_string());
     }
-    let old: InodeMetaV5 = autumn_rpc::partition_rpc::rkyv_decode(v5).map_err(|e| format!("{e:?}"))?;
-    Ok(schema::encode_inode_meta(&old.into_v6()))
+    autumn_rpc::partition_rpc::rkyv_decode(v5).map_err(|e| format!("{e:?}"))
+}
+
+/// A schema-5 inode value as schema 7 stores it.
+pub fn convert_value(v5: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(schema::encode_inode_meta(&decode_v5(v5)?.into_v7()))
 }
 
 /// What a run found.
@@ -83,13 +89,37 @@ pub struct Report {
     pub stamp: Option<u64>,
     /// Inodes converted (or, dry, still to convert).
     pub inodes: u64,
+    /// First units moved beside their inode. Dry: striped files with data, an
+    /// upper bound (a sparse file's first unit may be absent).
+    pub first_units: u64,
+    /// Bytes moved. Dry: the sum of `min(size, unit)` over those files, an
+    /// upper bound (a sparse file may hold less).
+    pub first_unit_bytes: u64,
 }
 
 /// Inodes read per page.
 const PAGE: u32 = 1024;
 
-/// The stamp while a conversion runs: neither build mounts it.
-pub const CONVERTING: u64 = (5 << 32) | 6;
+/// A key as the operator deletes it by hand: hex, relative to `fs/`.
+fn hex(key: &[u8]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn two_inodes(ino: u64) -> anyhow::Error {
+    anyhow!(
+        "inode {ino} has a schema-7 inode (key {}) and a different schema-5 one (key {}), written by an \
+         old-build client after the conversion; one of the two must be deleted by hand",
+        hex(&key::inode_key(ino)),
+        hex(&key::inode_key_v5(ino))
+    )
+}
+
+/// First units moved at once in one hash run; each holds up to a unit (8 MiB)
+/// twice while it moves, so a run holds up to `--parallel` x 8 x 16 MiB.
+const MOVES_IN_FLIGHT: usize = 8;
+
+/// The stamp while a conversion runs: no build mounts it.
+pub const CONVERTING: u64 = (5 << 32) | 7;
 
 async fn stamp_version(client: &ClusterClient, v: u64) -> Result<()> {
     client
@@ -113,12 +143,13 @@ pub async fn convert(client: &ClusterClient, parallel: usize, dry_run: bool) -> 
         Some(5) | Some(CONVERTING) => {}
         Some(s) if s == schema::SCHEMA_VERSION => {}
         None => bail!("no schema_version: not an fs tree, or one never mounted"),
+        Some(6) => bail!("schema version 6 was written only by unreleased builds and does not convert"),
         Some(s) => bail!("schema version {s}: only 5 converts to {}", schema::SCHEMA_VERSION),
     }
     // An S3 retire in progress keeps a schema-5 copy of an inode under
     // `[0x04]rbase/`, which its recovery decodes; it is not converted.
     let rbase = key::super_key(b"rbase/");
-    // At stamp 6 its records are schema-6 bytes, written by the new build.
+    // At stamp 7 its records are schema-7 bytes, written by the new build.
     let left = client.range(&rbase, &rbase, 1).await.map_err(|e| anyhow!("range rbase/: {e}"))?;
     if stamp != Some(schema::SCHEMA_VERSION) && !left.entries.is_empty() {
         bail!(
@@ -131,34 +162,76 @@ pub async fn convert(client: &ClusterClient, parallel: usize, dry_run: bool) -> 
     if !dry_run && stamp == Some(5) {
         stamp_version(client, CONVERTING).await?;
     }
-    let counts: Vec<Result<u64>> = stream::iter(0..=255u8)
+    let runs: Vec<Result<Report>> = stream::iter(0..=255u8)
         .map(|h| convert_run(client, h, dry_run, stamp != Some(schema::SCHEMA_VERSION)))
         .buffer_unordered(parallel.max(1))
         .collect()
         .await;
-    let mut inodes = 0;
-    for c in counts {
-        inodes += c?;
+    let mut report = Report { stamp, ..Report::default() };
+    for r in runs {
+        let r = r?;
+        report.inodes += r.inodes;
+        report.first_units += r.first_units;
+        report.first_unit_bytes += r.first_unit_bytes;
     }
     if !dry_run && stamp != Some(schema::SCHEMA_VERSION) {
         stamp_version(client, schema::SCHEMA_VERSION).await?;
     }
-    Ok(Report { stamp, inodes })
+    Ok(report)
+}
+
+/// Move a schema-5 striped file's first unit from its lane key to its place
+/// beside the inode; the bytes moved, `None` when the lane key holds nothing.
+/// The lane key is deleted only once the new key holds the same bytes, so a
+/// run stopped between the two is finished by the next one. The plain delete
+/// relies on the clients being stopped: a compare-and-delete cannot carry a
+/// unit-sized expected value. `old_is_current` as in `convert_run`: before
+/// stamp 7 the lane key is the data and overwrites the new key.
+async fn move_first_unit(client: &ClusterClient, ino: u64, s: &StripeLayout, old_is_current: bool) -> Result<Option<u64>> {
+    let old_key = key::extent_key_striped(ino, 0, s.lanes, s.unit_bytes, 0);
+    let new_key = key::first_unit_key(ino);
+    let Some(old) = client.get(&old_key).await.map_err(|e| anyhow!("read inode {ino}'s first unit: {e}"))? else {
+        return Ok(None);
+    };
+    let old = Bytes::from(old);
+    if old_is_current {
+        client.put(&new_key, old.clone(), WriteOptions::default()).await.map_err(|e| anyhow!("move inode {ino}'s first unit: {e}"))?;
+    } else {
+        match client.compare_put(&new_key, None, Some(old.clone()), WriteOptions::default()).await {
+            Ok(true) => {}
+            Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => {
+                match client.get(&new_key).await.map_err(|e| anyhow!("read inode {ino}'s moved first unit: {e}"))? {
+                    Some(now) if now.as_slice() == old.as_ref() => {}
+                    None => bail!("inode {ino}: the copy of its first unit has an unknown outcome; run again"),
+                    Some(_) => bail!(
+                        "inode {ino}: its first unit differs at its schema-5 lane key {} and beside the inode at \
+                         {}: a schema-5 client wrote after the conversion; keep the current one, delete the \
+                         other by hand",
+                        hex(&old_key),
+                        hex(&new_key)
+                    ),
+                }
+            }
+            Err(e) => bail!("move inode {ino}'s first unit: {e}"),
+        }
+    }
+    client.delete(&old_key, WriteOptions::default()).await.map_err(|e| anyhow!("delete inode {ino}'s old first unit: {e}"))?;
+    Ok(Some(old.len() as u64))
 }
 
 /// One hash run `[0x06][h][0x01]`. Converting deletes what it read, so each
 /// page starts from the run's first key until none is left; a key not deleted
 /// (it changed, or the delete's outcome is unknown) is converted again.
 ///
-/// `old_is_current`: before stamp 6 no schema-6 client mounts, so the old key
+/// `old_is_current`: before stamp 7 no schema-7 client mounts, so the old key
 /// is the inode and a new key that differs is an earlier conversion of an older
-/// read: it is overwritten. At stamp 6 schema-6 clients may be writing the new
+/// read: it is overwritten. At stamp 7 schema-7 clients may be writing the new
 /// key, so it is only created; one that differs stops the run.
-async fn convert_run(client: &ClusterClient, h: u8, dry_run: bool, old_is_current: bool) -> Result<u64> {
+async fn convert_run(client: &ClusterClient, h: u8, dry_run: bool, old_is_current: bool) -> Result<Report> {
     let mut prefix = key::meta_hash_boundary(h);
     prefix.push(0x01);
     let mut start = prefix.clone();
-    let mut n = 0;
+    let mut n = Report::default();
     loop {
         let page = client.range(&prefix, &start, PAGE).await.map_err(|e| anyhow!("range hash {h}: {e}"))?;
         let mut olds = Vec::new();
@@ -174,19 +247,51 @@ async fn convert_run(client: &ClusterClient, h: u8, dry_run: bool, old_is_curren
         let keys: Vec<&[u8]> = olds.iter().map(|(_, k)| k.as_slice()).collect();
         let mut news: Vec<(Vec<u8>, Bytes)> = Vec::with_capacity(olds.len());
         let mut read: Vec<Vec<u8>> = Vec::with_capacity(olds.len());
+        let mut striped: Vec<(u64, StripeLayout)> = Vec::new();
         for ((ino, _), v) in olds.iter().zip(client.get_many(&keys).await) {
             let v = v.map_err(|e| anyhow!("read inode {ino}: {e}"))?.with_context(|| format!("inode {ino} vanished"))?;
-            let v6 = convert_value(&v).map_err(|e| anyhow!("inode {ino}: {e}"))?;
-            news.push((key::inode_key(*ino), Bytes::from(v6)));
+            let old = decode_v5(&v).map_err(|e| anyhow!("inode {ino}: {e}"))?;
+            if let Some(s) = &old.stripe {
+                s.checked().map_err(|e| anyhow!("inode {ino} (key {}): {e}", hex(&key::inode_key_v5(*ino))))?;
+                if dry_run && old.size > 0 {
+                    n.first_units += 1;
+                    n.first_unit_bytes += old.size.min(s.unit_bytes as u64);
+                }
+                striped.push((*ino, s.clone()));
+            }
+            news.push((key::inode_key(*ino), Bytes::from(schema::encode_inode_meta(&old.into_v7()))));
             read.push(v);
         }
-        n += olds.len() as u64;
+        n.inodes += olds.len() as u64;
         if dry_run {
             match (page.has_more, page.entries.last()) {
                 (true, Some(last)) => start = crate::dir::name_successor(&last.key),
                 _ => return Ok(n),
             }
             continue;
+        }
+        // At stamp 7 an inode that will not convert (a different schema-7 one
+        // exists) stops the run before its first unit moves.
+        if !old_is_current {
+            let new_keys: Vec<&[u8]> = news.iter().map(|(k, _)| k.as_slice()).collect();
+            for ((now, (_, v)), (ino, _)) in client.get_many(&new_keys).await.into_iter().zip(&news).zip(&olds) {
+                match now.map_err(|e| anyhow!("read inode {ino}: {e}"))? {
+                    Some(now) if now.as_slice() != v.as_ref() => return Err(two_inodes(*ino)),
+                    _ => {}
+                }
+            }
+        }
+        // First units before the inodes: the schema-5 inode key is what a
+        // rerun finds, so it must outlive the move.
+        let moved: Vec<Result<Option<u64>>> = stream::iter(striped.iter().map(|(ino, s)| move_first_unit(client, *ino, s, old_is_current)))
+            .buffer_unordered(MOVES_IN_FLIGHT)
+            .collect()
+            .await;
+        for m in moved {
+            if let Some(bytes) = m? {
+                n.first_units += 1;
+                n.first_unit_bytes += bytes;
+            }
         }
         if old_is_current {
             let items: Vec<(&[u8], Bytes)> = news.iter().map(|(k, v)| (k.as_slice(), v.clone())).collect();
@@ -205,11 +310,8 @@ async fn convert_run(client: &ClusterClient, h: u8, dry_run: bool, old_is_curren
                     Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => {
                         match client.get(k).await.map_err(|e| anyhow!("read inode {ino}: {e}"))? {
                             Some(now) if now.as_slice() == v.as_ref() => {}
-                            None => bail!("inode {ino}: the put of its schema-6 key has an unknown outcome; run again"),
-                            Some(_) => bail!(
-                                "inode {ino} has a schema-6 inode and a different schema-5 one, written by an \
-                                 old-build client after the conversion; one of the two must be deleted by hand"
-                            ),
+                            None => bail!("inode {ino}: the put of its schema-7 key has an unknown outcome; run again"),
+                            Some(_) => return Err(two_inodes(*ino)),
                         }
                     }
                     Err(e) => bail!("put inode {ino}: {e}"),
@@ -266,10 +368,12 @@ mod tests {
         assert_eq!(new.symlink_target.as_deref(), Some(&b"t"[..]));
         let s = new.stripe.unwrap();
         assert_eq!((s.lanes, s.unit_bytes, s.first_lane, s.reach), (6, 8 << 20, 0, 0));
-        // Its extents keep the keys they were written under.
-        for k in 0..12u64 {
+        // Its units after the first keep the keys they were written under; the
+        // first moves beside the inode.
+        assert_eq!(s.key(42, 0), key::first_unit_key(42));
+        for k in 1..12u64 {
             let off = k * (8 << 20);
-            assert_eq!(s.key(42, off)[1], (k % 6) as u8);
+            assert_eq!(s.key(42, off), key::extent_key_striped(42, off, 6, 8 << 20, 0));
         }
         let plain = autumn_rpc::partition_rpc::rkyv_encode(&v5(None)).to_vec();
         assert!(schema::decode_inode_meta(&convert_value(&plain).unwrap()).unwrap().stripe.is_none());

@@ -575,13 +575,15 @@ subcommand is deleted later (docs/ops.md, "Persisted formats and conversions").
 The binary is the CLI and the cluster plumbing; each conversion lives beside the
 format it produces and holds the old form itself:
 `autumn_partition_server::checkpoint_convert`, `autumn_manager::disk_convert`,
-`autumn_fs::convert_v6`.
+`autumn_fs::convert_v7`.
 
-- `fs-v6 --manager … [--credential-file F] [--dry-run] [--parallel N]`
-  (0.4.x → 0.5.0): the `fs` tree from schema 5 to 6
-  (`autumn_fs::convert_v6`; crates/fs/CLAUDE.md "Schema version stamp"), every
-  fs client stopped, the cluster up. Inode keys move to a new kind byte, so a
-  stopped run is run again; the stamp goes last. Test:
+- `fs-v7 --manager … [--credential-file F] [--dry-run] [--parallel N]`
+  (0.4.x → 0.5.0): the `fs` tree from schema 5 to 7
+  (`autumn_fs::convert_v7`; crates/fs/CLAUDE.md "Schema version stamp"), every
+  fs client stopped, the cluster up. Inode keys move to a new kind byte and each
+  striped file's first unit moves beside its inode, the inode last, so a stopped
+  run is run again; the stamp goes last. Only 5 converts: 6 was never released.
+  Test:
   `crates/manager/tests/system_fs_striped.rs`
   (`a_schema_5_tree_converts_and_an_interrupted_run_finishes`).
 
