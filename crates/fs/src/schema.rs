@@ -479,11 +479,61 @@ pub(crate) fn striped_extent_count(size: u64, unit: u32) -> Result<u64, String> 
 }
 
 /// Directory entry stored in KV at key `key::dirent_key` (`[0x06][meta_hash(parent)][0x02][parent BE][name]`).
-#[derive(Archive, Serialize, Deserialize, Clone, Debug)]
+#[derive(Archive, Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirentValue {
     pub child_inode: u64,
     /// File type constant: DT_REG=8, DT_DIR=4, DT_LNK=10.
     pub file_type: u8,
+}
+
+/// A delegated directory's batch, written before any of its keys at
+/// `key::intent_key(dir, batch)` and deleted after its last: what the batch
+/// changes, as net effects, so a settler can finish or undo it without
+/// knowing how far it got (`settle.rs`).
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct IntentRecord {
+    /// Every name the batch touches.
+    pub names: Vec<IntentName>,
+    /// Inodes the batch creates.
+    pub new_inodes: Vec<IntentInode>,
+    /// Existing inodes whose link count the batch changes, the directory's
+    /// own (its subdirectories) included.
+    pub links: Vec<IntentLink>,
+}
+
+/// One name of the directory: what it held before the batch and after it
+/// (`None` = absent).
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IntentName {
+    pub name: Vec<u8>,
+    pub before: Option<DirentValue>,
+    pub after: Option<DirentValue>,
+}
+
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IntentInode {
+    pub ino: u64,
+    pub is_dir: bool,
+}
+
+/// An inode's link count and ctime before the batch; the batch moves the
+/// count by what its names come to (the settler counts them, so a name it
+/// undoes is not counted). Every change of a count writes a new ctime, so
+/// the pair tells a count not yet moved from one moved and moved back.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IntentLink {
+    pub ino: u64,
+    pub nlink_before: u32,
+    pub ctime_secs_before: i64,
+    pub ctime_nsecs_before: u32,
+}
+
+pub fn encode_intent(r: &IntentRecord) -> Vec<u8> {
+    autumn_rpc::partition_rpc::rkyv_encode(r).to_vec()
+}
+
+pub fn decode_intent(bytes: &[u8]) -> Result<IntentRecord, String> {
+    autumn_rpc::partition_rpc::rkyv_decode(bytes).map_err(|e| format!("intent record: {e:?}"))
 }
 
 /// Maximum extent (variable-length data block) size: 8 MiB.

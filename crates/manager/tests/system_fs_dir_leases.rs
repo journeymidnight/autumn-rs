@@ -153,10 +153,11 @@ fn an_idle_directory_lease_is_given_back() {
     });
 }
 
-/// Intent records left in a directory (a delegation's unfinished batch)
-/// keep every change of it off until they are settled.
+/// An intent record that does not decode keeps every change of its
+/// directory off (nothing guesses what a batch did), and a refused create or
+/// link leaves nothing behind.
 #[test]
-fn intent_records_keep_a_directory_from_changing() {
+fn an_unreadable_intent_record_keeps_a_directory_from_changing() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (mgr, _dirs) = boot(255, 25501).await;
         let mut a = mount(&mgr).await;
@@ -164,9 +165,10 @@ fn intent_records_keep_a_directory_from_changing() {
         let mut k = key::intent_prefix(d);
         k.extend_from_slice(&1u64.to_be_bytes());
         a.client.put(&k, b"batch", WriteOptions::default()).await.expect("intent record");
+        autumn_fs::dir_lease::give_back_all(&a).await;
         let mut b = mount(&mgr).await;
-        let e = dir::create(&mut b, d, OsStr::new("f"), 0o644).await.expect_err("a create beside an intent record");
-        assert!(e.to_string().contains("intent records"), "{e:#}");
+        let e = dir::create(&mut b, d, OsStr::new("f"), 0o644).await.expect_err("a create beside an unreadable intent record");
+        assert!(format!("{e:#}").contains("intent record"), "{e:#}");
         let refused = b.next_inode - 1;
         assert!(b.kv_get_opt(&key::inode_key(refused)).await.unwrap().is_none(), "the refused create left inode {refused}");
         // A link into it is refused with its count unchanged.

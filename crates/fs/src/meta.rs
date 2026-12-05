@@ -37,7 +37,45 @@ pub fn now_ts() -> (i64, u32) {
     let d = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    (d.as_secs() as i64, d.subsec_nanos())
+    let skew = NOW_TS_TEST_SKEW_SECS.load(std::sync::atomic::Ordering::Relaxed);
+    (d.as_secs() as i64 + skew, d.subsec_nanos())
+}
+
+/// Test only: seconds added to `now_ts`, a client whose clock is off.
+#[doc(hidden)]
+pub static NOW_TS_TEST_SKEW_SECS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The ctime of a change of `m`'s link count: now, but after the stored
+/// one, so every count change shows a new ctime even from a client whose
+/// clock is behind (the settler of intent records relies on it).
+pub fn link_ctime(m: &InodeMeta) -> (i64, u32) {
+    link_ctime_at(m, now_ts())
+}
+
+/// Behind the stored ctime, the clock's own nanoseconds (under 1 ms) are
+/// added past it: two clients behind it must not write the same bytes, or
+/// `change_links` settling an unknown outcome would take the other's write
+/// for its own.
+fn link_ctime_at(m: &InodeMeta, now: (i64, u32)) -> (i64, u32) {
+    let after = ctime_after(m);
+    if now > after {
+        return now;
+    }
+    let ns = after.1 as u64 + (now.1 % 1_000_000) as u64;
+    (after.0 + (ns / 1_000_000_000) as i64, (ns % 1_000_000_000) as u32)
+}
+
+/// The smallest ctime after `m`'s: what a count change writes when it must
+/// be reproducible (a retire's count, recomputed by its recovery).
+pub fn ctime_after(m: &InodeMeta) -> (i64, u32) {
+    link_ctime_after((m.ctime_secs, m.ctime_nsecs))
+}
+
+pub(crate) fn link_ctime_after((secs, nsecs): (i64, u32)) -> (i64, u32) {
+    match nsecs {
+        n if n >= 999_999_999 => (secs + 1, 0),
+        n => (secs, n + 1),
+    }
 }
 
 /// The content generation of a newly created file.
@@ -637,7 +675,7 @@ pub async fn change_links(state: &mut FsState, ino: u64, delta: i32) -> Result<I
             return Err(anyhow!("ENOENT: inode {ino} has no link left"));
         }
         m.nlink = u32::try_from((m.nlink as i64 + delta as i64).max(0)).map_err(|_| anyhow!("EMLINK"))?;
-        let (s, ns) = now_ts();
+        let (s, ns) = link_ctime(&m);
         m.ctime_secs = s;
         m.ctime_nsecs = ns;
         let value = schema::encode_inode_meta(&m);
@@ -743,5 +781,23 @@ pub async fn take_inodes(client: &autumn_client::ClusterClient, count: u64) -> R
             Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => continue,
             Err(e) => return Err(anyhow!("take {count} inode numbers: {e}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod link_ctime_tests {
+    use super::*;
+
+    /// Always after the stored ctime; behind it, two clients at different
+    /// instants write different values.
+    #[test]
+    fn a_clock_behind_still_moves_ctime_and_does_not_collide() {
+        let mut m = new_file_meta(0o644, 0, 0);
+        (m.ctime_secs, m.ctime_nsecs) = (1000, 999_999_999);
+        let a = link_ctime_at(&m, (900, 123_456_789));
+        let b = link_ctime_at(&m, (900, 123_456_790));
+        assert!(a > (1000, 999_999_999) && b > (1000, 999_999_999));
+        assert_ne!(a, b);
+        assert_eq!(link_ctime_at(&m, (2000, 5)), (2000, 5));
     }
 }

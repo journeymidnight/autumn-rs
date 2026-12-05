@@ -78,6 +78,13 @@ pub fn intent_prefix(dir: u64) -> Vec<u8> {
     k
 }
 
+/// Directory `dir`'s intent record of batch `batch`; batches sort in order.
+pub fn intent_key(dir: u64, batch: u64) -> Vec<u8> {
+    let mut k = intent_prefix(dir);
+    k.extend_from_slice(&batch.to_be_bytes());
+    k
+}
+
 /// The first unit of a striped file, `[0x06][h(ino)][0x03][ino BE][0x01]`:
 /// the inode key plus one byte, so it sorts right after its inode and a split
 /// separates the two only when cut exactly between them. The file's other

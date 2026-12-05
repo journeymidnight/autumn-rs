@@ -42,41 +42,68 @@ pub async fn mutate(state: &mut FsState, dir: u64) -> Result<InoLease> {
         return Ok(l);
     }
     let want = Want { with_value: true, pending_suffix: vec![key::INTENT_SUFFIX], ..Want::new(ino_lease::name(dir), MODE_DIR_MUTATE) };
-    let version = match ask(state, dir, want).await? {
-        Asked::Granted(v) => v,
-        Asked::Gone => return Err(anyhow!("ENOENT: directory {dir}")),
-        Asked::Settle(p) if p.keys.is_empty() => {
-            // The range is split across partitions: held without the
-            // partition's read, then read whole here. The grant waited for
-            // every word given on an older version to be taken back, so
-            // nothing an earlier holder sent can land after this read.
-            let want = Want { with_value: true, ..Want::new(ino_lease::name(dir), MODE_DIR_MUTATE) };
-            let Asked::Granted(v) = ask(state, dir, want).await? else {
-                return Err(anyhow!("ENOENT: directory {dir}"));
-            };
-            // Held at the partition but not here yet: given back on any
-            // error, or it holds removals off until it lapses.
-            match has_intents(state, dir).await {
-                Ok(false) => v,
-                Ok(true) => {
-                    give_back(state, dir).await;
-                    return Err(unsettled(dir));
+    // Twice: once more after settling what the first answer found.
+    for settled in [false, true] {
+        let version = match ask(state, dir, want.clone()).await? {
+            Asked::Granted(v) => v,
+            Asked::Gone => return Err(anyhow!("ENOENT: directory {dir}")),
+            Asked::Settle(p) if p.keys.is_empty() && p.partial => match held_after_split_read(state, dir).await? {
+                Some(v) => v,
+                None if !settled => {
+                    settle(state, dir).await?;
+                    continue;
                 }
-                Err(e) => {
-                    give_back(state, dir).await;
-                    return Err(e);
-                }
+                None => return Err(unsettled(dir)),
+            },
+            Asked::Settle(_) if !settled => {
+                settle(state, dir).await?;
+                continue;
             }
-        }
-        Asked::Settle(_) => return Err(unsettled(dir)),
+            Asked::Settle(_) => return Err(unsettled(dir)),
+        };
+        state.held_leases.borrow_mut().insert(
+            dir,
+            FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_MUTATE, lease_epoch: version, revoked: false },
+        );
+        state.dir_leases.borrow_mut().insert(dir, Instant::now());
+        return Ok(InoLease { ino: dir, lease_epoch: version });
+    }
+    unreachable!("the second pass returns")
+}
+
+/// The range is split across partitions: `dir`'s DIR_MUTATE held without
+/// the partition's read, then the records read whole here. The grant waited
+/// for every word given on an older version to be taken back, so nothing an
+/// earlier holder sent can land after this read. `None` (given back): there
+/// are records to settle.
+async fn held_after_split_read(state: &mut FsState, dir: u64) -> Result<Option<u64>> {
+    let want = Want { with_value: true, ..Want::new(ino_lease::name(dir), MODE_DIR_MUTATE) };
+    let Asked::Granted(v) = ask(state, dir, want).await? else {
+        return Err(anyhow!("ENOENT: directory {dir}"));
     };
-    let lease = InoLease { ino: dir, lease_epoch: version };
-    state.held_leases.borrow_mut().insert(
-        dir,
-        FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_MUTATE, lease_epoch: version, revoked: false },
-    );
-    state.dir_leases.borrow_mut().insert(dir, Instant::now());
-    Ok(lease)
+    // Held at the partition but not here yet: given back on any error, or
+    // it holds removals off until it lapses.
+    match has_intents(state, dir).await {
+        Ok(false) => Ok(Some(v)),
+        Ok(true) => {
+            give_back(state, dir).await;
+            Ok(None)
+        }
+        Err(e) => {
+            give_back(state, dir).await;
+            Err(e)
+        }
+    }
+}
+
+/// Settles `dir`'s intent records under its EXCLUSIVE (taken and given back
+/// here; `exclusive` settles what it finds).
+async fn settle(state: &mut FsState, dir: u64) -> Result<()> {
+    if exclusive(state, dir).await?.is_none() {
+        return Err(anyhow!("ENOENT: directory {dir}"));
+    }
+    give_back(state, dir).await;
+    Ok(())
 }
 
 fn unsettled(dir: u64) -> anyhow::Error {
@@ -132,9 +159,10 @@ async fn ask(state: &FsState, dir: u64, want: Want) -> Result<Asked> {
     }
 }
 
-/// `dir`'s EXCLUSIVE, to remove the directory: waits out other clients
-/// changing it within the RPC timeout (EBUSY). `None` when `dir` is gone.
-/// Release it with `give_back`.
+/// `dir`'s EXCLUSIVE, to remove the directory or settle it: waits out other
+/// clients changing it within the RPC timeout (EBUSY). Intent records it
+/// finds are settled under it before it is returned. `None` when `dir` is
+/// gone. Release it with `give_back`.
 pub async fn exclusive(state: &mut FsState, dir: u64) -> Result<Option<InoLease>> {
     let want = Want { with_value: true, pending_suffix: vec![key::INTENT_SUFFIX], ..Want::new(ino_lease::name(dir), MODE_EXCLUSIVE) };
     let deadline = Instant::now() + budget(state);
@@ -145,21 +173,18 @@ pub async fn exclusive(state: &mut FsState, dir: u64) -> Result<Option<InoLease>
             Grant::Granted { version, pending, .. } => {
                 // Its own DIR_MUTATE went with the grant.
                 forget(state, dir);
-                let left = match pending.keys.is_empty() && pending.partial {
-                    true => has_intents(state, dir).await,
-                    false => Ok(!pending.keys.is_empty()),
-                };
-                match left {
-                    Ok(false) => return Ok(Some(InoLease { ino: dir, lease_epoch: version })),
-                    Ok(true) => {
-                        give_back(state, dir).await;
-                        return Err(unsettled(dir));
-                    }
+                let x = InoLease { ino: dir, lease_epoch: version };
+                if pending.keys.is_empty() && !pending.partial {
+                    return Ok(Some(x));
+                }
+                // Given back on any error: nothing renews it.
+                return match crate::settle::settle_dir(state, dir, x).await {
+                    Ok(()) => Ok(Some(x)),
                     Err(e) => {
                         give_back(state, dir).await;
-                        return Err(e);
+                        Err(e)
                     }
-                }
+                };
             }
             Grant::NotFound => return Ok(None),
             Grant::Conflict(m) | Grant::Unavailable(m) if Instant::now() < deadline => {

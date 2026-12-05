@@ -25,6 +25,7 @@ pub mod publish;
 pub mod read;
 pub mod schema;
 pub mod segment;
+pub mod settle;
 pub mod state;
 pub mod write;
 

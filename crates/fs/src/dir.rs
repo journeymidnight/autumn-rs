@@ -507,7 +507,14 @@ async fn cas_dir_once(
         None => state.kv_get_opt(&k).await?.ok_or_else(|| anyhow!("ENOENT: directory {dir}"))?,
     };
     let mut meta = schema::decode_inode_meta(&old).map_err(|e| anyhow!("inode {dir}: {e}"))?;
+    let (nlink, stored) = (meta.nlink, (meta.ctime_secs, meta.ctime_nsecs));
     change(&mut meta);
+    // Never below the stored ctime; a count change after it, whatever the
+    // clock.
+    let floor = if meta.nlink != nlink { crate::meta::link_ctime_after(stored) } else { stored };
+    if (meta.ctime_secs, meta.ctime_nsecs) < floor {
+        (meta.ctime_secs, meta.ctime_nsecs) = floor;
+    }
     let new = schema::encode_inode_meta(&meta);
     if new == old && !guessed {
         return Ok(true);
@@ -816,7 +823,7 @@ async fn empty_dir_test_hold() {
     }
 }
 
-async fn is_empty_dir(state: &mut FsState, dir: u64) -> Result<bool> {
+pub(crate) async fn is_empty_dir(state: &mut FsState, dir: u64) -> Result<bool> {
     let prefix = key::dirent_prefix(dir);
     Ok(state.kv_range_keys(&prefix, &prefix, 1).await?.is_empty())
 }

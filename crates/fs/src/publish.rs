@@ -562,7 +562,10 @@ async fn drop_name_of(state: &mut FsState, ino: u64, lease: InoLease) -> Result<
             // Its count reaches 0 before its tombstone: a link racing in
             // after that is refused (`meta::change_links`), not given a name
             // over data about to go.
-            m.nlink = 0;
+            if m.nlink != 0 {
+                m.nlink = 0;
+                (m.ctime_secs, m.ctime_nsecs) = crate::meta::ctime_after(&m);
+            }
             let after = schema::encode_inode_meta(&m);
             if after != before
                 && !state
@@ -580,6 +583,8 @@ async fn drop_name_of(state: &mut FsState, ino: u64, lease: InoLease) -> Result<
         state.kv_put_fenced(&key::retire_base_key(lease.ino, ino), &before, lease).await?;
         wrote_base = true;
         m.nlink -= 1;
+        // Reproducible from `before`: `finish_drop` recomputes these bytes.
+        (m.ctime_secs, m.ctime_nsecs) = crate::meta::ctime_after(&m);
         let counted = state
             .client
             .compare_put(&k, Some(&before), Some(schema::encode_inode_meta(&m).into()), WriteOptions::fenced(lease))
@@ -607,6 +612,7 @@ async fn finish_drop(state: &mut FsState, ino: u64, before: &[u8], lease: InoLea
     let k = key::inode_key(ino);
     let mut m = schema::decode_inode_meta(before).map_err(|e| anyhow!("retire base of {ino}: {e}"))?;
     m.nlink = m.nlink.saturating_sub(1);
+    (m.ctime_secs, m.ctime_nsecs) = crate::meta::ctime_after(&m);
     let after = schema::encode_inode_meta(&m);
     for _ in 0..16 {
         let Some(cur) = state.kv_get_opt(&k).await? else { return Ok(false) };

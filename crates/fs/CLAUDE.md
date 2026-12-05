@@ -34,6 +34,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery |
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
 | `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease` |
+| `settle.rs` | settling a directory's intent records (a delegation's batch cut off) under its EXCLUSIVE |
 | `dir_lease.rs` | directory leases: DIR_MUTATE for every name change (cached, renewed, given back idle), EXCLUSIVE to remove a directory, writes under them asked again once when refused |
 | `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction) |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
@@ -726,10 +727,12 @@ compare-and-set of the whole inode, anonymous.
   conflict (another client's EXCLUSIVE: a removal, a settlement) is waited out
   within the RPC timeout, then EBUSY; a recall waits on the partition.
   Pending intent records (`key::intent_prefix`, beside the directory's inode)
-  refuse the change with EIO until they are settled; a range a split cut is
-  held without the partition's read and read here across partitions (the
-  grant waited for older words to be taken back, so nothing an earlier holder
-  sent lands after the read).
+  are settled first: the session takes the directory's EXCLUSIVE (which
+  settles what it finds, `settle.rs`), gives it back and asks again; a record
+  that does not decode refuses the change. A range a split cut is held
+  without the partition's read and read here across partitions (the grant
+  waited for older words to be taken back, so nothing an earlier holder sent
+  lands after the read); records found that way are settled the same way.
 - **Removing a directory** (rmdir, rename over an empty one): a directory
   with a name in it is refused ENOTEMPTY at once, without a lease (that answer
   is final). Otherwise its EXCLUSIVE is held from before the check that it is
@@ -766,6 +769,111 @@ compare-and-set of the whole inode, anonymous.
   property (a create's and a link's lease before the write and their undo on
   `NotWritten`, a rename's leases before the old name goes and its old name
   put back), only with both removed.
+
+## Intent records and their settlement (`settle.rs`)
+
+A delegated directory's batch (step 3 of the delegation design) writes, before
+any of its keys, `schema::IntentRecord` at `key::intent_key(dir, batch)`
+(`[0x06][h(dir)][0x03][dir BE][0x02][batch BE]`, beside the directory's inode)
+and deletes it after its last: the names it touches with their values before
+and after (net effect), the inodes it creates, and the link counts it moves
+(every existing inode a name of it holds before or after, the directory's own
+included) with their count and ctime before. A batch's names that write go
+before those that remove, or in one atomic request: the settler takes a
+group with any name at its new value as committed and finishes it.
+A record left behind (the holder crashed or was deposed) is settled before the
+directory is changed again, under its EXCLUSIVE (`dir_lease::exclusive` settles
+what its grant carries; DIR_MUTATE told to settle first goes through it), each
+write under that lease, records in batch order. A batch raises the count of
+an existing inode it links into the directory before writing the name (as
+`dir::link` does), writes its names, then lowers counts. A move is several
+names holding one inode, so names are settled in groups (names sharing an
+inode before or after, `settle::groups`), each group all or nothing:
+
+- a group with a name already at the batch's value was committed: its other
+  names still at their value before are written (writes before removals, so
+  a moved inode always has a name; their inodes and raised counts are
+  there); a name another client changed is left;
+- a group with none goes forward only when every name is still as before,
+  every inode it names exists and is not tombstoned (a settler deposed after
+  writing one may leave it until the sweep), every subdirectory it removes
+  is empty, and
+  every count it raises is unmoved (below; all checked, then raised, before
+  the names); otherwise nothing of it is written and nothing needs undoing. A
+  subdirectory one of the group's names holds after is moved, not removed. A
+  removed one is checked without a lease first (one being filled is kept at
+  once and holds nothing up), then under its own EXCLUSIVE (which settles its
+  records), held until its name and inode are gone. In a committed group a
+  removed subdirectory's inode is deleted when empty, else left (its name is
+  gone; a leak). A write refused under EXCLUSIVE keeps the record;
+- an inode the batch created that no name holds is reclaimed under the
+  settler's EXCLUSIVE (a file's tombstone written under it, a directory's
+  inode deleted under it while held empty under its own EXCLUSIVE), so a
+  settler deposed meanwhile, whose successor may have named it, removes
+  nothing. New subdirectories are taken one after another: each waits out
+  its deposed delegation's grace, so a record with many of them can outlast
+  the settler's EXCLUSIVE (its writes are then refused and the next
+  settlement goes on);
+- every count the record lists moves by what the names came to, only while
+  it is unmoved: its count and ctime both as before the batch. Every change
+  of a link count writes a ctime after the stored one (`meta::link_ctime`:
+  now, or, with the clock behind, past the stored one by the clock's own
+  nanoseconds under 1 ms, so two clients behind it do not write the same
+  bytes, which `change_links` would take for its own landing when settling
+  an unknown outcome; `change_links` and the settler use it, `cas_dir_once`
+  the stored one plus a nanosecond when a directory's count moves; the S3
+  retire uses `ctime_after` alone, so its recovery recomputes the same
+  bytes), and no inode write lowers the stored ctime (`put_inode`, the
+  flush, `cas_dir_once`). So a count the batch or a settler already moved,
+  or another client moved (a link from another directory), is left. nlink
+  alone was fooled by a count lowered by the batch and raised back by another
+  client's link, lowered again below the names; ctime from the clock alone
+  by the same link from a client whose clock was behind, with a writer's
+  flush putting back the ctime it had read. Left, a count may leak (high),
+  never fall below the names. A count at zero with zero to reach is
+  reclaimed (a batch stopped between the count and its tombstone);
+- then the record is deleted.
+
+Why groups: decided name by name, a rename of a subdirectory within the
+directory read as its removal (its inode deleted under the new name), a move
+over a directory filled since kept the target and still removed the source
+(the moved directory without a name), and a rename tied to a create whose
+inode never landed counted its names after writing them. All reproduced.
+
+The rules read only what is stored, so settling twice does nothing new (a
+settler that stopped before deleting a record, or one whose EXCLUSIVE was
+taken away: its writes are refused). Settlement needs no DIR_MUTATE holder:
+records are written only by a delegation, which excludes them, and after it
+a DIR_MUTATE that finds records is given back. Not settled: the directory's
+mtime, and the data units a new file wrote before its inode (a batch writes
+the inode after them, so an inode that never landed leaves them; step 3
+decides how they are found).
+Tests: `crates/manager/tests/system_fs_settle.rs` (creates finished, dropped,
+and a name another client took left with the batch's inode reclaimed; unlinks
+cut before and after their name finished once, a second settlement moving
+nothing for a file with two names; a mkdir finished with the parent counted
+once; rmdir settling before its emptiness check; a count another client
+moved since left; a count lowered by the batch and raised back by another
+client not lowered again, also by a client whose clock is behind followed by
+a stale flush (`meta::NOW_TS_TEST_SKEW_SECS`); a tombstoned new inode not
+named; a count at zero reclaimed; an unnamed new subdirectory deleted; a link cut off with another link made meanwhile; a move
+that also links held back whole; a removed subdirectory gone whole when
+empty and kept when filled, without waiting for the filler's lease; one
+whose name already went has its inode deleted; a subdirectory renamed within
+the directory before and after its names; a move over a filled directory
+undone whole; a move tied to a lost create undone; a move partly written
+finished; a move onto a taken name undone). Ablations red: never forward,
+no reclaim of unnamed new inodes, setting a count another client moved,
+a count compared by nlink alone, `change_links` taking its ctime from the
+clock alone, no tombstone check, no reclaim at zero, an unnamed new
+subdirectory kept, EXCLUSIVE not settling, no subdirectory
+count, no committed path, a moved
+subdirectory taken as removed, no check that names are unchanged, no check
+that inodes exist, a filled subdirectory not holding its group, no check
+without a lease, no raise before names, names not grouped. `meta::link_ctime_tests` (red with
+no per-client offset). Not covered: `cas_dir_once`'s ctime floor, the
+S3 retire's ctime step (its recovery leaves a count it cannot match either
+way).
 
 ## Per-session lease + cross-frontend fencing
 
