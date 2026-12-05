@@ -26,6 +26,7 @@ pub mod read;
 pub mod schema;
 pub mod segment;
 pub mod settle;
+pub mod batch;
 pub mod state;
 pub mod write;
 

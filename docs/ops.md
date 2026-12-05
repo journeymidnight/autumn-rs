@@ -1527,6 +1527,33 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_write_behind
 #   → each_file_in_a_batch_is_fenced_on_its_own_lease ... ok
 ```
 
+`--dir-delegation true` (off by default) takes a directory changed three
+times within a second for this mount alone: lookups and listings are answered
+from memory, and creates, unlinks and renames of files in it are answered at
+once; a new file's data stays in the daemon until its batch is written,
+`--deleg-batch-delay-ms` (2) after the first change, at 64 files or 64 MiB,
+or at an fsync of the file or the directory. Another client changing the
+directory recalls it (the batch is written first). Like write-behind, a
+created file not yet written is lost if the daemon or its host dies; a batch
+refused (the delegation taken away) loses its changes and the daemon logs
+`a delegated directory's batch failed`. Files made in a delegated directory
+are served by one daemon shard afterwards, so an `rm -r` of many of them
+runs slower than without delegation (~950 vs ~1300 files/s for 600 files).
+
+By hand, with two mounts of one cluster (`A` with `--dir-delegation true`,
+`B` without):
+
+```bash
+mkdir $A/d && cp -a some_dir/. $A/d/          # many files: d is delegated
+ls $B/d | wc -l                               # every name there (batches go out within ms)
+cat $B/d/<file> | md5sum                      # same bytes as the source
+rm -r $A/d && ls $B                           # gone, no ENOTEMPTY
+grep -c "delegated batch written" <A's log>   # with RUST_LOG=autumn_fuse::local=debug
+cargo test -p autumn-manager --features fuse-tests --test fuse_dir_deleg
+#   → local_files_are_written_together ... ok
+#   → a_batch_cut_off_is_settled_by_the_next_client ... ok
+```
+
 Every request is still answered within `--reply-timeout-secs` (EIO after it).
 In-process guard (one inode's request held, another inode's must answer; the
 same with one shard is the control and must wait):

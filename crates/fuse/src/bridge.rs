@@ -270,6 +270,11 @@ pub enum FsRequest {
         datasync: bool,
         reply: Reply<()>,
     },
+    /// A directory's fsync: its delegated batch written (`local.rs`).
+    FsyncDir {
+        ino: u64,
+        reply: Reply<()>,
+    },
     Statfs {
         reply: Reply<StatfsData>,
     },
@@ -317,6 +322,10 @@ pub enum FsRequest {
     },
     /// Give it back if unused.
     DelegIdle {
+        dir: u64,
+    },
+    /// Write its pending batch (`local.rs`).
+    DelegCommit {
         dir: u64,
     },
     /// Answered once what was queued before it on its shard has run.

@@ -386,6 +386,10 @@ async fn note_renamed(
     }
 }
 
+fn autumn_fuse_deleg_on() -> bool {
+    crate::params().dir_delegation.get()
+}
+
 fn dirent(ino: u64, kind: u8) -> Option<DirentValue> {
     Some(DirentValue { child_inode: ino, file_type: kind })
 }
@@ -406,6 +410,15 @@ pub async fn handle_request_in(
     pool: Option<&ReadPool>,
     peers: Option<&Peers>,
 ) -> bool {
+    // A delegated directory's local changes and its files not written yet
+    // (`local.rs`).
+    let req = match peers {
+        Some(p) if autumn_fuse_deleg_on() => match crate::local::local(state, req, p).await {
+            Some(req) => req,
+            None => return true,
+        },
+        _ => req,
+    };
     // One place for the MOUNT, so no handler here can forget. A pipelined
     // append flush leaves the inode's extent map missing its extents and its
     // bytes not yet durable, and only a contiguous write to that same inode may
@@ -448,6 +461,14 @@ pub async fn handle_request_in(
             let _ = reply.send(result);
         }
         FsRequest::Destroy => {
+            // Delegated directories' batches first.
+            if let Some(p) = peers {
+                for dir in p.deleg.held_on(state.shard_of.map_or(0, |(_, me)| me)) {
+                    if let Err(e) = crate::local::write_batch(state, &p.deleg, dir).await {
+                        tracing::warn!(dir, error = %format_args!("{e:#}"), "destroy: delegated batch");
+                    }
+                }
+            }
             // Flush all dirty inodes before shutting down
             let dirty: Vec<u64> = state.dirty_inodes.iter().copied().collect();
             for ino in dirty {
@@ -833,6 +854,13 @@ pub async fn handle_request_in(
         }
         FsRequest::Barrier { reply } => {
             let _ = reply.send(Ok(()));
+        }
+        FsRequest::DelegCommit { dir } => {
+            if let Some(p) = peers {
+                if let Err(e) = crate::local::write_batch(state, &p.deleg, dir).await {
+                    tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
+                }
+            }
         }
         FsRequest::Open { ino, flags, reply } => {
             let result = async {
@@ -1471,6 +1499,11 @@ pub async fn handle_request_in(
             }
             .await;
             let _ = reply.send(result);
+        }
+        // Name changes are written before they are answered, but those of
+        // a delegated directory (`local.rs`).
+        FsRequest::FsyncDir { reply, .. } => {
+            let _ = reply.send(Ok(()));
         }
         FsRequest::Fsync {
             ino,

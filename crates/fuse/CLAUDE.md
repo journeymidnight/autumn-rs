@@ -23,6 +23,7 @@
 | `read_pool.rs` | 读 I/O 线程池（N 个独立 compio runtime + 各自的 ClusterClient；`ReadJob` 载 `fuser::ReplyData` 跨线程）|
 | `prefetch.rs` | 守护进程预读：派发线程上的顺序检测（`Detector`）+ 读线程共享的预取块缓存（`PrefetchCache`）|
 | `deleg.rs` | 目录委托（`--dir-delegation`）：被委托目录的名字集合、路由、申请 / 归还 / 召回 |
+| `local.rs` | 被委托目录的本地改动：CREATE / UNLINK / 同目录 RENAME 本地答，新文件在内存里直到批写出（`autumn_fs::batch`）|
 | `inval.rs` | 内核缓存失效线程（`autumn-fuse-inval`：`inval_inode` 在这里发，结果回派发 runtime 记 sticky 集）|
 
 不变量：新的 core→fuser 转换一律进 `attr.rs`；文件系统逻辑一律进 `autumn-fs`，不在
@@ -236,8 +237,8 @@ fsync 回复时已持久；Destroy 写出队列并执行 RELEASE，消融 Destro
 ## 目录委托（`deleg.rs`，`--dir-delegation`，默认关）
 
 设计见 fs 目录委托设计页第 5–7 节（PS 侧模式见 partition-server CLAUDE.md "Leases issued by this
-partition"）。现在实现的是读侧：本地应答名字查询，改名字仍同步写；本地写和后台批量提交、强制撤销对
-应用可见的部分是后续步骤。
+partition"）。名字查询本地答；文件的 CREATE / UNLINK / 同目录 RENAME 本地答、批量写出（`local.rs`）；
+MKDIR、SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；强制撤销对应用可见的部分是后续步骤。
 
 - **何时委托**：`Shards::send` 路由时数改名字的请求（CREATE / MKDIR / SYMLINK / UNLINK / RMDIR、同目录
   RENAME），同一目录 1 s 内第 3 个就把它标成"申请中"。从这一刻起这个目录的按名字请求（LOOKUP、上面这些）
@@ -271,14 +272,75 @@ partition"）。现在实现的是读侧：本地应答名字查询，改名字�
   Drop 生效即被唤醒），之后 30 s 不再申请，再被召回加倍，最多 5 分钟。
 - **强制撤销窗口**：召回事件到达即排 `Undelegate`，之后的请求都排在它后面；只有长轮询把召回送晚了 5 s
   宽限以上（被撤销后），集合才会在事件到达前继续答，最多答到事件或下一次心跳。
+- **本地改动（`local.rs`）**：持有时（先看槽位）CREATE、UNLINK、同目录 RENAME（不涉及目录）在本地答：集合先变，
+  记下每个名字批前的值；新文件（号在目录的分片上分配，归它）的属性和数据全在 `Delegations::local`，它的 GETATTR /
+  SETATTR / OPEN / READ / WRITE / FLUSH / RELEASE / LOOKUP 都本地答，没有文件租约、不进 `FsState::inodes`，fd 按
+  角色（写 / 读）计数。UNLINK 或覆盖式 RENAME 碰到还开着的本地文件，先写批（它成为已存储、打开着的文件，之后照
+  "打开时被删"处理，最后一次 close 回收）；没开着的本地文件被删就不写出。没有"没名字的本地文件"这种状态：
+  它曾在空闲归还时随目录一起丢掉，临时文件（create + unlink 后只经 fd 读写）的数据因此丢失（评审发现）。
+  批在第一个改动后 `--deleg-batch-delay-ms`（2 ms）、或攒满 64 个文件 / 64 MiB 时写出（`DelegCommit`；目录的
+  待写文件数与字节数记在 `Held` 里），也在任何需要存储里的目录的事之前写出：SYMLINK / RMDIR、移动或覆盖目录的
+  RENAME、新文件或目录的 fsync（`FsyncDir`）、超过 64 MiB 的写或 truncate（之后走存储路径）、归还（召回、空闲、
+  丢失）、Destroy。净效果为空的批（建了又删）不写。
+- **MKDIR**（目录被委托或申请中时，路由到目录的分片）：先写批，再转给 `name_shard(父, 名)` 去建——新目录的 inode
+  号归它名字所在的分片，和不委托时一样。不转的话，一个被委托目录里建的子目录全归它的分片，子目录再被委托时
+  它们的名字请求全挤在这一个分片上：8 个写者各写一个子目录，6 个落在同一分片（实测，`w/w*` 的 ino 全是 9 mod 16）。
+- **批只在目录的分片上写**：在别的分片上执行、又需要它的请求在路由时先扣下（`Delegations::held_back`），由一个
+  不在分片上的任务把 `DelegCommit`（或 `Undelegate`）排到目录的分片、`Barrier` 等它跑完，再投递原请求——分片从不
+  等分片。扣下的是：LINK 到有待写改动的目录；跨目录 RENAME（归还两边，再写所有待写的批）；RMDIR 和不在本地答的
+  RENAME（写所有待写的批：被删或被覆盖的目录可能有没写出的名字，路由时不知道是哪个）。同目录里覆盖一个有待写
+  改动的子目录的 RENAME 同样转出去再回来。正在写的批也算待写（`Held.writing`，`take_batch` 置位、写完清除）：
+  批一取走 `before` 就空了，否则紧跟在最后一批 UNLINK 后面的 RMDIR 不被扣下（评审发现）；扣下的 `DelegCommit`
+  排在在途的批后面。期间内核持有这些目录的锁，所以不会有新的改动插进来。别的分片上的归还（RMDIR 删掉或
+  跨目录 RENAME 移走一个被委托目录时 dispatch 里的 `undelegate`）不写批，扣下时已写完。没有这一步时
+  LINK / 跨目录 RENAME 在自己的分片上写批，与目录分片并发：丢写、拆掉在途的批（评审发现）；`rm -r` 的 RMDIR
+  看到的存储里还有已本地删掉的名字，ENOTEMPTY（实测）。代价：有待写批时，任何 RMDIR 和不在委托目录里的 RENAME
+  都先把它们写出。
+- **写批**（`autumn_fs::batch::commit`，全程带委托的租约）：意图记录 → 新文件的全部数据单位、再 inode（≥64 KiB 的
+  单位与同批的 inode 是不相干的请求，放在一起时 inode 可以先落地，结算器会把缺数据的文件命名出来；评审发现）→
+  名字（先写后删）、名字少了的已有 inode 降计数（委托租约下的比较写，各 inode 并发；归零的并发写墓碑，再逐个
+  回收或记进 `unlinked_open`）、目录 mtime → 删记录
+  （删不掉只记日志：存储已完整，留下的记录结算出来什么都不变）。数据从本地文件里移出，不复制。批号 = 授予版本
+  << 20 | 本次授予的批序号。还开着的文件与批并行申请租约（有写 fd 要 WRITE，只有读 fd 要 READ；名字公开前
+  没人能抢新 inode），写完后按角色建槽位和 `InodeState`，之后走普通路径。申请失败时槽位记为已撤销（同租约丢失：
+  WRITE 被拒）：有槽位，本挂载的删除才等 close（`unlinked_open`），否则数据在 fd 下被回收。只护到第一次 close：
+  已撤销的槽位在任何一次 RELEASE 时整个删掉（`compute_release_action`），长轮询丢失也删 READ 槽位
+  （`drop_after_lost_poll`）——这两条是租约丢失原有的语义，对普通文件同样成立，未改（评审发现，待定）。
+  写批前读要降计数的 inode 也并发。
+- **丢委托**（`Delegations::drop_dir`：槽位不再是 DIR_DELEG、批失败、`unsure`、归还）一并丢掉这个目录的本地文件；
+  内核之后对它们的请求走存储路径，找不到。批失败时当场释放委托（之后走存储路径的那个请求重新申请租约，先结算
+  留下的记录；不释放的话它会在委托下立刻写，应用看到半个批），再退避；本地已答过的改动丢失，对应用的报错是
+  3c 的事。
+- **已知窗口**：申请中转出去的 MKDIR 与 `Delegate` 并发（以前在目录分片上串行），`mutate` 拿到 DIR_MUTATE 后无条件
+  写槽位，可能盖掉刚装上的 DIR_DELEG，之后 `check` 丢集合并退避（推断，未复现；只损失委托）。路由时 `held(D)`
+  的同目录 RENAME 到分片上才发现槽位丢了，走存储路径时没有先写别的目录的待写批。
+- **已知代价：本地文件的 inode 都归目录的分片。** 之后按 ino 的一切（读、打开、`rm -r` 时每个文件的回收 Sweep）
+  都排在这一个分片上；不委托时它们按名字散在各分片。实测 `rm -r` 600 个文件：关 1213–1430 files/s，开
+  872–962（批本身每 ~25 个名字 ~3 ms，不是它）。修法（未做）：号按名字所在分片分配，本地期间按 ino 的请求路由到
+  目录的分片，写批后交给归属分片。
 - **代价**：被委托目录的所有名字请求在一个分片上串行，同一目录多个写者时比按名字分片慢（推断，未测；
   本地写那一步才有收益，所以默认关）；没有预取 inode，LOOKUP 命中时属性仍读一次 inode；每次委托两轮
   `Barrier` 加一次全量扫描。
+- 本地改动的测试（同一文件）：20 个文件建、写、改权限、关闭，写出前存储里没有、本地答得出，一个批全部写出；
+  rename、覆盖式 rename、unlink 随批写出，失去最后名字的 inode 被回收；召回先写批，别的客户端看得到挂载的名字；
+  批写出时还开着的文件之后的写照常落地；批中断（`BATCH_TEST_STOP`，200 KB 的文件）：写完 inode 后，下一个客户端
+  结算把名字补上，写完数据单位或只写了记录，名字被丢弃、没有 inode；LINK 到有本地新名字的目录得 EEXIST；本地
+  删空的目录 RMDIR 成功（RMDIR 与目录不在一个分片上）、有未写出新文件的 ENOTEMPTY；本地新文件 truncate 到
+  100 MiB 写进存储；FSYNCDIR 写批；写 fd 与读 fd 跨批，都关后别的客户端拿得到 WRITE；委托丢失后本地文件不再答；
+  打开着被删的新文件撑过召回、最后 close 回收；批卡在名字删除前（`BATCH_TEST_HOLD`）时 RMDIR 等它；批失败后
+  的 SYMLINK 先结算记录；被委托目录里建的子目录按名字分到各分片。消融全红：CREATE 不本地、归还前不写批、批不
+  降计数、开着的文件不接上、LINK 不扣下、RMDIR 不扣下、inode 先于数据单位、大 truncate 留在内存、丢委托留下本地
+  文件、fd 不分角色、在途的批不算待写、打开着的本地文件被删不先写批、批失败不当场释放、MKDIR 不转、FSYNCDIR
+  不写批、MKDIR 前不写批（本地新建 x 后 mkdir x 得 EEXIST）。覆盖一个批正在写的子目录的 RENAME 等它写完，靠的是
+  RENAME 转给目标归属分片的那一半（`RenameOwned`，即子目录的分片），不是 `Moved::After`（消融它仍绿）。未覆盖：
+  跨目录 RENAME 带待写批的扣下、`Moved::After`（待写未取的批）、申请租约出错的已撤销槽位。
 - 测试：`crates/manager/tests/fuse_dir_deleg.rs`（本地应答且集合随改动走，含在别的分片完成的 UNLINK；
   别的客户端的创建 3 s 内召回成功、之后看得到它的名字；有意图记录先结算再委托；分区丢了委托后第一次
   写丢集合；跨目录移出归还；两个分片同时委托不互等）。消融全红：不接召回、不本地答、不更新集合、不检查槽位、
-  不处理 SettleFirst、跨目录不归还、转发的 UNLINK 不更新、`Barrier` 在分片上等、任何错误都当没写
-  （`a_change_failing_after_its_write_drops_the_set`：悬空名字的 UNLINK）、RENAME 后不读回。另有
+  不处理 SettleFirst、跨目录不归还、转发的 UNLINK 不更新、`Barrier` 在分片上等、RENAME 后不读回。
+  `a_dangling_name_is_unlinked_by_its_batch`：悬空名字的 UNLINK 现在本地答，随批删掉。"任何错误都当没写"
+  （同步路径的 `Changed::Unsure`）没有测试了：委托目录里同步写的只剩 MKDIR / SYMLINK / RMDIR / LINK / 涉及目录的
+  RENAME，没造出写后失败的情形。另有
   `a_change_before_the_grant_is_read_not_replayed`（`DELEGATE_TEST_HOLD` 停在申请之前，别的客户端删掉本挂载
   申请中建的名字，不复活）。未覆盖：日志里的名字读回（窗口造不出来）、READDIR 超过一页的分页、`forget_if`、
   强制撤销。

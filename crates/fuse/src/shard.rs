@@ -34,8 +34,8 @@ use crate::read_pool::ReadPool;
 
 /// The other shards, as one shard sees them.
 pub struct Peers {
-    me: u64,
-    txs: Rc<Vec<UnboundedSender<FsRequest>>>,
+    pub(crate) me: u64,
+    pub(crate) txs: Rc<Vec<UnboundedSender<FsRequest>>>,
     /// The mount's delegated directories (`deleg.rs`).
     pub deleg: Rc<crate::deleg::Delegations>,
 }
@@ -81,7 +81,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         Rename { new_parent, new_name, .. } => name_shard(*new_parent, new_name, shards),
         UnlinkOwned { entry, .. } => ino_shard(entry.ino, shards),
         RenameOwned { target, .. } => ino_shard(*target, shards),
-        Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } => ino_shard(*dir, shards),
+        Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } | DelegCommit { dir } => ino_shard(*dir, shards),
         // Sent to a chosen shard, never routed.
         Barrier { .. } => 0,
         Forget { ino, .. }
@@ -96,6 +96,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         | Flush { ino, .. }
         | Release { ino, .. }
         | Fsync { ino, .. }
+        | FsyncDir { ino, .. }
         | LookupInode { ino, .. }
         | Sweep { ino, .. } => ino_shard(*ino, shards),
     })
@@ -146,13 +147,13 @@ impl Shards {
 
     /// Route a request from the kernel. Destroy goes to every shard.
     pub fn send(&self, req: FsRequest) {
-        // A delegated directory's name requests go to its shard.
-        if let Some(dir) = self.deleg.route(&req) {
-            forward(&self.txs[ino_shard(dir, self.txs.len() as u64) as usize], req);
+        if let Some(hb) = self.deleg.held_back(&req) {
+            self.deleg.hold_back(hb, req);
             return;
         }
         match route(&req, self.txs.len() as u64) {
-            Some(k) => forward(&self.txs[k as usize], req),
+            // A delegated directory's name requests go to its shard.
+            Some(_) => self.deleg.deliver(req),
             None => {
                 for tx in self.txs.iter() {
                     // A stopped shard has nothing left to flush.

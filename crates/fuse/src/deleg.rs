@@ -2,10 +2,11 @@
 //! this mount keeps changing is delegated to it (the partition's DIR_DELEG):
 //! its names are read once into a set on the directory's own shard, every
 //! name request for it is routed there, and LOOKUP and READDIR are answered
-//! from the set. Changes are still written as they come (under the
-//! delegation, which admits this mount's writes) and keep the set up to
-//! date. Another client changing the directory recalls the delegation; the
-//! mount gives it back and backs off.
+//! from the set. Creates, unlinks and renames of files are answered locally
+//! and written in batches (`local.rs`); other changes are written as they
+//! come (under the delegation, which admits this mount's writes) and keep
+//! the set up to date. Another client changing the directory recalls the
+//! delegation; the mount writes what waits, gives it back and backs off.
 //!
 //! All of it runs on the mount's one runtime thread: the table is shared by
 //! the shards, read when a request is routed and changed by the directory's
@@ -62,6 +63,39 @@ struct Held {
     used: Instant,
     /// Which grant: an idle ticker of an earlier one stops.
     gen: u64,
+    /// The names changed locally since the last batch, with their value
+    /// before it (`local.rs`).
+    before: BTreeMap<Vec<u8>, Option<DirentValue>>,
+    /// Batches written under this grant.
+    batches: u64,
+    /// Files not written yet and their bytes (`local.rs`).
+    files: usize,
+    bytes: usize,
+    /// A batch is being written.
+    writing: bool,
+}
+
+/// A file made in a delegated directory and not written yet: all of it is
+/// here until its batch (`local.rs`).
+pub(crate) struct Local {
+    pub dir: u64,
+    pub meta: autumn_fs::schema::InodeMeta,
+    pub data: Vec<u8>,
+    /// Open fds by role, as `FuseLease` counts them.
+    pub writers: u32,
+    pub readers: u32,
+}
+
+/// What a request waits for (`Delegations::held_back`).
+pub struct HoldBack {
+    give_up: Vec<u64>,
+    write: Vec<u64>,
+}
+
+impl HoldBack {
+    pub(crate) fn writing(dirs: Vec<u64>) -> Self {
+        Self { give_up: Vec::new(), write: dirs }
+    }
 }
 
 /// The mount's delegated directories.
@@ -73,14 +107,26 @@ pub struct Delegations {
     /// Not asked for again before the instant; the next backoff.
     backoff: RefCell<HashMap<u64, (Instant, Duration)>>,
     gens: std::cell::Cell<u64>,
+    /// Files not written yet, by inode.
+    pub(crate) local: RefCell<HashMap<u64, Local>>,
+    /// A commit is already asked for, by directory.
+    pub(crate) commit_asked: RefCell<std::collections::HashSet<u64>>,
 }
 
 impl Delegations {
     pub fn new(txs: Rc<Vec<UnboundedSender<FsRequest>>>) -> Rc<Self> {
-        Rc::new(Self { txs, dirs: RefCell::default(), recent: RefCell::default(), backoff: RefCell::default(), gens: Default::default() })
+        Rc::new(Self {
+            txs,
+            dirs: RefCell::default(),
+            recent: RefCell::default(),
+            backoff: RefCell::default(),
+            gens: Default::default(),
+            local: RefCell::default(),
+            commit_asked: RefCell::default(),
+        })
     }
 
-    fn shard_of(&self, dir: u64) -> &UnboundedSender<FsRequest> {
+    pub(crate) fn shard_of(&self, dir: u64) -> &UnboundedSender<FsRequest> {
         &self.txs[ino_shard(dir, self.txs.len() as u64) as usize]
     }
 
@@ -208,6 +254,173 @@ impl Delegations {
         }
     }
 
+    /// A held directory's name changed locally to `value`: the batch
+    /// remembers its value before the first change.
+    pub(crate) fn change_local(&self, dir: u64, name: &[u8], value: Option<DirentValue>) -> bool {
+        let mut dirs = self.dirs.borrow_mut();
+        let Some(Dir::Held(h)) = dirs.get_mut(&dir) else { return false };
+        h.used = Instant::now();
+        let old = h.names.get(name).copied();
+        h.before.entry(name.to_vec()).or_insert(old);
+        set(&mut h.names, name.to_vec(), value);
+        true
+    }
+
+    /// The pending batch of `dir`: its names whose value changed (before,
+    /// after) and the next batch number's counter, the batch emptied and
+    /// marked being written (`batch_done`). `None` when not held.
+    pub(crate) fn take_batch(&self, dir: u64) -> Option<(Vec<(Vec<u8>, Option<DirentValue>, Option<DirentValue>)>, u64)> {
+        let mut dirs = self.dirs.borrow_mut();
+        let Some(Dir::Held(h)) = dirs.get_mut(&dir) else { return None };
+        let before = std::mem::take(&mut h.before);
+        (h.files, h.bytes) = (0, 0);
+        let names = before.into_iter().map(|(n, b)| (h.names.get(&n).copied(), n, b)).filter(|(a, _, b)| a != b).map(|(a, n, b)| (n, b, a)).collect();
+        h.batches += 1;
+        h.writing = true;
+        Some((names, h.batches))
+    }
+
+    /// Names changed and not written yet.
+    pub(crate) fn pending(&self, dir: u64) -> usize {
+        match self.dirs.borrow().get(&dir) {
+            Some(Dir::Held(h)) => h.before.len(),
+            _ => 0,
+        }
+    }
+
+    /// `dir`'s batch taken by `take_batch` is written (or given up).
+    pub(crate) fn batch_done(&self, dir: u64) {
+        if let Some(Dir::Held(h)) = self.dirs.borrow_mut().get_mut(&dir) {
+            h.writing = false;
+        }
+    }
+
+    /// Changes of `dir` not in the store yet: pending, or in a batch being
+    /// written.
+    pub(crate) fn unwritten(&self, dir: u64) -> bool {
+        matches!(self.dirs.borrow().get(&dir), Some(Dir::Held(h)) if h.writing || !h.before.is_empty())
+    }
+
+    /// Files not written yet in `dir`, and their bytes.
+    pub(crate) fn waiting(&self, dir: u64) -> (usize, usize) {
+        match self.dirs.borrow().get(&dir) {
+            Some(Dir::Held(h)) => (h.files, h.bytes),
+            _ => (0, 0),
+        }
+    }
+
+    /// A local file of `dir` came, went or changed size.
+    pub(crate) fn account(&self, dir: u64, files: isize, bytes: isize) {
+        if let Some(Dir::Held(h)) = self.dirs.borrow_mut().get_mut(&dir) {
+            h.files = h.files.saturating_add_signed(files);
+            h.bytes = h.bytes.saturating_add_signed(bytes);
+        }
+    }
+
+    /// Held directories with changes not in the store yet.
+    fn pending_dirs(&self) -> Vec<u64> {
+        self.dirs.borrow().iter().filter(|(_, s)| matches!(s, Dir::Held(h) if h.writing || !h.before.is_empty())).map(|(d, _)| *d).collect()
+    }
+
+    /// Stops answering for `dir`: its set, and its files not written yet
+    /// (lost; the kernel's later requests for them go the stored way and
+    /// find nothing). Whether it was asked for or held.
+    pub(crate) fn drop_dir(&self, dir: u64) -> bool {
+        let was = self.dirs.borrow_mut().remove(&dir).is_some();
+        self.commit_asked.borrow_mut().remove(&dir);
+        let mut local = self.local.borrow_mut();
+        let before = local.len();
+        local.retain(|_, f| f.dir != dir);
+        if local.len() < before {
+            tracing::warn!(dir, files = before - local.len(), "files of a directory no longer delegated were never written");
+        }
+        was
+    }
+
+    /// Held, checked against its slot first.
+    pub(crate) fn holds(&self, state: &FsState, dir: u64) -> bool {
+        self.check(state, dir);
+        self.held(dir)
+    }
+
+    /// A request from the kernel that needs batches written on other shards
+    /// first (a shard never waits for another): which, and which
+    /// delegations it gives up. Its directories are locked by the kernel
+    /// meanwhile, so nothing new is changed in them; a batch being written
+    /// counts, and what is held back is queued behind it.
+    /// - a link into a directory with changes waiting: that batch;
+    /// - a move across directories: the delegations of both (their sets
+    ///   live on other shards), and every batch waiting;
+    /// - an rmdir, a rename not answered locally: every batch waiting (the
+    ///   directory removed or replaced may have names not written yet,
+    ///   and nothing here says which one it is).
+    pub fn held_back(&self, req: &FsRequest) -> Option<HoldBack> {
+        if !crate::params().dir_delegation.get() || self.dirs.borrow().is_empty() {
+            return None;
+        }
+        use FsRequest::*;
+        let hb = match req {
+            Link { parent, .. } if self.unwritten(*parent) => HoldBack { give_up: Vec::new(), write: vec![*parent] },
+            Rename { old_parent, new_parent, .. } if old_parent != new_parent => {
+                let give_up: Vec<u64> = [*old_parent, *new_parent].into_iter().filter(|d| self.is_on(*d)).collect();
+                let write = self.pending_dirs().into_iter().filter(|d| !give_up.contains(d)).collect();
+                HoldBack { give_up, write }
+            }
+            Rename { new_parent, .. } if !self.held(*new_parent) => HoldBack { give_up: Vec::new(), write: self.pending_dirs() },
+            Rmdir { .. } => HoldBack { give_up: Vec::new(), write: self.pending_dirs() },
+            _ => return None,
+        };
+        (!hb.give_up.is_empty() || !hb.write.is_empty()).then_some(hb)
+    }
+
+    /// Runs `hb` on the directories' shards, off every shard, then delivers
+    /// `req`; dropped (EIO) if those shards do not answer in time.
+    pub fn hold_back(self: &Rc<Self>, hb: HoldBack, req: FsRequest) {
+        let deleg = self.clone();
+        compio::runtime::spawn(async move {
+            let mut on = Vec::new();
+            for (dir, give_up) in hb.give_up.iter().map(|d| (*d, true)).chain(hb.write.iter().map(|d| (*d, false))) {
+                let to = deleg.shard_of(dir).clone();
+                if give_up {
+                    deleg.back_off(dir);
+                    crate::shard::forward(&to, FsRequest::Undelegate { dir, recalled: true });
+                } else {
+                    crate::shard::forward(&to, FsRequest::DelegCommit { dir });
+                }
+                on.push(to);
+            }
+            match barrier(&on).await {
+                Ok(()) => deleg.deliver(req),
+                Err(e) => tracing::warn!(error = %e, "a request waiting for delegated batches is answered EIO"),
+            }
+        })
+        .detach();
+    }
+
+    /// Sends a request from the kernel to its shard.
+    pub fn deliver(&self, req: FsRequest) {
+        let n = self.txs.len() as u64;
+        let k = match self.route(&req) {
+            Some(dir) => ino_shard(dir, n),
+            None => crate::shard::route(&req, n).expect("a routed request"),
+        };
+        crate::shard::forward(&self.txs[k as usize], req);
+    }
+
+    /// Held directories whose shard is `me`.
+    pub(crate) fn held_on(&self, me: u64) -> Vec<u64> {
+        let n = self.txs.len() as u64;
+        self.dirs.borrow().iter().filter(|(d, s)| matches!(s, Dir::Held(_)) && ino_shard(**d, n) == me).map(|(d, _)| *d).collect()
+    }
+
+    /// A held directory's name, as the set has it (no slot check, no count).
+    pub(crate) fn held_name(&self, dir: u64, name: &OsStr) -> Option<DirentValue> {
+        match self.dirs.borrow().get(&dir) {
+            Some(Dir::Held(h)) => h.names.get(name.as_encoded_bytes()).copied(),
+            _ => None,
+        }
+    }
+
     /// Asked for or held.
     pub fn is_on(&self, dir: u64) -> bool {
         self.dirs.borrow().contains_key(&dir)
@@ -216,7 +429,7 @@ impl Delegations {
     /// A change of `dir` failed after it may have written: the set may miss
     /// it, so it goes, and the delegation is given back on `dir`'s shard.
     pub fn unsure(&self, dir: u64) {
-        if self.dirs.borrow_mut().remove(&dir).is_some() {
+        if self.drop_dir(dir) {
             // Backs off here, once: a directory where changes keep failing is
             // not scanned again every three changes, nor asked for again
             // before this Undelegate runs.
@@ -247,12 +460,12 @@ impl Delegations {
         let still = state.held_leases.borrow().get(&dir).is_some_and(|l| l.mode == MODE_DIR_DELEG && !l.revoked);
         if !still {
             tracing::info!(dir, "directory delegation lost; its names are read again");
-            self.dirs.borrow_mut().remove(&dir);
+            self.drop_dir(dir);
             self.back_off(dir);
         }
     }
 
-    fn back_off(&self, dir: u64) {
+    pub(crate) fn back_off(&self, dir: u64) {
         let now = Instant::now();
         let mut b = self.backoff.borrow_mut();
         let next = b.get(&dir).map_or(BACKOFF_FIRST, |(_, d)| *d);
@@ -318,7 +531,7 @@ pub async fn delegate(state: &mut FsState, dir: u64, ready: bool, deleg: &Rc<Del
             }
             let gen = deleg.gens.get() + 1;
             deleg.gens.set(gen);
-            deleg.dirs.borrow_mut().insert(dir, Dir::Held(Held { names, used: Instant::now(), gen }));
+            deleg.dirs.borrow_mut().insert(dir, Dir::Held(Held { names, used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0, writing: false }));
             tracing::debug!(dir, "directory delegated");
             idle_ticker(dir, gen, deleg.clone());
         }
@@ -379,7 +592,7 @@ async fn ask(state: &mut FsState, dir: u64) -> Result<bool> {
     Ok(false)
 }
 
-/// Every shard has run what was queued on it before this call.
+/// Every shard in `txs` has run what was queued on it before this call.
 async fn barrier(txs: &[UnboundedSender<FsRequest>]) -> Result<()> {
     let mut waits = Vec::new();
     for tx in txs {
@@ -397,7 +610,7 @@ async fn barrier(txs: &[UnboundedSender<FsRequest>]) -> Result<()> {
 }
 
 /// Give `dir`'s delegation back at the partition (nothing is queued).
-async fn give_back(state: &mut FsState, dir: u64) {
+pub(crate) async fn give_back(state: &mut FsState, dir: u64) {
     let delegated = state.held_leases.borrow().get(&dir).is_some_and(|l| l.mode == MODE_DIR_DELEG);
     if delegated {
         state.held_leases.borrow_mut().remove(&dir);
@@ -411,11 +624,21 @@ async fn give_back(state: &mut FsState, dir: u64) {
 /// set already dropped, `unsure`, still gives back its slot). `recalled`
 /// backs off: another client wants it, it was lost, or a move touched it.
 pub async fn undelegate(state: &mut FsState, dir: u64, recalled: bool, deleg: &Delegations) {
-    deleg.dirs.borrow_mut().remove(&dir);
-    give_back(state, dir).await;
+    // What waits is written first (a recall gives the holder time for it),
+    // on the directory's shard only: a give-up on another shard (a removal or
+    // a move of it) comes after `held_back` wrote it.
+    let own = state.shard_of.map_or(true, |(n, me)| ino_shard(dir, n) == me);
+    if own && deleg.held(dir) {
+        if let Err(e) = crate::local::write_batch(state, deleg, dir).await {
+            tracing::warn!(dir, error = %format_args!("{e:#}"), "the batch before giving a delegation back failed");
+        }
+    }
+    deleg.drop_dir(dir);
+    // Before the release's wait, so no change asks for it again meanwhile.
     if recalled {
         deleg.back_off(dir);
     }
+    give_back(state, dir).await;
     tracing::debug!(dir, recalled, "directory delegation given back");
 }
 

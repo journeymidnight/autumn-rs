@@ -432,6 +432,16 @@ impl Filesystem for AutumnFs {
         });
     }
 
+    fn fsyncdir(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, _datasync: bool, reply: ReplyEmpty) {
+        self.submit(FsRequest::FsyncDir {
+            ino,
+            reply: self.reply(move |res| match res {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(err_to_errno(&e)),
+            }),
+        });
+    }
+
     fn opendir(&mut self, _req: &Request<'_>, _ino: u64, _flags: i32, reply: ReplyOpen) {
         reply.opened(0, 0);
     }

@@ -131,6 +131,15 @@ async fn stored(probe: &mut FsState, dir: u64) -> Vec<String> {
     all.into_iter().map(|c| String::from_utf8(c.name).unwrap()).collect()
 }
 
+/// `d`'s pending batch written: asked for, then a request queued behind it
+/// answered (both on `d`'s shard).
+async fn written(m: &Mount, d: u64) {
+    m.shards.send(FsRequest::DelegCommit { dir: d });
+    let (reply, rx) = bridge::reply_channel();
+    m.shards.send(FsRequest::Readdir { ino: d, offset: 0, reply });
+    wait(rx).await.expect("readdir");
+}
+
 /// Waits (up to 3 s) for `d`'s delegation: it is asked for once the other
 /// shards ran what they had, after the change that asked for it.
 async fn until_held(m: &Mount, d: u64) {
@@ -254,7 +263,9 @@ fn a_delegation_lost_under_a_write_is_dropped() {
         let m = mount(mgr).await;
         let d = delegated_dir(&m, "d").await;
         ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
-        create(&m, d, "after").await;
+        // A change written the stored way (a create is answered locally and
+        // finds out only when its batch is refused).
+        mkdir(&m, d, "after").await;
         let mut b = FsState::new(&mgr.to_string()).await.unwrap();
         dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.unwrap();
         assert!(lookup(&m, d, "theirs").await.is_some(), "answered from a set the delegation no longer covers");
@@ -345,20 +356,522 @@ fn a_change_before_the_grant_is_read_not_replayed() {
     });
 }
 
-/// An unlink that removed the name and then failed (the inode already gone,
-/// a dangling name): the set does not keep the name.
+/// A local unlink of a name whose inode is already gone (dangling): the
+/// name goes with its batch, from the store and the set.
 #[test]
-fn a_change_failing_after_its_write_drops_the_set() {
+fn a_dangling_name_is_unlinked_by_its_batch() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (mgr, _dirs) = boot(247).await;
         let m = mount(mgr).await;
         let d = delegated_dir(&m, "d").await;
         let x = create(&m, d, "x").await;
+        written(&m, d).await;
         let mut b = FsState::new(&mgr.to_string()).await.unwrap();
         b.client.delete(&key::inode_key(x), WriteOptions::default()).await.unwrap();
-        let r = send(&m, |reply| FsRequest::Unlink { parent: d, name: "x".into(), reply }).await;
-        assert!(r.is_err(), "the unlink of a dangling name answered {r:?}");
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "x".into(), reply }).await.expect("unlink");
+        written(&m, d).await;
         assert!(b.kv_get_opt(&key::dirent_key(d, b"x")).await.unwrap().is_none(), "the name was not removed");
-        assert_eq!(lookup(&m, d, "x").await, None, "the set kept a removed name");
+        assert_eq!(lookup(&m, d, "x").await, None);
+    });
+}
+
+// ── Local changes and their batches (`autumn_fuse::local`) ──
+
+async fn write(m: &Mount, ino: u64, offset: i64, data: Vec<u8>) {
+    send(m, |reply| FsRequest::Write { ino, offset, data, reply }).await.expect("write");
+}
+
+async fn close(m: &Mount, ino: u64) {
+    send(m, |reply| FsRequest::Release { ino, flags: O_RDWR, flush: true, reply }).await.expect("release");
+}
+
+async fn open_file(m: &Mount, parent: u64, name: &str) -> u64 {
+    send(m, |reply| FsRequest::Create { parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1
+}
+
+/// The stored inode, if any.
+async fn stored_inode(probe: &mut FsState, ino: u64) -> Option<schema::InodeMeta> {
+    probe.kv_get_opt(&key::inode_key(ino)).await.unwrap().map(|b| schema::decode_inode_meta(&b).unwrap())
+}
+
+/// The stored first unit of a file.
+async fn first_unit(probe: &mut FsState, ino: u64) -> Vec<u8> {
+    let m = stored_inode(probe, ino).await.expect("inode");
+    probe.kv_get_opt(&m.stripe.expect("striped").key(ino, 0)).await.unwrap().unwrap_or_default()
+}
+
+async fn gone_soon(probe: &mut FsState, ino: u64) -> bool {
+    let until = Instant::now() + Duration::from_secs(10);
+    while stored_inode(probe, ino).await.is_some() {
+        if Instant::now() > until {
+            return false;
+        }
+        compio::time::sleep(Duration::from_millis(50)).await;
+    }
+    true
+}
+
+/// Files made, written, chmodded and closed in a delegated directory are
+/// answered locally and stored together by one batch.
+#[test]
+fn local_files_are_written_together() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(248).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let batches = autumn_fuse::local::BATCHES.load(Relaxed);
+        let mut files = Vec::new();
+        for i in 0..20u8 {
+            let ino = open_file(&m, d, &format!("f{i}")).await;
+            write(&m, ino, 0, vec![i; 1000 + i as usize]).await;
+            send(&m, |reply| FsRequest::SetAttr { ino, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None, reply })
+                .await
+                .expect("chmod");
+            close(&m, ino).await;
+            files.push(ino);
+        }
+        assert!(stored_inode(&mut probe, files[0]).await.is_none(), "written before its batch");
+        assert!(!stored(&mut probe, d).await.iter().any(|n| n.starts_with('f')));
+        assert_eq!(lookup(&m, d, "f3").await, Some(files[3]));
+        let attr = send(&m, |reply| FsRequest::GetAttr { ino: files[3], reply }).await.expect("getattr");
+        assert_eq!(attr.size, 1003);
+        written(&m, d).await;
+        assert_eq!(autumn_fuse::local::BATCHES.load(Relaxed) - batches, 1, "not one batch");
+        for (i, ino) in files.iter().enumerate() {
+            let meta = stored_inode(&mut probe, *ino).await.expect("stored");
+            assert_eq!(meta.size, 1000 + i as u64);
+            assert_eq!(meta.mode & 0o777, 0o600);
+            assert_eq!(first_unit(&mut probe, *ino).await, vec![i as u8; 1000 + i]);
+        }
+        assert_eq!(stored(&mut probe, d).await.iter().filter(|n| n.starts_with('f')).count(), 20);
+    });
+}
+
+/// A rename, a rename over a file, and an unlink are written with the batch;
+/// the inodes that lost their only name are reclaimed.
+#[test]
+fn unlinks_and_renames_are_written_with_the_batch() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(249).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let (ia, ib, ic) = (lookup(&m, d, "a").await.unwrap(), lookup(&m, d, "b").await.unwrap(), lookup(&m, d, "c").await.unwrap());
+        let n = open_file(&m, d, "n").await;
+        write(&m, n, 0, b"new".to_vec()).await;
+        close(&m, n).await;
+        let mv = |o: &str, w: &str| {
+            let (o, w) = (o.to_string(), w.to_string());
+            move |reply| FsRequest::Rename { old_parent: d, old_name: o.into(), new_parent: d, new_name: w.into(), reply }
+        };
+        send(&m, mv("a", "a2")).await.expect("rename");
+        send(&m, mv("n", "b")).await.expect("rename over b");
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "c".into(), reply }).await.expect("unlink");
+        written(&m, d).await;
+        assert_eq!(named(&mut probe, d, "a2").await, Some(ia));
+        assert_eq!(named(&mut probe, d, "b").await, Some(n));
+        assert_eq!(named(&mut probe, d, "a").await, None);
+        assert_eq!(named(&mut probe, d, "c").await, None);
+        assert_eq!(named(&mut probe, d, "n").await, None);
+        assert_eq!(first_unit(&mut probe, n).await, b"new");
+        assert!(gone_soon(&mut probe, ib).await, "the replaced file was not reclaimed");
+        assert!(gone_soon(&mut probe, ic).await, "the unlinked file was not reclaimed");
+        assert!(p_empty(&mut probe, d).await);
+    });
+}
+
+/// A delegated directory under the root whose name hashes to another shard
+/// than its own, so its rmdir runs elsewhere; its name.
+async fn delegated_dir_off_shard(m: &Mount, prefix: &str) -> (u64, String) {
+    for i in 0..16 {
+        let name = format!("{prefix}{i}");
+        let d = delegated_dir(m, &name).await;
+        // The rmdir runs on the root's shard once the root is delegated too.
+        let rmdir_on = match m.shards.delegations().is_on(ROOT_INO) {
+            true => ROOT_INO % 4,
+            false => autumn_fuse::shard::name_shard(ROOT_INO, OsStr::new(&name), 4),
+        };
+        if d % 4 != rmdir_on {
+            return (d, name);
+        }
+    }
+    panic!("no name on another shard");
+}
+
+async fn named(probe: &mut FsState, d: u64, name: &str) -> Option<u64> {
+    let v = probe.kv_get_opt(&key::dirent_key(d, name.as_bytes())).await.unwrap()?;
+    Some(schema::decode_dirent(&v).unwrap().child_inode)
+}
+
+async fn p_empty(probe: &mut FsState, d: u64) -> bool {
+    let p = key::intent_prefix(d);
+    probe.kv_range_keys(&p, &p, 1).await.unwrap().is_empty()
+}
+
+/// A recall writes what waits before giving the delegation back: the other
+/// client finds the mount's names.
+#[test]
+fn a_recall_writes_the_batch_first() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(250).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "mine").await;
+        write(&m, f, 0, b"data".to_vec()).await;
+        close(&m, f).await;
+        let mut b = FsState::new(&mgr.to_string()).await.unwrap();
+        dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.expect("the other client's create");
+        let names = stored(&mut b, d).await;
+        assert!(names.iter().any(|n| n == "mine") && names.iter().any(|n| n == "theirs"), "{names:?}");
+        assert_eq!(first_unit(&mut b, f).await, b"data");
+    });
+}
+
+/// A file still open when its batch is written goes on as any other file:
+/// later writes land too.
+#[test]
+fn a_file_open_across_its_batch_goes_on() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(251).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "open").await;
+        write(&m, f, 0, vec![b'a'; 100]).await;
+        written(&m, d).await;
+        write(&m, f, 100, vec![b'b'; 100]).await;
+        send(&m, |reply| FsRequest::Flush { ino: f, reply }).await.expect("flush");
+        close(&m, f).await;
+        assert_eq!(stored_inode(&mut probe, f).await.expect("stored").size, 200);
+        let mut want = vec![b'a'; 100];
+        want.extend(vec![b'b'; 100]);
+        assert_eq!(first_unit(&mut probe, f).await, want);
+    });
+}
+
+/// A batch cut off: the next client to change the directory settles it.
+/// After its inodes, the names are finished (their inodes and data are
+/// there); after its data units or its record alone, the names are dropped
+/// (a file of 64 KiB or more has its units sent apart from its inode, so an
+/// inode is written only after them).
+#[test]
+fn a_batch_cut_off_is_settled_by_the_next_client() {
+    use autumn_fs::batch::BATCH_TEST_STOP;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(252).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut b = FsState::new(&mgr.to_string()).await.unwrap();
+        for (stop, kept) in [(2u8, true), (3, false), (1, false)] {
+            let d = delegated_dir(&m, &format!("d{stop}")).await;
+            let name = format!("stopped_{stop}");
+            let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8 ^ stop).collect();
+            let f = open_file(&m, d, &name).await;
+            write(&m, f, 0, data.clone()).await;
+            close(&m, f).await;
+            BATCH_TEST_STOP.store(stop, Relaxed);
+            written(&m, d).await;
+            BATCH_TEST_STOP.store(0, Relaxed);
+            assert!(!m.shards.delegations().held(d), "a failed batch kept the delegation");
+            dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.expect("the other client's create");
+            assert!(p_empty(&mut b, d).await, "the record was not settled");
+            let names = stored(&mut b, d).await;
+            assert_eq!(names.iter().any(|n| *n == name), kept, "{name}: {names:?}");
+            if kept {
+                assert_eq!(first_unit(&mut b, f).await, data);
+            } else {
+                assert!(stored_inode(&mut b, f).await.is_none(), "{name}: an inode no name holds");
+            }
+            autumn_fs::dir_lease::give_back_all(&b).await;
+        }
+    });
+}
+
+/// A link into a delegated directory waits for the batch written on the
+/// directory's shard: a name made there and not written yet is taken.
+#[test]
+fn a_link_into_a_delegated_directory_sees_its_names_not_written_yet() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(253).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let x = open_file(&m, d, "x").await;
+        write(&m, x, 0, b"mine".to_vec()).await;
+        close(&m, x).await;
+        let g = create(&m, ROOT_INO, "g").await;
+        let linked = send(&m, |reply| FsRequest::Link { ino: g, parent: d, name: "x".into(), reply }).await;
+        assert!(linked.as_ref().is_err_and(|e| e.to_string().contains("EEXIST")), "{:?}", linked.map(|a| a.ino));
+        assert_eq!(named(&mut probe, d, "x").await, Some(x));
+        assert_eq!(first_unit(&mut probe, x).await, b"mine");
+    });
+}
+
+/// `rm -r` of a delegated directory: its names, removed locally, are
+/// written before the rmdir checks it is empty. A name made there and not
+/// written yet keeps it from going.
+#[test]
+fn a_directory_emptied_locally_is_removed() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(254).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let (c, cname) = delegated_dir_off_shard(&m, "c").await;
+        for f in ["a", "b", "c"] {
+            send(&m, |reply| FsRequest::Unlink { parent: c, name: f.into(), reply }).await.expect("unlink");
+        }
+        send(&m, |reply| FsRequest::Rmdir { parent: ROOT_INO, name: cname.clone().into(), reply }).await.expect("rmdir of an emptied directory");
+        assert_eq!(named(&mut probe, ROOT_INO, &cname).await, None);
+        let e = delegated_dir(&m, "e").await;
+        let z = open_file(&m, e, "z").await;
+        close(&m, z).await;
+        for f in ["a", "b", "c"] {
+            send(&m, |reply| FsRequest::Unlink { parent: e, name: f.into(), reply }).await.expect("unlink");
+        }
+        let r = send(&m, |reply| FsRequest::Rmdir { parent: ROOT_INO, name: "e".into(), reply }).await;
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("ENOTEMPTY")), "{r:?}");
+        assert_eq!(named(&mut probe, e, "z").await, Some(z));
+    });
+}
+
+/// A new file truncated past what waits in memory is written first and
+/// grown in the store.
+#[test]
+fn a_new_file_grown_past_the_memory_cap_goes_to_the_store() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(255).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "big").await;
+        let size = 100u64 << 20;
+        let attr = send(&m, |reply| FsRequest::SetAttr { ino: f, mode: None, uid: None, gid: None, size: Some(size), atime: None, mtime: None, reply })
+            .await
+            .expect("truncate up");
+        assert_eq!(attr.size, size);
+        assert_eq!(stored_inode(&mut probe, f).await.expect("written").size, size);
+        close(&m, f).await;
+    });
+}
+
+/// A directory's fsync writes its batch.
+#[test]
+fn fsyncdir_writes_the_batch() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(256).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        close(&m, f).await;
+        send(&m, |reply| FsRequest::Rename { old_parent: d, old_name: "a".into(), new_parent: d, new_name: "a2".into(), reply }).await.expect("rename");
+        assert_eq!(named(&mut probe, d, "f").await, None);
+        send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await.expect("fsyncdir");
+        assert_eq!(named(&mut probe, d, "f").await, Some(f));
+        assert!(named(&mut probe, d, "a2").await.is_some());
+    });
+}
+
+/// A file open to write and to read across its batch counts each fd in its
+/// role: once both are closed another client can write it.
+#[test]
+fn a_reader_open_across_the_batch_lets_the_file_go() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(257).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        send(&m, |reply| FsRequest::Open { ino: f, flags: 0, reply }).await.expect("open to read");
+        // A writer and a reader open across the batch.
+        written(&m, d).await;
+        send(&m, |reply| FsRequest::Release { ino: f, flags: 0, flush: false, reply }).await.expect("close the reader");
+        close(&m, f).await;
+        let b = FsState::new(&mgr.to_string()).await.unwrap();
+        let r = ino_lease::acquire(&b.client, &b.client_id, f, autumn_rpc::lease_rpc::MODE_WRITE).await.expect("ask");
+        assert!(matches!(r, ino_lease::AcquireResult::Granted(_)), "the mount still holds the file");
+    });
+}
+
+/// A batch refused (the delegation lost at the partition) drops the files
+/// it held: the mount no longer answers for them.
+#[test]
+fn a_lost_delegation_drops_its_files_not_written() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(258).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        write(&m, f, 0, b"lost".to_vec()).await;
+        ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
+        written(&m, d).await;
+        assert!(!m.shards.delegations().held(d));
+        assert!(send(&m, |reply| FsRequest::GetAttr { ino: f, reply }).await.is_err(), "a file never written still answered");
+    });
+}
+
+
+/// A new file unlinked while open (a temporary file) is written first and
+/// goes on as a file unlinked while open: the delegation given back does
+/// not take it, and its last close reclaims it.
+#[test]
+fn a_new_file_unlinked_while_open_outlives_the_delegation() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(259).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut b = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let t = open_file(&m, d, "tmp").await;
+        write(&m, t, 0, b"abc".to_vec()).await;
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "tmp".into(), reply }).await.expect("unlink");
+        // Another client's change recalls the delegation.
+        dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.expect("the other client's create");
+        assert!(!m.shards.delegations().held(d));
+        write(&m, t, 3, b"def".to_vec()).await;
+        send(&m, |reply| FsRequest::Fsync { ino: t, datasync: false, reply }).await.expect("fsync");
+        assert_eq!(first_unit(&mut b, t).await, b"abcdef");
+        assert_eq!(named(&mut b, d, "tmp").await, None);
+        close(&m, t).await;
+        assert!(gone_soon(&mut b, t).await, "not reclaimed at its last close");
+    });
+}
+
+/// A request held back for a directory waits for a batch being written,
+/// not only for one waiting: an rmdir right behind the batch of the
+/// directory's last unlinks finds it empty.
+#[test]
+fn an_rmdir_waits_for_the_batch_being_written() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(260).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let (c, cname) = delegated_dir_off_shard(&m, "c").await;
+        for f in ["a", "b", "c"] {
+            send(&m, |reply| FsRequest::Unlink { parent: c, name: f.into(), reply }).await.expect("unlink");
+        }
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: c });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Rmdir { parent: ROOT_INO, name: cname.clone().into(), reply });
+        compio::time::sleep(Duration::from_millis(300)).await;
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        wait(rx).await.expect("rmdir of a directory emptied by the batch in flight");
+        assert_eq!(named(&mut probe, ROOT_INO, &cname).await, None);
+    });
+}
+
+/// A batch that fails gives the delegation back before the change that
+/// needed it goes the stored way: that change settles the record first.
+#[test]
+fn a_failed_batch_is_settled_before_the_next_change() {
+    use autumn_fs::batch::BATCH_TEST_STOP;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(261).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let x = open_file(&m, d, "x").await;
+        close(&m, x).await;
+        BATCH_TEST_STOP.store(2, Relaxed);
+        // A symlink goes the stored way on the directory's own shard.
+        let l = send(&m, |reply| FsRequest::Symlink { parent: d, name: "l".into(), target: b"x".to_vec(), reply }).await.expect("symlink").ino;
+        BATCH_TEST_STOP.store(0, Relaxed);
+        assert!(p_empty(&mut probe, d).await, "the symlink wrote with the record unsettled");
+        assert_eq!(named(&mut probe, d, "x").await, Some(x));
+        assert_eq!(named(&mut probe, d, "l").await, Some(l));
+    });
+}
+
+/// Subdirectories made in a delegated directory belong to the shards their
+/// names hash to, not all to the directory's: delegated in turn, they do
+/// not share one shard.
+#[test]
+fn subdirectories_of_a_delegated_directory_spread_over_the_shards() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(262).await;
+        let m = mount(mgr).await;
+        let w = delegated_dir(&m, "w").await;
+        for i in 0..8 {
+            let name = format!("s{i}");
+            let ino = mkdir(&m, w, &name).await;
+            assert_eq!(ino % 4, autumn_fuse::shard::name_shard(w, OsStr::new(&name), 4), "{name} ({ino}) on the wrong shard");
+        }
+    });
+}
+
+/// A rename over a delegated subdirectory whose batch is being written
+/// waits for it (on the subdirectory's shard, where the rename's
+/// `RenameOwned` half runs): the subdirectory emptied by that batch is
+/// replaced.
+#[test]
+fn a_rename_over_a_subdirectory_waits_for_its_batch_in_flight() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(263).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        // A subdirectory on another shard than d's.
+        let n = (0..64).map(|i| format!("c{i}")).find(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != d % 4).unwrap();
+        let c = mkdir(&m, d, &n).await;
+        for f in ["a", "b", "c"] {
+            create(&m, c, f).await;
+        }
+        until_held(&m, c).await;
+        for f in ["a", "b", "c"] {
+            send(&m, |reply| FsRequest::Unlink { parent: c, name: f.into(), reply }).await.expect("unlink");
+        }
+        let x = mkdir(&m, d, "x").await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: c });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Rename { old_parent: d, old_name: "x".into(), new_parent: d, new_name: n.clone().into(), reply });
+        compio::time::sleep(Duration::from_millis(300)).await;
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        wait(rx).await.expect("rename over the subdirectory emptied by the batch in flight");
+        assert_eq!(named(&mut probe, d, &n).await, Some(x));
+    });
+}
+
+/// A mkdir in a delegated directory writes the batch first: a name made
+/// there and not written yet is taken.
+#[test]
+fn a_mkdir_sees_the_names_not_written_yet() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(264).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let x = open_file(&m, d, "x").await;
+        close(&m, x).await;
+        let r = send(&m, |reply| FsRequest::Mkdir { parent: d, name: "x".into(), mode: 0o755, reply }).await;
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("EEXIST")), "{:?}", r.map(|a| a.ino));
+        assert_eq!(named(&mut probe, d, "x").await, Some(x));
     });
 }

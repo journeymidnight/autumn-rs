@@ -13,6 +13,7 @@ pub mod bridge;
 pub mod deleg;
 pub mod dispatch;
 pub mod inval;
+pub mod local;
 pub mod ops;
 pub mod prefetch;
 pub mod read_pool;

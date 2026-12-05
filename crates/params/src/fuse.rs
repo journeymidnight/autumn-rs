@@ -58,6 +58,9 @@ crate::params! {
         /// are read once and LOOKUP / READDIR answered from them until
         /// another client changes it.
         dir_delegation: bool = false;
+        /// How long a delegated directory's first local change waits for
+        /// others to join its batch.
+        deleg_batch_delay_ms: u64 = 2, [0, 10_000];
         /// How long a directory's attributes, read or written by this mount,
         /// are answered without a read (0 = always read). Another mount's change
         /// to a directory shows this much later at most.

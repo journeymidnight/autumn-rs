@@ -601,7 +601,7 @@ fn jitter(n: u64) -> u64 {
 /// them. One try on bytes read (a cached guess that loses is retried on bytes
 /// read then, inside `cas_dir`): losing that race is fine, the change that won
 /// landed after this one started; so is comparing against `read`, read before it.
-async fn touch_dir_mtime(state: &mut FsState, dir: u64, read: Option<Vec<u8>>) {
+pub(crate) async fn touch_dir_mtime(state: &mut FsState, dir: u64, read: Option<Vec<u8>>) {
     let (s, ns) = now_ts();
     if state.dir_attrs.as_ref().and_then(|d| d.borrow().mtime_secs(dir)) == Some(s) {
         return;
