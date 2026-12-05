@@ -216,7 +216,13 @@ pub(crate) fn cache_trusted(state: &FsState, ino: u64) -> bool {
     let Some(is) = state.inodes.get(&ino) else {
         return false;
     };
-    let held = state.held_leases.borrow().get(&ino).filter(|l| !l.revoked).map(|l| l.mode);
+    // A directory lease says nothing about the directory's attributes.
+    let held = state
+        .held_leases
+        .borrow()
+        .get(&ino)
+        .filter(|l| !l.revoked && !matches!(l.mode, autumn_rpc::lease_rpc::MODE_DIR_MUTATE | autumn_rpc::lease_rpc::MODE_DIR_DELEG))
+        .map(|l| l.mode);
     is.dirty
         || held == Some(autumn_rpc::lease_rpc::MODE_WRITE)
         || (held.is_some() && !state.meta_invalidated.borrow().contains(&ino))

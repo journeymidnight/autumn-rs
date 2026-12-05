@@ -94,13 +94,15 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
 请求，所以 `autumn-fs` 的所有 `&mut FsState` 代码、drain 漏斗、lease 簿记一个字没改。
 - **每个 inode 只属于一个分片**（`autumn_fs::state::ino_shard` = `ino % N`），按 ino 的请求
   只去它的归属分片，于是同一 inode 的请求保持到达顺序，它的缓存、写缓冲、open/lookup 计数只在
-  一处。跨分片共享的只有按 inode 键的表（`held_leases`、`meta_invalidated`、
+  一处。跨分片共享的只有按 inode 键的表（`held_leases`、`dir_leases`、`dir_pins`、`meta_invalidated`、
   `notify_inval_failed`、`unlinked_open`）和 client / lease 身份——每个 inode 只被它的归属分片
-  碰，所以共享无竞争；lease 后台任务只起一份。其余都是集群里的、只靠 CAS 改的状态：分片之间
-  就像同一棵树上的两个挂载（目录 inode 无 lease，缓存不可信，每次读 KV）。
+  碰，所以共享无竞争（目录租约槽例外：父目录的 `held_leases` 槽被各个名字分片读写，单线程、
+  借用不跨 await，无害）；lease 后台任务只起一份。其余都是集群里的、只靠 CAS 改的状态：分片之间
+  就像同一棵树上的两个挂载（目录 inode 上只有目录租约，不说明属性，缓存不可信，每次读 KV）。
 - **等租约会占住分片**：申请租约遇到要等的情况（强制抢占的宽限、分区重开后的宽限、等数据分区
-  作废确认、分区冻结）在客户端 RPC 超时内等，等的时候这个分片的其他请求排在后面；冲突仍立即
-  EBUSY。按设计接受（推断，未测量对其他 inode 的影响）。
+  作废确认、分区冻结）在客户端 RPC 超时内等，等的时候这个分片的其他请求排在后面；文件租约的冲突仍立即
+  EBUSY。目录租约的冲突（别的客户端在删这个目录、或 rmdir 等别人的 DIR_MUTATE）也在 RPC 超时内
+  等，同样占住分片（fs CLAUDE.md "Directory leases"）。按设计接受（推断，未测量对其他 inode 的影响）。
 - **按名字的请求**（LOOKUP / CREATE / MKDIR / SYMLINK / UNLINK / RMDIR / RENAME）去
   `name_shard(父, 名)`（FNV-1a，同一目录的名字摊开）。CREATE 在那里分配**本片拥有的** ino
   （`meta::alloc_inode` 跳过别片的号，每次从树的计数器 `[0x04]next_inode` 取 N 倍批量），所以本挂载建的文件，之后

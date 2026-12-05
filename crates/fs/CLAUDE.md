@@ -34,6 +34,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery |
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
 | `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease` |
+| `dir_lease.rs` | directory leases: DIR_MUTATE for every name change (cached, renewed, given back idle), EXCLUSIVE to remove a directory, writes under them asked again once when refused |
 | `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction) |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
 | `convert_v7.rs` | schema 5 → 7, run by `autumn-convert fs-v7` |
@@ -381,7 +382,8 @@ Embedding one in the other would make hard links impossible (several names shari
 | `lookup(parent, name)` | 1× Get dirent + 1× Get inode |
 | `readdir(ino)` | paginated Range(prefix=`dirent_prefix(ino)`) + one batched get per page |
 | `getattr(ino)` | 1× Get inode |
-| `mkdir`/`create(parent, name)` | 1× Put inode + 1× CAS dirent (create-only) + 1× Get parent + 1× CAS parent (create: at most once a second per directory); the parent's Get moves before the publish the first time this session meets that directory (`check_parent`) |
+| `mkdir`/`create(parent, name)` | 1× Put inode + 1× CAS dirent (create-only) + 1× Get parent + 1× CAS parent (create: at most once a second per directory); the parent's Get moves before the publish the first time this session meets that directory (`check_parent`); the parent's DIR_MUTATE acquire (with the inode read and the intent-range read on the partition) once per directory per idle period, and its release |
+| `rmdir(parent, name)` | 1× Get dirent + 1× Range (empty?) + the parent's DIR_MUTATE (when not held) + EXCLUSIVE acquire (2 lease records) + Range + CAS delete dirent + Delete inode + release + 1× Get + 1× CAS parent |
 | `link`, `unlink` (file count) | 1× Get + 1× CAS inode (`change_links`); whole-inode writes (flush, truncate) CAS against the bytes this session last saw, else Get + CAS (an unknown outcome is settled by re-reading) |
 | `setattr` (no size change) | with a write fd open here: nothing until the next flush; else 1× CAS of the change applied to the stored bytes (Get first when this session has none) |
 | `unlink(parent, name)` | 1× Get dirent + 1× CAS delete dirent + tombstone + N× Delete extent + 1× Delete inode + 1× Get + 1× CAS parent |
@@ -681,16 +683,89 @@ overwrite the sub-range, write back). Then `InodeMeta.size` is updated.
   deleted by us or unlinked by someone else); the source inode may be left without a name (a leak, no data loss), and the error says so. The error
   message does not carry the user's name: FUSE maps errno by substring. A replaced empty directory has its inode deleted, and the parent directory's
   nlink is adjusted accordingly. Still not atomic (v1 limitation; for rename-over see UNLINK-1).
-  Known limitation (accepted): when rmdir or rename overwrites an empty directory, a name another session creates in that directory between the "is empty" check and
-  the delete loses its entry — create returns success but the file is invisible
-  (a leak; the data stays in the KV). It occurs only with cross-session concurrent rmdir and name creation on the same directory; closing it requires
-  directory-level coordination (mark the directory "being deleted" before checking emptiness, and have the name-creation path re-check the parent after publishing). Reading back
+  A directory that rmdir or rename removes is checked empty under its EXCLUSIVE (see "Directory leases"), so a name another session
+  creates in it waits for the removal and then gets ENOENT; it used to be published into the removed directory and lost. Reading back
   exactly its own value may also be caused by a third session linking the same inode to the same name; rename then treats it as landed
   (needs three or more concurrent parties; accepted). Likewise, if another session changes this name after the copy lands and before the re-read, the re-read misleads:
   unlinked back to the expected value, it publishes again (the name may point at a reclaimed inode); replaced by another value, it is treated as not landed
   and the old name is put back (the source has one extra uncounted name). Closing this requires versioned dirents or a per-attempt nonce; it used to
   return an error and leak here.
   Test: `crates/manager/tests/system_fs_namespace.rs`.
+
+## Directory leases (`dir_lease.rs`)
+
+Every change of a directory's entries made through `dir.rs` or `autumnfs`,
+and of the directory's inode (links, times), is a compare-and-set written
+under the directory's DIR_MUTATE (partition-server
+CLAUDE.md, "Leases issued by this partition"): `dir_lease::compare_put` /
+`compare_put_settled`, which `dir.rs` (create, mkdir, symlink, link, unlink,
+rmdir, rename, `cas_dir`) and `autumnfs put` / `touch` use. DIR_MUTATE has many
+holders at the name's version; a delegation or an EXCLUSIVE granted later
+moves the version, so a write made under an older one is refused
+(`AutumnError::Fenced`): the session forgets the lease, asks again and writes
+once more. The write is a compare-and-set on the name, so asking again and
+retrying the write decides again on the name as it is; the operation's earlier
+reads need no redo (the emptiness checks that would are made under EXCLUSIVE).
+An attempt of unknown outcome before the refusal is still settled after it
+(`compare_put_settled` carries `unsure` across). An error after which nothing
+was written (the lease not had, or refused twice) is `NotWritten`: a create
+deletes the inode it wrote, a rename puts the old name back. A directory's own
+chmod / chown / utimens (`meta::put_inode`) is not under its lease: a
+compare-and-set of the whole inode, anonymous.
+
+- **Held**: a slot `mode = MODE_DIR_MUTATE` in `held_leases`, renewed by the
+  heartbeat and dropped when not held (like a READ slot), and its last use in
+  `dir_leases`. Before each heartbeat the task gives back a slot unused for
+  5 s (`dir_lease::IDLE`, `take_idle`), so a client that changed a directory
+  once holds its removal off for at most that plus a heartbeat period (10 s
+  at the defaults). `meta::cache_trusted` ignores directory slots: they say
+  nothing about the directory's attributes. A session that runs no heartbeat gives them
+  back when it ends (`give_back_all`, `autumnfs`).
+- **Asking** (`with_value`, `pending_suffix = INTENT_SUFFIX`): a directory
+  that is gone answers ENOENT (a create into it deletes the inode it wrote); a
+  conflict (another client's EXCLUSIVE: a removal, a settlement) is waited out
+  within the RPC timeout, then EBUSY; a recall waits on the partition.
+  Pending intent records (`key::intent_prefix`, beside the directory's inode)
+  refuse the change with EIO until they are settled; a range a split cut is
+  held without the partition's read and read here across partitions (the
+  grant waited for older words to be taken back, so nothing an earlier holder
+  sent lands after the read).
+- **Removing a directory** (rmdir, rename over an empty one): a directory
+  with a name in it is refused ENOTEMPTY at once, without a lease (that answer
+  is final). Otherwise its EXCLUSIVE is held from before the check that it is
+  empty until its inode is deleted (under the EXCLUSIVE), then given back; the
+  parent's lease is taken first, so the EXCLUSIVE, which nothing renews, is
+  held only for the check, the name and the inode. A create in it waits
+  (Conflict), then finds it gone. Another client holding its DIR_MUTATE
+  (changing it now, or within the last ~10 s) holds the removal off up to the
+  RPC timeout, then EBUSY; on a mount that wait can reach the reply timeout
+  (30 s), after which the kernel answers EIO and drops its directory locks
+  while the removal still runs. EXCLUSIVE waits out the partition's grace
+  after an open (6 s).
+- **Rename** takes both parents' leases before the old name goes, so neither
+  can be removed under the move; a new name refused for its lease puts the
+  old name back. Its parents (and an rmdir's parent while it waits for
+  EXCLUSIVE) are pinned (`dir_lease::pin`): the idle release leaves their
+  leases until the operation ends. A release the heartbeat already sent is
+  not stopped by a pin, and names no version: arriving after the operation
+  asked again, it drops the fresh grant at the partition. The next write is
+  then refused for the lease and the operation undoes what it can (the old
+  name back), so it is a weaker hold, not a lost name. A link takes the lease before its count
+  moves, and moves it back when the name is not written.
+- **Not yet under it**: the S3 gateway's names (`publish.rs`: publish, delete,
+  `ensure_dirs`, multipart Complete) are written under the session's lease
+  only, so an S3 PUT into a directory being removed can still lose its name.
+- Tests: `crates/manager/tests/system_fs_dir_leases.rs` (a move into a
+  directory being removed keeps its name; a refused create leaves no inode; a
+  non-empty directory refused at once; rmdir and rename over
+  a directory racing a create in it, a hold right after the emptiness check
+  `EMPTY_DIR_TEST_HOLD`: the create waits and gets ENOENT, no name left; a
+  lease dropped at the partition asked for again; an idle lease given back
+  and the removal it held off going through; intent records refusing a
+  change). Each red without its mechanism; where two layers protect the same
+  property (a create's and a link's lease before the write and their undo on
+  `NotWritten`, a rename's leases before the old name goes and its old name
+  put back), only with both removed.
 
 ## Per-session lease + cross-frontend fencing
 

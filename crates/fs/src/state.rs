@@ -126,6 +126,13 @@ pub struct FsState {
     /// Per-inode lease refcount + mode + version. Open allocates;
     /// Release decrements; 1→0 releases the lease.
     pub held_leases: Rc<RefCell<HashMap<u64, FuseLease>>>,
+    /// The directories whose DIR_MUTATE sits in `held_leases`, with its last
+    /// use (`dir_lease`); the heartbeat task releases one idle for
+    /// `dir_lease::IDLE`.
+    pub dir_leases: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
+    /// Directories an operation is using across a wait (`dir_lease::pin`):
+    /// their leases are not released idle.
+    pub dir_pins: Rc<RefCell<HashMap<u64, u32>>>,
 
     /// Sticky set of inos whose
     /// most recent `notify_inval_inode` kernel call FAILED. The
@@ -385,6 +392,8 @@ impl FsState {
             known_dirs: HashSet::new(),
             client_id,
             held_leases: Rc::new(RefCell::new(HashMap::new())),
+            dir_leases: Rc::new(RefCell::new(HashMap::new())),
+            dir_pins: Rc::new(RefCell::new(HashMap::new())),
             notify_inval_failed: Rc::new(RefCell::new(HashSet::new())),
             kernel_invalidator: RefCell::new(None),
             page_cache_generation: HashMap::new(),
@@ -412,6 +421,8 @@ impl FsState {
             client: self.client.clone(),
             client_id: self.client_id.clone(),
             held_leases: self.held_leases.clone(),
+            dir_leases: self.dir_leases.clone(),
+            dir_pins: self.dir_pins.clone(),
             notify_inval_failed: self.notify_inval_failed.clone(),
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
             meta_invalidated: self.meta_invalidated.clone(),

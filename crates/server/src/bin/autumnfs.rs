@@ -199,7 +199,7 @@ fn main() -> Result<()> {
         let mut state = FsState::from_client(cluster, format!("autumnfs-{host}"));
         meta::ensure_root(&mut state).await?;
 
-        match cmd {
+        let done = match cmd {
             Cmd::Ls { path, long } => cmd_ls(&mut state, &path, long).await,
             Cmd::Stat { path } => cmd_stat(&mut state, &path).await,
             Cmd::Mkdir { path } => cmd_mkdir(&mut state, &path).await,
@@ -214,7 +214,10 @@ fn main() -> Result<()> {
             Cmd::Touch { path } => cmd_touch(&mut state, &path).await,
             Cmd::Symlink { target, path } => cmd_symlink(&mut state, &target, &path).await,
             Cmd::Readlink { path } => cmd_readlink(&mut state, &path).await,
-        }
+        };
+        // No heartbeat runs here: hand the directory leases back now.
+        autumn_fs::dir_lease::give_back_all(&state).await;
+        done
     })
 }
 
@@ -767,12 +770,14 @@ fn read_full_chunk_into(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<us
 }
 
 async fn write_file_from_reader(
-    cluster: &ClusterClient,
+    state: &mut FsState,
     parent_ino: u64,
     leaf: &[u8],
     data_reader: impl Read,
     stripe: Option<StripeLayout>,
 ) -> Result<u64> {
+    let cluster = state.client.clone();
+    let cluster = &*cluster;
     let new_ino = alloc_inode(cluster).await?;
     // Extents and the inode are written BEFORE the dirent names them, so a
     // failure up to the dirent leaves only unreachable keys: every written
@@ -784,9 +789,11 @@ async fn write_file_from_reader(
         // Only if the name is still free: a name taken meanwhile is kept.
         Ok(()) => {
             let dirent = schema::encode_dirent(&DirentValue { child_inode: new_ino, file_type: DT_REG });
-            match dir::compare_put_settled(cluster, &key::dirent_key(parent_ino, leaf), None, &dirent).await {
+            // Under the directory's lease, like every name change.
+            match autumn_fs::dir_lease::compare_put_settled(state, parent_ino, &key::dirent_key(parent_ino, leaf), None, &dirent).await {
                 Ok(true) => return Ok(new_ino),
                 Ok(false) => anyhow!("destination already exists"),
+                Err(e) if autumn_fs::dir_lease::not_written(&e) => e,
                 // A copy may still land and name the inode: its keys stay.
                 Err(e) => return Err(e.context(format!("ino {new_ino} may be named; its keys are kept"))),
             }
@@ -971,7 +978,7 @@ async fn cmd_put(state: &mut FsState, local: &PathBuf, remote: &str) -> Result<(
         .as_ref()
         .map(|s| format!(" (striped ×{} lanes)", s.lanes))
         .unwrap_or_default();
-    let ino = write_file_from_reader(cluster, parent_ino, &leaf, f, stripe).await?;
+    let ino = write_file_from_reader(state, parent_ino, &leaf, f, stripe).await?;
     println!("uploaded → ino {ino}{striped_note}");
     Ok(())
 }
@@ -990,7 +997,7 @@ async fn cmd_touch(state: &mut FsState, path: &str) -> Result<()> {
     let cluster = state.client.clone();
     // Striped like a put, so a mount's later writes spread too.
     let stripe = Some(declared_stripe_geom(&cluster).await?).filter(|g| g.lanes >= 2);
-    let ino = write_file_from_reader(&cluster, parent, &name, std::io::empty(), stripe).await?;
+    let ino = write_file_from_reader(state, parent, &name, std::io::empty(), stripe).await?;
     println!("touched → ino {ino}");
     Ok(())
 }

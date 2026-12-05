@@ -512,14 +512,14 @@ async fn cas_dir_once(
     if new == old && !guessed {
         return Ok(true);
     }
-    let swapped = match state.client.compare_put(&k, Some(&old), Some(bytes::Bytes::copy_from_slice(&new)), WriteOptions::default()).await {
+    let swapped = match crate::dir_lease::compare_put(state, dir, &k, Some(&old), Some(bytes::Bytes::copy_from_slice(&new))).await {
         Ok(s) => s,
         Err(e) => {
             // It may have landed unseen.
             if let Some(d) = &state.dir_attrs {
                 d.borrow_mut().forget(dir);
             }
-            return Err(anyhow!("KV compare_put: {e}"));
+            return Err(e);
         }
     };
     if swapped {
@@ -635,13 +635,21 @@ async fn create_child_at(
     // No existence check first: the create-only publish decides, and the
     // kernel looked the name up before asking.
     let dk = key::dirent_key(parent, name.as_encoded_bytes());
+    // The lease first: a directory gone or busy refuses before any write.
+    crate::dir_lease::mutate(state, parent).await?;
     put_new_inode(state, ino, &meta).await?;
     let dv = schema::encode_dirent(&DirentValue { child_inode: ino, file_type });
-    let created = state
-        .client
-        .compare_put(&dk, None, Some(bytes::Bytes::copy_from_slice(&dv)), WriteOptions::default())
-        .await
-        .map_err(|e| anyhow!("KV compare_put: {e}"))?;
+    let created = match crate::dir_lease::compare_put(state, parent, &dk, None, Some(bytes::Bytes::copy_from_slice(&dv))).await {
+        Ok(c) => c,
+        // Nothing names the inode.
+        Err(e) if crate::dir_lease::not_written(&e) => {
+            if let Err(d) = state.kv_delete(&key::inode_key(ino)).await {
+                tracing::warn!(ino, error = %d, "inode of a refused create not deleted");
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if !created {
         state.kv_delete(&key::inode_key(ino)).await?;
         return Err(anyhow!("EEXIST"));
@@ -734,7 +742,10 @@ pub async fn readlink(state: &mut FsState, ino: u64) -> Result<Vec<u8>> {
     }
 }
 
-/// Remove a directory (must be empty).
+/// Remove a directory (must be empty). Its EXCLUSIVE is held from before the
+/// check that it is empty until its inode is gone: a name created in it
+/// meanwhile (under its DIR_MUTATE) is refused until then, and asked again
+/// finds the directory gone.
 pub async fn rmdir(state: &mut FsState, parent: u64, name: &OsStr) -> Result<()> {
     let dk = key::dirent_key(parent, name.as_encoded_bytes());
     let mut removed = None;
@@ -744,33 +755,79 @@ pub async fn rmdir(state: &mut FsState, parent: u64, name: &OsStr) -> Result<()>
         if dirent.file_type != DT_DIR {
             return Err(anyhow!("ENOTDIR"));
         }
-        let prefix = key::dirent_prefix(dirent.child_inode);
-        if !state.kv_range_keys(&prefix, &prefix, 1).await?.is_empty() {
+        // Not empty is final without a lease; empty is checked again under
+        // EXCLUSIVE. The parent's lease first, so the name goes without a
+        // wait while the EXCLUSIVE (not renewed) is held.
+        if !is_empty_dir(state, dirent.child_inode).await? {
             return Err(anyhow!("ENOTEMPTY"));
         }
+        let _using = crate::dir_lease::pin(state, &[parent]);
+        crate::dir_lease::mutate(state, parent).await?;
+        // Gone meanwhile: the name is read again.
+        let Some(x) = crate::dir_lease::exclusive(state, dirent.child_inode).await? else { continue };
+        let done = remove_empty_dir(state, parent, &dk, &v, dirent.child_inode, x).await;
+        crate::dir_lease::give_back(state, dirent.child_inode).await;
         // Only the name as read: one renamed or replaced meanwhile is not
         // ours to remove, nor is its inode.
-        if remove_name(state, &dk, &v).await? {
+        if done? {
             removed = Some(dirent);
             break;
         }
     }
-    let dirent = removed.ok_or_else(|| anyhow!("EBUSY: the name kept changing"))?;
-    state.inodes.remove(&dirent.child_inode);
-    state.known_dirs.remove(&dirent.child_inode);
-    if let Some(d) = &state.dir_attrs {
-        d.borrow_mut().forget(dirent.child_inode);
-    }
-    // After the commit point (the name is gone): a failure leaks the inode.
-    if let Err(e) = state.kv_delete(&key::inode_key(dirent.child_inode)).await {
-        tracing::warn!(ino = dirent.child_inode, error = %e, "removed directory's inode not deleted");
-    }
+    removed.ok_or_else(|| anyhow!("EBUSY: the name kept changing"))?;
     update_dir(state, parent, None, |m| {
         add_links(m, -1);
         touch(m);
     })
     .await;
     Ok(())
+}
+
+/// Under `dir`'s EXCLUSIVE `x`: removes the name `dk` (holding `v`) of the
+/// empty directory `dir`, then its inode. `Ok(false)`: the name changed.
+async fn remove_empty_dir(state: &mut FsState, parent: u64, dk: &[u8], v: &[u8], dir: u64, x: crate::ino_lease::InoLease) -> Result<bool> {
+    if !is_empty_dir(state, dir).await? {
+        return Err(anyhow!("ENOTEMPTY"));
+    }
+    empty_dir_test_hold().await;
+    if !remove_name(state, parent, dk, v).await? {
+        return Ok(false);
+    }
+    forget_dir(state, dir);
+    // After the commit point (the name is gone): a failure leaks the inode.
+    if let Err(e) = state.client.delete(&key::inode_key(dir), WriteOptions::fenced(x)).await {
+        tracing::warn!(ino = dir, error = %e, "removed directory's inode not deleted");
+    }
+    Ok(true)
+}
+
+/// Test-only: while set, a removal of an empty directory stops right after
+/// the check that it is empty (`EMPTY_DIR_TEST_HELD` says one did).
+#[doc(hidden)]
+pub static EMPTY_DIR_TEST_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static EMPTY_DIR_TEST_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn empty_dir_test_hold() {
+    use std::sync::atomic::Ordering::Relaxed;
+    while EMPTY_DIR_TEST_HOLD.load(Relaxed) {
+        EMPTY_DIR_TEST_HELD.store(true, Relaxed);
+        compio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn is_empty_dir(state: &mut FsState, dir: u64) -> Result<bool> {
+    let prefix = key::dirent_prefix(dir);
+    Ok(state.kv_range_keys(&prefix, &prefix, 1).await?.is_empty())
+}
+
+/// Drops what this session cached of a removed directory.
+fn forget_dir(state: &mut FsState, dir: u64) {
+    state.inodes.remove(&dir);
+    state.known_dirs.remove(&dir);
+    if let Some(d) = &state.dir_attrs {
+        d.borrow_mut().forget(dir);
+    }
 }
 
 /// Unlink a file or symbolic link (drop one name; reap data when it becomes
@@ -799,7 +856,7 @@ pub async fn unlink_read(state: &mut FsState, parent: u64, name: &OsStr, mut rea
         if dirent.file_type == DT_DIR {
             return Err(anyhow!("EISDIR"));
         }
-        if remove_name(state, &dk, &v).await? {
+        if remove_name(state, parent, &dk, &v).await? {
             removed = Some(dirent);
             break;
         }
@@ -815,13 +872,9 @@ pub async fn unlink_read(state: &mut FsState, parent: u64, name: &OsStr, mut rea
     Ok(())
 }
 
-/// Deletes the name `dk` if it still holds `v`.
-async fn remove_name(state: &mut FsState, dk: &[u8], v: &[u8]) -> Result<bool> {
-    state
-        .client
-        .compare_put(dk, Some(v), None, WriteOptions::default())
-        .await
-        .map_err(|e| anyhow!("KV compare_put: {e}"))
+/// Deletes the name `dk` in `dir` if it still holds `v`.
+async fn remove_name(state: &mut FsState, dir: u64, dk: &[u8], v: &[u8]) -> Result<bool> {
+    crate::dir_lease::compare_put(state, dir, dk, Some(v), None).await
 }
 
 /// Add a name to a regular file. The directory entry is create-only so two
@@ -842,12 +895,24 @@ pub async fn link(state: &mut FsState, ino: u64, parent: u64, name: &OsStr) -> R
     if state.kv_get_opt(&key).await?.is_some() {
         return Err(anyhow!("EEXIST"));
     }
+    // The lease first: a directory gone or busy refuses before the count moves.
+    crate::dir_lease::mutate(state, parent).await?;
     let inode = change_links(state, ino, 1).await?;
     let value = schema::encode_dirent(&DirentValue {
         child_inode: ino,
         file_type: DT_REG,
     });
-    let created = state.client.compare_put(&key, None, Some(bytes::Bytes::copy_from_slice(&value)), WriteOptions::default()).await?;
+    let created = match crate::dir_lease::compare_put(state, parent, &key, None, Some(bytes::Bytes::copy_from_slice(&value))).await {
+        Ok(c) => c,
+        // No name was added: the count goes back.
+        Err(e) if crate::dir_lease::not_written(&e) => {
+            if change_links(state, ino, -1).await?.nlink == 0 {
+                crate::extent::remove_unreachable_inode(state, ino).await?;
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if !created {
         // A retry after a lost ACK can see our own inode. Never decrement a
         // reference whose publication might already have succeeded.
@@ -873,9 +938,14 @@ enum Onto {
     Same,
 }
 
+/// The EXCLUSIVE a rename holds on the empty directory it replaces.
+type Replacing = Option<(u64, crate::ino_lease::InoLease)>;
+
 /// The new name may hold nothing, a file (a file replaces it) or an empty
-/// directory (a directory replaces it); anything else is refused.
-async fn rename_onto(state: &mut FsState, source: &DirentValue, target: Option<&[u8]>) -> Result<Onto> {
+/// directory (a directory replaces it); anything else is refused. A directory
+/// is checked empty under its EXCLUSIVE (`replacing`, held until the rename
+/// ends), so nothing is created in it before it is gone.
+async fn rename_onto(state: &mut FsState, source: &DirentValue, target: Option<&[u8]>, replacing: &mut Replacing) -> Result<Onto> {
     let Some(tv) = target else { return Ok(Onto::Free) };
     let t = schema::decode_dirent(tv).map_err(|e| anyhow!("{}", e))?;
     // POSIX: two names of one inode (or one path twice) is a no-op
@@ -887,8 +957,22 @@ async fn rename_onto(state: &mut FsState, source: &DirentValue, target: Option<&
         (true, false) => Err(anyhow!("ENOTDIR")),
         (false, true) => Err(anyhow!("EISDIR")),
         (true, true) => {
-            let prefix = key::dirent_prefix(t.child_inode);
-            if state.kv_range_keys(&prefix, &prefix, 1).await?.is_empty() {
+            // Not empty is final without a lease.
+            if !is_empty_dir(state, t.child_inode).await? {
+                return Err(anyhow!("ENOTEMPTY"));
+            }
+            if replacing.is_some_and(|(d, _)| d != t.child_inode) {
+                let (d, _) = replacing.take().expect("checked");
+                crate::dir_lease::give_back(state, d).await;
+            }
+            if replacing.is_none() {
+                // Removed meanwhile: the name no longer holds it, which the
+                // compare-and-set of the new name finds.
+                let Some(x) = crate::dir_lease::exclusive(state, t.child_inode).await? else { return Ok(Onto::Free) };
+                *replacing = Some((t.child_inode, x));
+            }
+            if is_empty_dir(state, t.child_inode).await? {
+                empty_dir_test_hold().await;
                 Ok(Onto::Replace(t))
             } else {
                 Err(anyhow!("ENOTEMPTY"))
@@ -910,20 +994,45 @@ pub async fn rename(
     new_parent: u64,
     new_name: &OsStr,
 ) -> Result<()> {
+    let mut replacing = None;
+    let r = rename_holding(state, old_parent, old_name, new_parent, new_name, &mut replacing).await;
+    if let Some((d, _)) = replacing {
+        crate::dir_lease::give_back(state, d).await;
+    }
+    r
+}
+
+async fn rename_holding(
+    state: &mut FsState,
+    old_parent: u64,
+    old_name: &OsStr,
+    new_parent: u64,
+    new_name: &OsStr,
+    replacing: &mut Replacing,
+) -> Result<()> {
     let old_dk = key::dirent_key(old_parent, old_name.as_encoded_bytes());
     let new_dk = key::dirent_key(new_parent, new_name.as_encoded_bytes());
     let new_read = check_parent(state, new_parent).await?;
+    // Both directories' leases before the old name goes: held (and kept from
+    // the idle release while this runs), neither can be removed under the
+    // move.
+    let _using = crate::dir_lease::pin(state, &[old_parent, new_parent]);
+    crate::dir_lease::mutate(state, old_parent).await?;
+    crate::dir_lease::mutate(state, new_parent).await?;
     let mut removed = None;
     for _ in 0..8 {
         let v = state.kv_get_opt(&old_dk).await?.ok_or_else(|| anyhow!("ENOENT"))?;
         let source: DirentValue = schema::decode_dirent(&v).map_err(|e| anyhow!("{}", e))?;
         let target = state.kv_get_opt(&new_dk).await?;
-        if let Onto::Same = rename_onto(state, &source, target.as_deref()).await? {
+        if let Onto::Same = rename_onto(state, &source, target.as_deref(), replacing).await? {
             return Ok(());
         }
-        let removed_now = remove_name(state, &old_dk, &v)
-            .await
-            .map_err(|e| anyhow!("rename: {e}; inode {} may have no name", source.child_inode))?;
+        let removed_now = match remove_name(state, old_parent, &old_dk, &v).await {
+            Ok(r) => r,
+            // Nothing written: the old name is where it was.
+            Err(e) if crate::dir_lease::not_written(&e) => return Err(e),
+            Err(e) => return Err(anyhow!("rename: {e}; inode {} may have no name", source.child_inode)),
+        };
         if removed_now {
             removed = Some((v, source));
             break;
@@ -935,25 +1044,35 @@ pub async fn rename(
     let gone = |e| anyhow!("rename: {e}; inode {} may have no name", source.child_inode);
     for _ in 0..8 {
         let target = state.kv_get_opt(&new_dk).await.map_err(gone)?;
-        let replaced = match rename_onto(state, &source, target.as_deref()).await {
+        let replaced = match rename_onto(state, &source, target.as_deref(), replacing).await {
             Ok(Onto::Free) => None,
             Ok(Onto::Replace(t)) => Some(t),
             // Refused now, or the new name came to name the source too: the
             // old name goes back.
             r @ (Ok(Onto::Same) | Err(_)) => {
-                if !compare_put_settled(&state.client, &old_dk, None, &v).await.map_err(gone)? {
+                if !crate::dir_lease::compare_put_settled(state, old_parent, &old_dk, None, &v).await.map_err(gone)? {
                     return Err(gone(anyhow!("its name was taken while it was being moved")));
                 }
                 return r.map(drop);
             }
         };
-        if !compare_put_settled(&state.client, &new_dk, target.as_deref(), &v).await.map_err(gone)? {
-            continue;
+        match crate::dir_lease::compare_put_settled(state, new_parent, &new_dk, target.as_deref(), &v).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            // Not published: the old name goes back.
+            Err(e) if crate::dir_lease::not_written(&e) => {
+                if !crate::dir_lease::compare_put_settled(state, old_parent, &old_dk, None, &v).await.map_err(gone)? {
+                    return Err(gone(anyhow!("its name was taken while it was being moved")));
+                }
+                return Err(e);
+            }
+            Err(e) => return Err(gone(e)),
         }
-        return finish_rename(state, old_parent, new_parent, new_read, source.file_type == DT_DIR, replaced).await;
+        let x = replacing.map(|(_, x)| x);
+        return finish_rename(state, old_parent, new_parent, new_read, source.file_type == DT_DIR, replaced, x).await;
     }
     // Every try lost to a definite conflict, so nothing was published.
-    if !compare_put_settled(&state.client, &old_dk, None, &v).await.map_err(gone)? {
+    if !crate::dir_lease::compare_put_settled(state, old_parent, &old_dk, None, &v).await.map_err(gone)? {
         return Err(gone(anyhow!("its name was taken while it was being moved")));
     }
     Err(anyhow!("EBUSY: the new name kept changing"))
@@ -973,6 +1092,13 @@ pub const SETTLE_TEST_LANDS_LATE: u8 = 2;
 #[doc(hidden)]
 pub static SETTLE_TEST_LATE_LANDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A KV compare-and-set's error: the text says why (errno mapping reads it),
+/// and the chain keeps the `AutumnError` (a lease refusal is told apart by it).
+pub(crate) fn kv_compare_put_error(e: autumn_client::AutumnError) -> anyhow::Error {
+    let text = format!("KV compare_put: {e}");
+    anyhow::Error::new(e).context(text)
+}
+
 /// Compare-and-sets the name `dk` from `expected` to `value`, settling an
 /// unknown outcome by reading again: `value` means it landed; `expected`
 /// means it has not, and the same compare-and-set goes again (of copies
@@ -981,17 +1107,21 @@ pub static SETTLE_TEST_LATE_LANDED: std::sync::atomic::AtomicBool = std::sync::a
 /// is settled the same way: it may have been refused by the earlier copy.
 /// This holds while no other session writes the name in the window; one
 /// that does can make the read-back mislead (fs CLAUDE.md, rename).
+/// `unsure` is the caller's: an attempt it carries in as unknown (one made
+/// before a lease was asked for again) is settled the same way.
 pub async fn compare_put_settled(
     client: &autumn_client::ClusterClient,
     dk: &[u8],
     expected: Option<&[u8]>,
     value: &[u8],
+    opts: WriteOptions,
+    unsure: &mut bool,
 ) -> Result<bool> {
     use std::sync::atomic::Ordering::Relaxed;
-    let (mut unsure, mut held) = (false, false);
+    let mut held = false;
     for _ in 0..8 {
         if std::mem::take(&mut held) {
-            let landed = client.compare_put(dk, expected, Some(bytes::Bytes::copy_from_slice(value)), WriteOptions::default()).await.map_err(|e| anyhow!("KV compare_put: {e}"))?;
+            let landed = client.compare_put(dk, expected, Some(bytes::Bytes::copy_from_slice(value)), opts.clone()).await.map_err(kv_compare_put_error)?;
             SETTLE_TEST_LATE_LANDED.store(landed, Relaxed);
         }
         let fault = match SETTLE_TEST_FAULT.load(Relaxed) {
@@ -1002,13 +1132,13 @@ pub async fn compare_put_settled(
             held = fault == SETTLE_TEST_LANDS_LATE;
             Err(autumn_client::AutumnError::OutcomeUnknown("not sent (test)".into()))
         } else {
-            client.compare_put(dk, expected, Some(bytes::Bytes::copy_from_slice(value)), WriteOptions::default()).await
+            client.compare_put(dk, expected, Some(bytes::Bytes::copy_from_slice(value)), opts.clone()).await
         };
         match sent {
             Ok(true) => return Ok(true),
-            Ok(false) if !unsure => return Ok(false),
+            Ok(false) if !*unsure => return Ok(false),
             Ok(false) | Err(autumn_client::AutumnError::OutcomeUnknown(_)) => {
-                unsure = true;
+                *unsure = true;
                 let now = client.get(dk).await.map_err(|e| anyhow!("KV get: {e}"))?;
                 if now.as_deref() == Some(value) {
                     return Ok(true);
@@ -1017,7 +1147,7 @@ pub async fn compare_put_settled(
                     return Ok(false);
                 }
             }
-            Err(e) => return Err(anyhow!("KV compare_put: {e}")),
+            Err(e) => return Err(kv_compare_put_error(e)),
         }
     }
     Err(anyhow!("outcome unknown: the name never settled"))
@@ -1033,17 +1163,15 @@ async fn finish_rename(
     new_read: Option<Vec<u8>>,
     moved_dir: bool,
     replaced: Option<DirentValue>,
+    replacing: Option<crate::ino_lease::InoLease>,
 ) -> Result<()> {
     let mut replaced_dir = false;
     match replaced {
         Some(t) if t.file_type == DT_DIR => {
-            // Checked empty; nothing else names it now.
-            state.inodes.remove(&t.child_inode);
-            state.known_dirs.remove(&t.child_inode);
-            if let Some(d) = &state.dir_attrs {
-                d.borrow_mut().forget(t.child_inode);
-            }
-            if let Err(e) = state.kv_delete(&key::inode_key(t.child_inode)).await {
+            // Checked empty under its EXCLUSIVE; nothing else names it now.
+            forget_dir(state, t.child_inode);
+            let x = replacing.expect("a replaced directory is held EXCLUSIVE");
+            if let Err(e) = state.client.delete(&key::inode_key(t.child_inode), WriteOptions::fenced(x)).await {
                 tracing::warn!(ino = t.child_inode, error = %e, "replaced directory's inode not deleted");
             }
             replaced_dir = true;

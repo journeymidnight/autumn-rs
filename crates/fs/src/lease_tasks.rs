@@ -165,6 +165,8 @@ struct Tasks {
     client: Rc<autumn_client::ClusterClient>,
     holder: Rc<crate::ino_lease::LeaseHolder>,
     held: Rc<Held>,
+    dir_leases: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
+    dir_pins: Rc<RefCell<HashMap<u64, u32>>>,
     stale: Rc<RefCell<HashSet<u64>>>,
     invalidator: Option<InodeInvalidator>,
 }
@@ -179,8 +181,11 @@ impl Tasks {
     }
 
     /// One heartbeat for every held lease: a revoked slot is kept only so its
-    /// flush is refused, so it is not renewed.
+    /// flush is refused, so it is not renewed. A directory's DIR_MUTATE idle
+    /// for `dir_lease::IDLE` is given back first.
     async fn heartbeat(&self) {
+        let idle = crate::dir_lease::take_idle(&self.held, &self.dir_leases, &self.dir_pins, std::time::Instant::now());
+        self.release_each(&idle, "an idle directory lease").await;
         let inos: Vec<u64> = self.held.borrow().iter().filter(|(_, l)| !l.revoked).map(|(ino, _)| *ino).collect();
         if inos.is_empty() {
             return;
@@ -273,6 +278,8 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
         client: state.client.clone(),
         holder: state.client_id.clone(),
         held: state.held_leases.clone(),
+        dir_leases: state.dir_leases.clone(),
+        dir_pins: state.dir_pins.clone(),
         stale: state.meta_invalidated.clone(),
         invalidator,
     };

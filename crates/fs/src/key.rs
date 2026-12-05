@@ -66,6 +66,18 @@ pub fn inode_key(ino: u64) -> Vec<u8> {
     meta_key(ino, META_INODE, 0)
 }
 
+/// The byte after a directory's inode key that starts its intent records:
+/// `[0x06][h(dir)][0x03][dir BE][0x02][batch BE]`, beside the inode (a
+/// striped file's first unit takes `0x01`).
+pub const INTENT_SUFFIX: u8 = 0x02;
+
+/// Every intent record of directory `dir`.
+pub fn intent_prefix(dir: u64) -> Vec<u8> {
+    let mut k = inode_key(dir);
+    k.push(INTENT_SUFFIX);
+    k
+}
+
 /// The first unit of a striped file, `[0x06][h(ino)][0x03][ino BE][0x01]`:
 /// the inode key plus one byte, so it sorts right after its inode and a split
 /// separates the two only when cut exactly between them. The file's other
