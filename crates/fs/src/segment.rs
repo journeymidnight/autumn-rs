@@ -823,7 +823,7 @@ pub async fn garbage_page(state: &mut FsState) -> Result<Vec<u64>> {
 /// and the next sweep retries. On a mount's shards it runs on the inode's
 /// owner, like `extent::sweep_unlink_tombstone`.
 pub async fn sweep_garbage_of(state: &mut FsState, ino: u64) -> bool {
-    if state.held_leases.borrow().contains_key(&ino) {
+    if state.open_here_or_held(ino) {
         return false;
     }
     match reclaim_live(state, ino).await {

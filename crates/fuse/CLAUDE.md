@@ -77,8 +77,8 @@
   与以前 std channel 断开时 `call_sync` 立即报错相同。
 - READ 仍是原来的 `ReplyData` 直传路径（读池执行、自带超时），不经 `Deadlines`；排队与
   `read::prepare` 不在超时内（与改动前相同）。
-- 超时只答内核：一个超时后才完成的 CREATE / OPEN 仍会留下租约和 `open_count`，内核却没有对应
-  的 fd（与改动前 `call_sync` 超时相同）。
+- 超时只答内核：一个超时后才完成的 CREATE / OPEN 仍会留下租约、`open_count` 和 `open_here` 的计数，内核却没有
+  对应的 fd（与改动前 `call_sync` 超时相同）；这个文件之后被本挂载删掉时，数据要到重新挂载才回收。
 - **信号屏蔽必须在建任何线程之前**（`main.rs`，在 `AutumnFs::new` 启动超时线程之前）：漏屏蔽的
   线程会以 SIGTERM 的默认动作杀掉进程，不走 `shutdown_on_signal`，碰上在途的失效通知就留僵尸。
   第一版就这样漏了，`scripts/fuse_inval_deadlock.sh` 第 5 轮抓到；脚本现在每轮还检查日志里有
@@ -97,7 +97,7 @@ compio 线程上（瓶颈是往返延迟不是 CPU：8 写者时 compio 线程 C
 - **每个 inode 只属于一个分片**（`autumn_fs::state::ino_shard` = `ino % N`），按 ino 的请求
   只去它的归属分片，于是同一 inode 的请求保持到达顺序，它的缓存、写缓冲、open/lookup 计数只在
   一处。跨分片共享的只有按 inode 键的表（`held_leases`、`dir_leases`、`dir_pins`、`meta_invalidated`、
-  `notify_inval_failed`、`unlinked_open`）和 client / lease 身份——每个 inode 只被它的归属分片
+  `notify_inval_failed`、`unlinked_open`、`open_here`）和 client / lease 身份——每个 inode 只被它的归属分片
   碰，所以共享无竞争（目录租约槽例外：父目录的 `held_leases` 槽被各个名字分片读写，单线程、
   借用不跨 await，无害）；lease 后台任务只起一份。其余都是集群里的、只靠 CAS 改的状态：分片之间
   就像同一棵树上的两个挂载（目录 inode 上只有目录租约，不说明属性，缓存不可信，每次读 KV）。
@@ -302,10 +302,8 @@ MKDIR、SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写
   回收或记进 `unlinked_open`）、目录 mtime → 删记录
   （删不掉只记日志：存储已完整，留下的记录结算出来什么都不变）。数据从本地文件里移出，不复制。批号 = 授予版本
   << 20 | 本次授予的批序号。还开着的文件与批并行申请租约（有写 fd 要 WRITE，只有读 fd 要 READ；名字公开前
-  没人能抢新 inode），写完后按角色建槽位和 `InodeState`，之后走普通路径。申请失败时槽位记为已撤销（同租约丢失：
-  WRITE 被拒）：有槽位，本挂载的删除才等 close（`unlinked_open`），否则数据在 fd 下被回收。只护到第一次 close：
-  已撤销的槽位在任何一次 RELEASE 时整个删掉（`compute_release_action`），长轮询丢失也删 READ 槽位
-  （`drop_after_lost_poll`）——这两条是租约丢失原有的语义，对普通文件同样成立，未改（评审发现，待定）。
+  没人能抢新 inode），写完后按角色建槽位和 `InodeState`，fd 数记进 `FsState::open_here`，之后走普通路径。申请失败
+  时槽位记为已撤销（同租约丢失：WRITE 被拒）。
   写批前读要降计数的 inode 也并发。
 - **丢委托**（`Delegations::drop_dir`：槽位不再是 DIR_DELEG、批失败、`unsure`、归还）一并丢掉这个目录的本地文件；
   内核之后对它们的请求走存储路径，找不到。批失败时当场释放委托（之后走存储路径的那个请求重新申请租约，先结算
@@ -642,6 +640,15 @@ generation（`get_inode` 在失效标记后会重读；本挂载写会抬 genera
 守卫：`prefetch.rs` 单测 20 条（判定、随机读不触发、窗口放大、已读记账、跨块拼接、等待与唤醒、
 失败、`Admitted` 丢弃释放、`unissue`、两层 generation、预算、短尾块、空闲清理）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
 两层 generation 检查一起消融时变红）。
+
+### 打开计数（`FsState::open_here`）与租约槽位分开
+
+本挂载对一个文件开着几个 fd 记在 `open_here`（各分片共享；Open / Create 成功时加，RELEASE 减，委托目录的批交接
+时按本地文件的 fd 数加）。"文件在本挂载开着"只看它（或租约槽位，给没有 fd 的 Python / S3）：unlink 记进
+`unlinked_open`、墓碑清扫和 segment 垃圾清扫跳过、最后一次 close 回收，都以它为准。槽位不能当这个用：长轮询丢失
+删 READ 槽位、心跳答未持有也删、已撤销的槽位在第一次 close 就删，之后本挂载自己的 unlink 把开着的 fd 下的数据回收
+掉（复现：读 fd 跨一次分区服务器被杀导致的轮询失败，unlink 后读到 not found）。别的客户端在本挂载租约丢失后的
+unlink 仍会回收它（租约本身的语义，未改）。测试 `crates/manager/tests/fuse_lease_unlinked_open.rs`，消融见 fs CLAUDE.md。
 
 ### `FuseLease` 按角色计数（writer_refs / reader_refs）
 

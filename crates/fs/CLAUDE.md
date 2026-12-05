@@ -1228,7 +1228,10 @@ deletes every part body, then runs Complete, and compares all `[0x03]` keys befo
 ### Reclaiming unreachable inodes waits for holders
 
 `remove_unreachable_inode` (unlink / rename over) first writes `rmtomb`, then: if this session still has it
-open → it is recorded in `FsState.unlinked_open` (shared by a mount's shards) and reclaimed at the last close (FUSE RELEASE); otherwise
+open (`FsState::open_here_or_held`: an fd open on the mount, counted in `open_here` by Open / Create and
+Release, or a lease the session holds — what "open" means for Python and S3) → it is recorded in
+`FsState.unlinked_open` (shared by a mount's shards) and reclaimed at the mount's last close of it (FUSE
+RELEASE bringing `open_here` to zero); otherwise
 `reclaim_unreachable` takes an **EXCLUSIVE** lease — if another client still holds any lease (another mount has it open,
 an S3 GET is reading) it is a Conflict and the tombstone is left to the sweep (at mount + `periodic_sync` every 30 s).
 Only once taken is the data deleted; each phase that deletes asks for EXCLUSIVE again (another client may have been granted a lease
@@ -1238,6 +1241,16 @@ to delete data immediately, and a file open on another mount would read holes. E
 each a lease record in the inode's partition's log.
 Tests `system_segmented.rs::reclaim_waits_for_other_holders` (ablation: skipping the lease, data
 is deleted while held), `unlinked_while_open_here_is_reclaimed_at_last_close`.
+The mount's fds are counted apart from its lease slots because a slot can go while fds are open: a
+failed lease poll drops READ slots, a heartbeat finding the lease not held drops them too, and a revoked
+slot goes at its first close. Taken from the slots, an unlink by the mount after any of those reclaimed
+the data under its open fds (read: not found). `crates/manager/tests/fuse_lease_unlinked_open.rs` (a
+read fd across a killed partition server's failed poll; two write fds whose slot another client revoked;
+each read back after the unlink, reclaimed at the last close); ablations red: the check by slot alone, the
+last-close reclaim on the slot's release, an Open not counted. The tombstone sweep and the segment-garbage
+sweep ask the same question, and a segmented file's garbage is reclaimed at a close only when it is both
+the lease's release and the mount's last close (a write fd closing beside read fds whose slot a lost poll
+dropped leaves it to the sweep; it used to be reclaimed under the read fds).
 
 The legacy extent prefix scans (`scan_extents`, `clean_beyond_eof`, `delete_all_extents_with`)
 continue from the successor of **the last returned key**, not from the last parsed offset: 18-byte striped / data object keys

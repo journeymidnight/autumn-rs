@@ -669,7 +669,7 @@ pub async fn remove_unreachable_inode(state: &mut FsState, ino: u64) -> Result<(
 /// a publishing session's, so a session recovered by another is refused.
 pub async fn tombstone_unreachable(state: &mut FsState, ino: u64, lease: crate::ino_lease::InoLease) -> Result<bool> {
     state.kv_put_fenced(&crate::key::unlink_tombstone_key(ino), b"1", lease).await?;
-    if state.held_leases.borrow().contains_key(&ino) {
+    if state.open_here_or_held(ino) {
         state.unlinked_open.borrow_mut().insert(ino);
         return Ok(false);
     }
@@ -785,7 +785,7 @@ pub async fn unlink_tombstones(state: &mut FsState) -> Result<Vec<u64>> {
 /// inode's owner: between the open check and the end of the reclaim no
 /// request of that inode may run.
 pub async fn sweep_unlink_tombstone(state: &mut FsState, ino: u64) -> bool {
-    if state.held_leases.borrow().contains_key(&ino) {
+    if state.open_here_or_held(ino) {
         return false;
     }
     match reclaim_unreachable(state, ino).await {

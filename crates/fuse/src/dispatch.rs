@@ -769,6 +769,7 @@ pub async fn handle_request_in(
                         cached_version: acquired_version,
                     },
                 );
+                state.note_open(ino, 1);
                 // NOTE: `dir::create` already bumped `lookup_count[ino]`.
                 let attr = inode_to_attr(ino, &meta);
                 Ok((attr, ino)) // fh = ino for simplicity
@@ -1108,6 +1109,7 @@ pub async fn handle_request_in(
                         },
                     );
                 }
+                state.note_open(ino, 1);
                 // ino is the file handle.
                 Ok((ino, if keep_cache { FOPEN_KEEP_CACHE } else { 0 }))
             }
@@ -1279,6 +1281,9 @@ pub async fn handle_request_in(
                 // The kernel echoes the fd's open flags on RELEASE, which is
                 // what says whether this close ends a writer or a reader.
                 let role = lease_mode_for_open(flags);
+                // The mount's last fd of the file, whatever its lease slot
+                // says (`FsState::open_here`).
+                let last_close = state.note_close(ino);
                 let action = {
                     let held = state.held_leases.borrow();
                     compute_release_action(&held, ino, flush, role)
@@ -1485,17 +1490,20 @@ pub async fn handle_request_in(
                         state.inodes.remove(&ino);
                         state.dirty_inodes.remove(&ino);
                     }
-                    // The last close of a file unlinked while open: its data
-                    // can go now, unless another client still holds it — then
-                    // the tombstone stays for the periodic sweep.
-                    if state.unlinked_open.borrow_mut().remove(&ino) {
-                        if let Err(e) = autumn_fs::extent::reclaim_unreachable(state, ino).await {
-                            tracing::warn!(ino, error = %e, "reclaim at last close failed; the sweep retries");
-                        }
-                    } else if state.segment_garbage.contains(&ino) {
+                    if last_close && state.segment_garbage.contains(&ino) && !state.unlinked_open.borrow().contains(&ino) {
                         if let Err(e) = autumn_fs::segment::reclaim_live(state, ino).await {
                             tracing::warn!(ino, error = %e, "segment reclaim at last close failed; the sweep retries");
                         }
+                    }
+                }
+                // The mount's last close of a file unlinked while open: its
+                // data can go now, unless another client still holds it — then
+                // the tombstone stays for the periodic sweep. By the open
+                // count, not the lease slot, which can be gone before (a lost
+                // poll) or at an earlier close (revoked).
+                if last_close && state.unlinked_open.borrow_mut().remove(&ino) {
+                    if let Err(e) = autumn_fs::extent::reclaim_unreachable(state, ino).await {
+                        tracing::warn!(ino, error = %e, "reclaim at last close failed; the sweep retries");
                     }
                 }
                 // Now that every teardown step above has run, hand the kernel

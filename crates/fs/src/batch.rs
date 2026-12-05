@@ -152,7 +152,7 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     for (r, ino) in tombs.into_iter().zip(zero) {
         r.map_err(|e| anyhow!("batch {batch_no} of directory {dir}: tombstone of {ino}: {e}"))?;
         // Open here: reclaimed at its last close (`extent::tombstone_unreachable`).
-        if state.held_leases.borrow().contains_key(&ino) {
+        if state.open_here_or_held(ino) {
             state.unlinked_open.borrow_mut().insert(ino);
         } else {
             crate::extent::reclaim_now_or_later(state, ino).await;

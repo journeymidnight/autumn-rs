@@ -217,6 +217,13 @@ pub struct FsState {
     /// different ones.
     pub unlinked_open: Rc<RefCell<HashSet<u64>>>,
 
+    /// The mount's open fds by inode (`note_open` / `note_close`), shared
+    /// by its shards. What says a file is open here: a lease slot can go
+    /// while fds are open (a lost poll, the lease found not held, a revoked
+    /// slot at its first close), and an unlink then reclaimed the data
+    /// under them. Empty outside a mount.
+    pub open_here: Rc<RefCell<HashMap<u64, u32>>>,
+
     /// The stored bytes of inodes as this session last wrote or read them:
     /// the compare-and-set baseline of the next change, saving its read. Only
     /// a guess — a change made elsewhere fails the compare, which then reads.
@@ -411,6 +418,7 @@ impl FsState {
             segment_pages: crate::segment::PageCache::new(),
             stripe_geom: None,
             unlinked_open: Rc::new(RefCell::new(HashSet::new())),
+            open_here: Rc::new(RefCell::new(HashMap::new())),
             stored_inodes: HashMap::new(),
             dir_attrs: None,
             shard_of: None,
@@ -437,6 +445,7 @@ impl FsState {
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
             meta_invalidated: self.meta_invalidated.clone(),
             unlinked_open: self.unlinked_open.clone(),
+            open_here: self.open_here.clone(),
             dir_attrs: self.dir_attrs.clone(),
             direct_read: self.direct_read,
             pipelined_writes: self.pipelined_writes,
@@ -506,6 +515,36 @@ impl FsState {
             .put(k, v, WriteOptions::default())
             .await
             .map_err(|e| anyhow!("KV put: {e}"))
+    }
+
+    /// `n` fds of `ino` opened on this mount.
+    pub fn note_open(&self, ino: u64, n: u32) {
+        if n > 0 {
+            *self.open_here.borrow_mut().entry(ino).or_insert(0) += n;
+        }
+    }
+
+    /// An fd of `ino` closed; whether it was the mount's last.
+    pub fn note_close(&self, ino: u64) -> bool {
+        let mut open = self.open_here.borrow_mut();
+        match open.get_mut(&ino) {
+            Some(n) if *n > 1 => {
+                *n -= 1;
+                false
+            }
+            Some(_) => {
+                open.remove(&ino);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `ino` is open here: an fd on the mount, or a lease this session holds
+    /// (what "open" means for a session without fds: Python, S3). Its
+    /// removal then waits for the close.
+    pub fn open_here_or_held(&self, ino: u64) -> bool {
+        self.open_here.borrow().contains_key(&ino) || self.held_leases.borrow().contains_key(&ino)
     }
 
     /// Lease-fenced put for writes covered by a held

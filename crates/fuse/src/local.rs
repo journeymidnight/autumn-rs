@@ -531,11 +531,10 @@ pub(crate) fn adopted_state(o: Adopted) -> InodeState {
 fn stored_and_open(state: &mut FsState, ino: u64, m: InodeMeta, l: &Local, mode: u8, grant: Result<ino_lease::AcquireResult>) -> Adopted {
     let unit = m.stripe.as_ref().map_or(autumn_fs::schema::MAX_EXTENT as u64, |s| s.unit_bytes as u64);
     let extents: Vec<(u64, u32)> = (0..m.size.div_ceil(unit)).map(|k| (k * unit, (m.size - k * unit).min(unit) as u32)).collect();
-    // An fd open here has a slot, so a removal waits for its close
-    // (`unlinked_open`). A refused or failed ask (an error, or another mount
-    // that took the name's file between the names and the grant) leaves the
-    // slot revoked, as a lost lease does: WRITE calls refused, and the slot
-    // dropped at the first close, not the last.
+    // A refused or failed ask (an error, or another mount that took the
+    // name's file between the names and the grant) leaves the slot revoked,
+    // as a lost lease does: WRITE calls refused. The fds are counted apart
+    // (`FsState::open_here`), so a removal waits for the last of them.
     let (version, revoked) = match grant {
         Ok(ino_lease::AcquireResult::Granted(info)) => (info.version, false),
         other => {
@@ -545,5 +544,6 @@ fn stored_and_open(state: &mut FsState, ino: u64, m: InodeMeta, l: &Local, mode:
     };
     let slot = FuseLease { writer_refs: l.writers, reader_refs: l.readers, mode, lease_epoch: version, revoked };
     state.held_leases.borrow_mut().insert(ino, slot);
+    state.note_open(ino, l.writers + l.readers);
     Adopted { meta: m, open_count: l.writers + l.readers, extents, cached_version: version }
 }
