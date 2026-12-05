@@ -94,7 +94,9 @@ inode that one shard may write for another (`held_leases`, `invalidations`,
 `meta_invalidated`, `notify_inval_failed`, `unlinked_open` — the unlink and the last close
 of a file can run on different shards); everything else is per shard. Each inode belongs
 to one shard (`state::ino_shard`), so a sharded state's `alloc_inode` hands out only the
-numbers it owns, taking N batches at a time. For name operations that
+numbers it owns, taking N batches at a time; `alloc_inode_for` hands out those
+of a named shard (a delegated directory's shard making a file whose name
+hashes elsewhere, fuse `local.rs`). For name operations that
 resolve on one shard and finish on the inode's owner, `dir::lookup` is split into
 `dir::child` / `dir::entry` (read the name) and `dir::lookup_inode` (attributes + lookup
 count), and `dir::unlink_read` starts from an entry already read. A state that is not a

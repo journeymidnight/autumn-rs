@@ -728,11 +728,19 @@ fn note_links(state: &mut FsState, ino: u64, m: &InodeMeta) {
 /// Allocate a new inode number from the batch allocator.
 ///
 /// A shard of a mount (`FsState::shard_of`) takes only the inodes it owns,
-/// one in every `shards` of a batch `shards` times as large.
+/// one in every `shards` of a batch `shards` times as large
+/// (`alloc_inode_for` takes those another shard owns).
 pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
+    let me = state.shard_of.map_or(0, |(_, me)| me);
+    alloc_inode_for(state, me).await
+}
+
+/// A sharded state's number owned by shard `owner` (another shard's
+/// numbers in this state's batch are skipped, as `alloc_inode` skips them).
+pub async fn alloc_inode_for(state: &mut FsState, owner: u64) -> Result<u64> {
     let shard_of = state.shard_of;
     let owned = |ino: u64| match shard_of {
-        Some((shards, me)) => crate::state::ino_shard(ino, shards) == me,
+        Some((shards, _)) => crate::state::ino_shard(ino, shards) == owner,
         None => true,
     };
     while state.next_inode < state.inode_batch_end {
@@ -746,7 +754,7 @@ pub async fn alloc_inode(state: &mut FsState) -> Result<u64> {
     if owned(ino) {
         return Ok(ino);
     }
-    Box::pin(alloc_inode(state)).await
+    Box::pin(alloc_inode_for(state, owner)).await
 }
 
 async fn refill_inodes(state: &mut FsState) -> Result<u64> {

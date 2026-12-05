@@ -6,12 +6,15 @@
 //! Every inode belongs to exactly one shard (`ino_shard`) and only that shard
 //! ever handles it, so each inode's requests stay in arrival order and its
 //! state (cache, write buffer, open and lookup counts) lives in one place.
+//! (A file made in a delegated directory is served on the directory's shard
+//! until its batch hands it over: `local.rs`.)
 //! What several shards touch is either keyed by inode and shared
 //! (`FsState::shard`: lease bookkeeping, `unlinked_open`) or the cluster's,
 //! changed only by compare-and-set — the same as two mounts sharing a tree.
 //!
 //! A request naming `parent/name` goes to the shard `name_shard` picks. A
-//! CREATE there makes an inode that shard owns (`meta::alloc_inode`), so on
+//! CREATE makes an inode that shard owns (`meta::alloc_inode`, or
+//! `alloc_inode_for` from a delegated directory's shard), so on
 //! a file this mount created, later name lookups land on the owner. Otherwise
 //! the shard resolves the name and forwards the part that belongs to the
 //! inode (`Peers::owner_of`): the rest of a LOOKUP, an UNLINK, a RENAME onto
@@ -82,6 +85,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         UnlinkOwned { entry, .. } => ino_shard(entry.ino, shards),
         RenameOwned { target, .. } => ino_shard(*target, shards),
         Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } | DelegCommit { dir } => ino_shard(*dir, shards),
+        Adopt { ino, .. } => ino_shard(*ino, shards),
         // Sent to a chosen shard, never routed.
         Barrier { .. } => 0,
         Forget { ino, .. }

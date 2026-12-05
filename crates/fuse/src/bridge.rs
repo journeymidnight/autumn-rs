@@ -328,6 +328,13 @@ pub enum FsRequest {
     DelegCommit {
         dir: u64,
     },
+    /// A file written by a delegated directory's batch handed to the shard
+    /// owning it: the kernel's lookups of it, and its state if open here.
+    Adopt {
+        ino: u64,
+        lookups: u64,
+        open: Option<Adopted>,
+    },
     /// Answered once what was queued before it on its shard has run.
     Barrier {
         reply: Reply<()>,
@@ -350,6 +357,14 @@ unsafe impl Send for FsRequest {}
 /// fuser-free core (`schema::ReaddirEntry`, `kind` = `DT_*` byte);
 /// re-exported here so `bridge::ReaddirEntry` callers keep compiling.
 pub use autumn_fs::schema::ReaddirEntry;
+
+/// An open file's state for `FsRequest::Adopt`.
+pub struct Adopted {
+    pub meta: autumn_fs::schema::InodeMeta,
+    pub open_count: u32,
+    pub extents: Vec<(u64, u32)>,
+    pub cached_version: u64,
+}
 
 /// Simplified statfs data.
 pub struct StatfsData {

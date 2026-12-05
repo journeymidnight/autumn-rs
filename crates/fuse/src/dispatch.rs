@@ -855,6 +855,14 @@ pub async fn handle_request_in(
         FsRequest::Barrier { reply } => {
             let _ = reply.send(Ok(()));
         }
+        FsRequest::Adopt { ino, lookups, open } => {
+            if lookups > 0 {
+                *state.lookup_count.entry(ino).or_insert(0) += lookups;
+            }
+            if let Some(o) = open {
+                state.inodes.insert(ino, crate::local::adopted_state(o));
+            }
+        }
         FsRequest::DelegCommit { dir } => {
             if let Some(p) = peers {
                 if let Err(e) = crate::local::write_batch(state, &p.deleg, dir).await {

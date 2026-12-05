@@ -875,3 +875,68 @@ fn a_mkdir_sees_the_names_not_written_yet() {
         assert_eq!(named(&mut probe, d, "x").await, Some(x));
     });
 }
+
+/// A file made in a delegated directory belongs to the shard its name
+/// hashes to (as without delegation), is served on the directory's shard
+/// until its batch, and then goes on on its own: one open across the batch
+/// is written to, stat'ed, closed and removed there.
+#[test]
+fn a_new_file_belongs_to_its_name_s_shard() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(265).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let n = (0..64).map(|i| format!("f{i}")).find(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != d % 4).unwrap();
+        let f = open_file(&m, d, &n).await;
+        assert_eq!(f % 4, autumn_fuse::shard::name_shard(d, OsStr::new(&n), 4), "not owned by its name's shard");
+        write(&m, f, 0, vec![b'a'; 100]).await;
+        written(&m, d).await;
+        write(&m, f, 100, vec![b'b'; 100]).await;
+        let attr = send(&m, |reply| FsRequest::GetAttr { ino: f, reply }).await.expect("getattr");
+        assert_eq!(attr.size, 200);
+        close(&m, f).await;
+        let mut want = vec![b'a'; 100];
+        want.extend(vec![b'b'; 100]);
+        assert_eq!(first_unit(&mut probe, f).await, want);
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: n.clone().into(), reply }).await.expect("unlink");
+        written(&m, d).await;
+        assert!(gone_soon(&mut probe, f).await, "not reclaimed");
+    });
+}
+
+/// A write to a new file sent while its batch is being written waits for
+/// the batch (the file is served on its directory's shard until then) and
+/// then lands on the file's own shard: nothing is lost.
+#[test]
+fn a_write_during_the_batch_lands_after_it() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(266).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let n = (0..64).map(|i| format!("f{i}")).find(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != d % 4).unwrap();
+        let f = open_file(&m, d, &n).await;
+        write(&m, f, 0, vec![b'a'; 100]).await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: d });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Write { ino: f, offset: 100, data: vec![b'b'; 100], reply });
+        compio::time::sleep(Duration::from_millis(300)).await;
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        assert_eq!(wait(rx).await.expect("write"), 100);
+        send(&m, |reply| FsRequest::Flush { ino: f, reply }).await.expect("flush");
+        close(&m, f).await;
+        let mut want = vec![b'a'; 100];
+        want.extend(vec![b'b'; 100]);
+        assert_eq!(first_unit(&mut probe, f).await, want);
+    });
+}

@@ -20,7 +20,7 @@ use autumn_fs::{batch, ino_lease, meta};
 use autumn_rpc::lease_rpc::{MODE_DIR_DELEG, MODE_READ, MODE_WRITE};
 
 use crate::attr::inode_to_attr;
-use crate::bridge::FsRequest;
+use crate::bridge::{Adopted, FsRequest};
 use crate::deleg::{Delegations, HoldBack, Local};
 use crate::shard::Peers;
 
@@ -41,13 +41,32 @@ fn writes(flags: i32) -> bool {
 
 /// Handles `req` here when it is a local change of a delegated directory or
 /// names a file not written yet; `Some` hands it back to the dispatcher
-/// (after writing the batch it needs, if any).
+/// (after writing the batch it needs, if any). A request naming a file it
+/// routed here while not written yet, run after the file's batch, goes on
+/// to the file's own shard.
 pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option<FsRequest> {
+    let req = Box::pin(local_here(state, req, peers)).await?;
+    match file_ino(&req) {
+        Some(ino) if !peers.deleg.local.borrow().contains_key(&ino) => match peers.owner_of(ino) {
+            Some(owner) => {
+                crate::shard::forward(owner, req);
+                None
+            }
+            None => Some(req),
+        },
+        _ => Some(req),
+    }
+}
+
+async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option<FsRequest> {
     let d = &peers.deleg;
     use FsRequest::*;
     match req {
         Create { parent, name, mode, flags, reply } if d.holds(state, parent) => {
-            match create(state, d, parent, &name, mode, flags).await {
+            // Owned by the shard its name hashes to, as without delegation;
+            // served here until its batch hands it over.
+            let owner = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
+            match create(state, d, parent, &name, mode, flags, owner).await {
                 Ok(Some((ino, m))) => {
                     reply.send(Ok((inode_to_attr(ino, &m), ino)));
                 }
@@ -74,7 +93,7 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
             if !written_if_open(state, d, parent, &name).await {
                 return Some(Unlink { parent, name, reply });
             }
-            reply.send(unlink(d, parent, &name));
+            reply.send(unlink(state, d, parent, &name));
             after_change(state, d, parent).await;
             None
         }
@@ -82,7 +101,7 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
             if !written_if_open(state, d, old_parent, &new_name).await {
                 return Some(Rename { old_parent, old_name, new_parent, new_name, reply });
             }
-            let req = match rename(d, old_parent, &old_name, &new_name) {
+            let req = match rename(state, d, old_parent, &old_name, &new_name) {
                 Moved::Here(r) => {
                     reply.send(r);
                     after_change(state, d, old_parent).await;
@@ -122,7 +141,7 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
             reply.send(write_batch(state, d, ino).await);
             None
         }
-        req => match req_ino(&req) {
+        req => match file_ino(&req) {
             Some(ino) if d.local.borrow().contains_key(&ino) => on_file(state, d, ino, req).await,
             _ => Some(req),
         },
@@ -145,10 +164,13 @@ async fn written_if_open(state: &mut FsState, d: &Delegations, dir: u64, name: &
     d.holds(state, dir)
 }
 
-fn req_ino(req: &FsRequest) -> Option<u64> {
+/// The file a request from the kernel names, of those a file not written
+/// yet is served for (FORGET included: its lookups are counted here).
+pub(crate) fn file_ino(req: &FsRequest) -> Option<u64> {
     use FsRequest::*;
     match req {
-        GetAttr { ino, .. }
+        Forget { ino, .. }
+        | GetAttr { ino, .. }
         | SetAttr { ino, .. }
         | Open { ino, .. }
         | Read { ino, .. }
@@ -163,11 +185,11 @@ fn req_ino(req: &FsRequest) -> Option<u64> {
 }
 
 /// `None`: the delegation went meanwhile; the create goes the stored way.
-async fn create(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32) -> Result<Option<(u64, InodeMeta)>> {
+async fn create(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
     if d.held_name(parent, name).is_some() {
         return Err(anyhow!("EEXIST"));
     }
-    let ino = meta::alloc_inode(state).await?;
+    let ino = meta::alloc_inode_for(state, owner).await?;
     let geom = autumn_fs::geom::declared(state).await?;
     let mut m = meta::new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
     m.stripe = Some(autumn_fs::schema::FileStripe::for_new_file(&geom, ino));
@@ -181,21 +203,23 @@ async fn create(state: &mut FsState, d: &Delegations, parent: u64, name: &std::f
     Ok(Some((ino, m)))
 }
 
-fn unlink(d: &Delegations, parent: u64, name: &std::ffi::OsStr) -> Result<()> {
+fn unlink(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::OsStr) -> Result<()> {
     let Some(v) = d.held_name(parent, name) else { return Err(anyhow!("ENOENT")) };
     if v.file_type == DT_DIR {
         return Err(anyhow!("EISDIR"));
     }
     d.change_local(parent, name.as_encoded_bytes(), None);
-    forsake(d, v.child_inode);
+    forsake(state, d, v.child_inode);
     Ok(())
 }
 
 /// A file not written yet (and not open: `written_if_open`) lost its name:
-/// it is never written.
-fn forsake(d: &Delegations, ino: u64) {
+/// it is never written. Its lookups, counted here, go too: the kernel's
+/// FORGET of it is routed to its owner once it is not local.
+fn forsake(state: &mut FsState, d: &Delegations, ino: u64) {
     if let Some(f) = d.local.borrow_mut().remove(&ino) {
         d.account(f.dir, -1, -(f.data.len() as isize));
+        state.lookup_count.remove(&ino);
     }
 }
 
@@ -208,7 +232,7 @@ enum Moved {
     After(u64),
 }
 
-fn rename(d: &Delegations, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsStr) -> Moved {
+fn rename(state: &mut FsState, d: &Delegations, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsStr) -> Moved {
     let Some(src) = d.held_name(dir, old) else { return Moved::Here(Err(anyhow!("ENOENT"))) };
     let dst = d.held_name(dir, new);
     // A batch of it being written needs nothing here: a rename over a name
@@ -228,7 +252,7 @@ fn rename(d: &Delegations, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsSt
     d.change_local(dir, new.as_encoded_bytes(), Some(src));
     d.change_local(dir, old.as_encoded_bytes(), None);
     if let Some(v) = dst {
-        forsake(d, v.child_inode);
+        forsake(state, d, v.child_inode);
     }
     Moved::Here(Ok(()))
 }
@@ -464,18 +488,47 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
     }
     let mut grants: std::collections::HashMap<u64, (u8, Result<ino_lease::AcquireResult>)> =
         open.iter().zip(grants).map(|(&(ino, mode), g)| (ino, (mode, g))).collect();
+    // Each file goes to the shard owning it: the kernel's lookups counted
+    // here, and its state if open. Taken out of `local` and queued there in
+    // one step, so every later request for it finds it there.
+    let me = state.shard_of.map_or(0, |(_, me)| me);
     for f in b.files {
         let Some(l) = d.local.borrow_mut().remove(&f.ino) else { continue };
-        if let Some((mode, g)) = grants.remove(&f.ino) {
-            stored_and_open(state, f.ino, f.meta, &l, mode, g);
+        let open = grants.remove(&f.ino).map(|(mode, g)| stored_and_open(state, f.ino, f.meta, &l, mode, g));
+        let owner = autumn_fs::state::ino_shard(f.ino, d.shards());
+        if owner == me {
+            if let Some(o) = open {
+                state.inodes.insert(f.ino, adopted_state(o));
+            }
+            continue;
+        }
+        let lookups = state.lookup_count.remove(&f.ino).unwrap_or(0);
+        if lookups > 0 || open.is_some() {
+            crate::shard::forward(d.shard_of(f.ino), FsRequest::Adopt { ino: f.ino, lookups, open });
         }
     }
     Ok(())
 }
 
+/// The mount's state of an open file handed over (`FsRequest::Adopt`).
+pub(crate) fn adopted_state(o: Adopted) -> InodeState {
+    InodeState {
+        meta: o.meta,
+        write_epoch: 0,
+        write_buf: None,
+        pending_flushes: Default::default(),
+        flush_error: None,
+        dirty: false,
+        open_count: o.open_count,
+        extents: Some(o.extents),
+        cached_version: o.cached_version,
+    }
+}
+
 /// A file written by its batch while open here: one of the mount's files
-/// from now on, under the lease asked for beside the batch.
-fn stored_and_open(state: &mut FsState, ino: u64, m: InodeMeta, l: &Local, mode: u8, grant: Result<ino_lease::AcquireResult>) {
+/// from now on, under the lease asked for beside the batch (its slot, in
+/// the table the shards share), and its state for the shard owning it.
+fn stored_and_open(state: &mut FsState, ino: u64, m: InodeMeta, l: &Local, mode: u8, grant: Result<ino_lease::AcquireResult>) -> Adopted {
     let unit = m.stripe.as_ref().map_or(autumn_fs::schema::MAX_EXTENT as u64, |s| s.unit_bytes as u64);
     let extents: Vec<(u64, u32)> = (0..m.size.div_ceil(unit)).map(|k| (k * unit, (m.size - k * unit).min(unit) as u32)).collect();
     // An fd open here has a slot, so a removal waits for its close
@@ -492,18 +545,5 @@ fn stored_and_open(state: &mut FsState, ino: u64, m: InodeMeta, l: &Local, mode:
     };
     let slot = FuseLease { writer_refs: l.writers, reader_refs: l.readers, mode, lease_epoch: version, revoked };
     state.held_leases.borrow_mut().insert(ino, slot);
-    state.inodes.insert(
-        ino,
-        InodeState {
-            meta: m,
-            write_epoch: 0,
-            write_buf: None,
-            pending_flushes: Default::default(),
-            flush_error: None,
-            dirty: false,
-            open_count: l.writers + l.readers,
-            extents: Some(extents),
-            cached_version: version,
-        },
-    );
+    Adopted { meta: m, open_count: l.writers + l.readers, extents, cached_version: version }
 }

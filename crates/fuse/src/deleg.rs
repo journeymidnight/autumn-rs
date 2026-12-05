@@ -126,6 +126,10 @@ impl Delegations {
         })
     }
 
+    pub(crate) fn shards(&self) -> u64 {
+        self.txs.len() as u64
+    }
+
     pub(crate) fn shard_of(&self, dir: u64) -> &UnboundedSender<FsRequest> {
         &self.txs[ino_shard(dir, self.txs.len() as u64) as usize]
     }
@@ -400,7 +404,12 @@ impl Delegations {
     /// Sends a request from the kernel to its shard.
     pub fn deliver(&self, req: FsRequest) {
         let n = self.txs.len() as u64;
-        let k = match self.route(&req) {
+        // A file not written yet is served on its directory's shard.
+        let local_dir = match self.local.borrow().is_empty() {
+            true => None,
+            false => crate::local::file_ino(&req).and_then(|ino| self.local.borrow().get(&ino).map(|f| f.dir)),
+        };
+        let k = match local_dir.or_else(|| self.route(&req)) {
             Some(dir) => ino_shard(dir, n),
             None => crate::shard::route(&req, n).expect("a routed request"),
         };
