@@ -7014,7 +7014,9 @@ deleted while a GET streams it is reclaimed when that GET's pin is released,
 about 2 s after the GET ends. Every `--sweep-interval-secs` (default 30; `0`
 turns off only these periodic sweeps) the same thread also takes over the
 publishing sessions of a gateway that died and finishes or undoes their
-half-done writes, and reclaims whatever the hand-offs could not: aborted or
+half-done writes (a write into a directory some client is changing right now
+waits for a sweep that finds the directory idle; the log says `a dead
+session's record waits for its directory to be idle`), and reclaims whatever the hand-offs could not: aborted or
 completed uploads, unlinked files another client was still holding, and
 segment garbage. Every gateway may run them.
 

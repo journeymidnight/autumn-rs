@@ -167,6 +167,7 @@ struct Tasks {
     held: Rc<Held>,
     dir_leases: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     dir_pins: Rc<RefCell<HashMap<u64, u32>>>,
+    granted: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     stale: Rc<RefCell<HashSet<u64>>>,
     invalidator: Option<InodeInvalidator>,
 }
@@ -185,6 +186,11 @@ impl Tasks {
     /// for `dir_lease::IDLE` is given back first.
     async fn heartbeat(&self) {
         let idle = crate::dir_lease::take_idle(&self.held, &self.dir_leases, &self.dir_pins, std::time::Instant::now());
+        // Only directories still held keep a grant time (a slot dropped by
+        // any path leaves `dir_leases` with it).
+        let held_dirs = self.dir_leases.borrow();
+        self.granted.borrow_mut().retain(|d, _| held_dirs.contains_key(d));
+        drop(held_dirs);
         self.release_each(&idle, "an idle directory lease").await;
         let inos: Vec<u64> = self.held.borrow().iter().filter(|(_, l)| !l.revoked).map(|(ino, _)| *ino).collect();
         if inos.is_empty() {
@@ -280,6 +286,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
         held: state.held_leases.clone(),
         dir_leases: state.dir_leases.clone(),
         dir_pins: state.dir_pins.clone(),
+        granted: state.dir_granted.clone(),
         stale: state.meta_invalidated.clone(),
         invalidator,
     };

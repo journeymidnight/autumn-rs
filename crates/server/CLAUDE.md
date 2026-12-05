@@ -372,7 +372,9 @@ including none.
   over a channel (`FsState::reclaim_later`: files left unreachable, terminal
   uploads) and reclaims it at once. Every `--sweep-interval-secs` (default 30;
   0 turns off only the periodic sweeps) it takes over, fences and finishes or
-  undoes dead publishing sessions, and reclaims terminal multipart uploads,
+  undoes dead publishing sessions (each record a name decides under its
+  directory's EXCLUSIVE, asked for once: a directory another client is
+  changing leaves that record to a later sweep), and reclaims terminal multipart uploads,
   unlinked files and segment garbage. A separate identity is the point: a
   worker's own GET pin would not stop its own EXCLUSIVE, but it does stop the
   reclaimer's. For the same reason a worker hands a file over only after

@@ -133,6 +133,12 @@ pub struct FsState {
     /// Directories an operation is using across a wait (`dir_lease::pin`):
     /// their leases are not released idle.
     pub dir_pins: Rc<RefCell<HashMap<u64, u32>>>,
+    /// When each directory's DIR_MUTATE in `held_leases` was granted (after
+    /// the answer came back).
+    pub dir_granted: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
+    /// The S3 session shown held: when the last write admitted under its
+    /// lease was sent (`publish::name_lease`).
+    pub lease_confirmed: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
 
     /// Sticky set of inos whose
     /// most recent `notify_inval_inode` kernel call FAILED. The
@@ -394,6 +400,8 @@ impl FsState {
             held_leases: Rc::new(RefCell::new(HashMap::new())),
             dir_leases: Rc::new(RefCell::new(HashMap::new())),
             dir_pins: Rc::new(RefCell::new(HashMap::new())),
+            dir_granted: Rc::new(RefCell::new(HashMap::new())),
+            lease_confirmed: Rc::new(RefCell::new(HashMap::new())),
             notify_inval_failed: Rc::new(RefCell::new(HashSet::new())),
             kernel_invalidator: RefCell::new(None),
             page_cache_generation: HashMap::new(),
@@ -423,6 +431,8 @@ impl FsState {
             held_leases: self.held_leases.clone(),
             dir_leases: self.dir_leases.clone(),
             dir_pins: self.dir_pins.clone(),
+            dir_granted: self.dir_granted.clone(),
+            lease_confirmed: self.lease_confirmed.clone(),
             notify_inval_failed: self.notify_inval_failed.clone(),
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
             meta_invalidated: self.meta_invalidated.clone(),

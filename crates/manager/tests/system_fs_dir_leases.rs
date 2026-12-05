@@ -204,3 +204,77 @@ fn a_move_into_a_directory_being_removed_keeps_its_name() {
         assert!(a.kv_range_keys(&prefix, &prefix, 1).await.unwrap().is_empty());
     });
 }
+
+/// An S3 publish (and a directory it creates) into a directory being
+/// removed waits for the removal and fails, leaving no name and undoing its
+/// file: S3 names are written under the directory's DIR_MUTATE too.
+#[test]
+fn an_s3_publish_into_a_directory_being_removed_loses_no_name() {
+    use autumn_fs::publish::{self, Condition, NewFile};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(258, 25801).await;
+        let (mut a, mut b) = (mount(&mgr).await, mount(&mgr).await);
+        let (d, _) = dir::mkdir(&mut a, 1, OsStr::new("d"), 0o755).await.expect("mkdir");
+        let mut f = NewFile::begin(&mut b, d, b"obj").await.expect("begin");
+        f.write(&mut b, b"payload").await.unwrap();
+        f.finish(&mut b).await.unwrap();
+        let new_ino = f.ino;
+        // Its lease on `d`, taken at the start, given back idle.
+        autumn_fs::dir_lease::give_back_all(&b).await;
+        EMPTY_DIR_TEST_HOLD.store(true, Relaxed);
+        let mut a2 = mount(&mgr).await;
+        let written = Cell::new(false);
+        let (removed, (published, made), ()) = futures::join!(dir::rmdir(&mut a2, 1, OsStr::new("d")), async {
+            wait_held().await;
+            let p = f.publish(&mut b, Condition::None).await;
+            let m = publish::ensure_dirs(&mut b, d, &[b"sub"]).await;
+            written.set(true);
+            (p, m)
+        }, async {
+            wait_held().await;
+            compio::time::sleep(Duration::from_millis(600)).await;
+            assert!(!written.get(), "an S3 name went in while the directory was being removed");
+            EMPTY_DIR_TEST_HOLD.store(false, Relaxed);
+        });
+        removed.expect("the removal");
+        // Refusals, nothing written: 409 at the gateway, not 500.
+        assert!(matches!(published, Err(publish::PublishError::Busy(_))), "{published:?}");
+        assert!(matches!(made, Err(publish::PublishError::Busy(_))), "{made:?}");
+        let prefix = key::dirent_prefix(d);
+        assert!(a.kv_range_keys(&prefix, &prefix, 1).await.unwrap().is_empty(), "a name was left in the removed directory");
+        assert!(a.kv_get_opt(&key::inode_key(new_ino)).await.unwrap().is_none(), "the refused publish left its file");
+    });
+}
+
+/// A dead session's record is recovered under its directory's EXCLUSIVE,
+/// asked for once: while another client changes the directory the record
+/// waits (the sweep does not block on it), and it is recovered once the
+/// directory is idle.
+#[test]
+fn a_dead_session_in_a_busy_directory_waits_for_it() {
+    use autumn_fs::publish::{self, NewFile};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(259, 25901).await;
+        let mut a = mount(&mgr).await;
+        let (d, _) = dir::mkdir(&mut a, 1, OsStr::new("d"), 0o755).await.expect("mkdir");
+        let mut dead = mount(&mgr).await;
+        let mut f = NewFile::begin(&mut dead, d, b"orphan").await.unwrap();
+        f.write(&mut dead, b"never published").await.unwrap();
+        f.finish(&mut dead).await.unwrap();
+        let s = dead.session.unwrap();
+        // Its leases lapse: the session's and its DIR_MUTATE on `d`.
+        ino_lease::release(&dead.client, &dead.client_id, s).await.unwrap();
+        ino_lease::release(&dead.client, &dead.client_id, d).await.unwrap();
+        // Past the partition's grace; `a` keeps changing `d`.
+        compio::time::sleep(Duration::from_secs(6)).await;
+        dir::create(&mut a, d, OsStr::new("busy"), 0o644).await.unwrap();
+        let mut rescuer = mount(&mgr).await;
+        let t = Instant::now();
+        assert_eq!(publish::recover_dead_sessions(&mut rescuer).await.unwrap(), 0, "recovered under a busy directory");
+        assert!(t.elapsed() < Duration::from_secs(2), "the sweep waited {:?} for the directory", t.elapsed());
+        assert!(rescuer.kv_get_opt(&key::pending_key(s, f.ino)).await.unwrap().is_some());
+        autumn_fs::dir_lease::give_back_all(&a).await;
+        assert_eq!(publish::recover_dead_sessions(&mut rescuer).await.unwrap(), 1);
+        assert!(rescuer.kv_get_opt(&key::inode_key(f.ino)).await.unwrap().is_none(), "the dead session's file was not undone");
+    });
+}

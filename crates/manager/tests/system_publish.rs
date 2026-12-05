@@ -184,7 +184,9 @@ fn publish_conditions_replace_delete_and_dead_sessions() {
         assert_eq!(publish::recover_dead_sessions(&mut st).await.unwrap(), 2, "the dead session and `other`");
         assert_eq!(st.kv_get_opt(&key::inode_key(orphan)).await.unwrap(), None, "undone by recovery");
         match f.publish(&mut dead, Condition::None).await {
-            Err(PublishError::Other(e)) => assert!(format!("{e:#}").contains("fenced"), "{e:#}"),
+            // Its session taken over: refused, nothing written (503, retried
+            // under a new session).
+            Err(PublishError::Unavailable(m)) => assert!(m.contains("fenced"), "{m}"),
             other => panic!("a recovered session's publish must be fenced, got {other:?}"),
         }
         assert!(dir::lookup_opt(&mut st, dir_ino, std::ffi::OsStr::new("orphan.lance")).await.unwrap().is_none());
@@ -232,7 +234,9 @@ fn a_retire_whose_swap_lost_leaves_a_linked_inode_alone() {
         assert_eq!(m.nlink, 1, "one name left");
 
         let mut rescuer = FsState::new(&mgr).await.expect("mount3");
-        assert!(publish::recover_dead_sessions(&mut rescuer).await.unwrap() >= 1);
+        autumn_fs::dir_lease::give_back_all(&st).await;
+        autumn_fs::dir_lease::give_back_all(&dead).await;
+        assert!(recover(&mut rescuer, 1).await >= 1);
         assert!(rescuer.kv_get_opt(&key::inode_key(linked)).await.unwrap().is_some(), "still linked, still there");
         assert_eq!(read_name(&mut rescuer, 1, "h2").await.unwrap(), body);
     });
@@ -279,7 +283,10 @@ fn a_dead_session_behind_a_page_of_live_ones_is_recovered() {
         lease::release(&dead.client, &dead.client_id, s).await.unwrap();
 
         let mut rescuer = FsState::new(&mgr).await.expect("rescuer");
-        assert_eq!(publish::recover_dead_sessions(&mut rescuer).await.unwrap(), 1, "only the dead one");
+        for held in [&st, &fleet, &dead] {
+            autumn_fs::dir_lease::give_back_all(held).await;
+        }
+        assert_eq!(recover(&mut rescuer, 1).await, 1, "only the dead one");
         assert_eq!(rescuer.kv_get_opt(&key::pending_key(s, f.ino)).await.unwrap(), None, "its write undone");
         assert_eq!(rescuer.kv_get_opt(&key::inode_key(f.ino)).await.unwrap(), None);
         assert_eq!(rescuer.kv_get_opt(&key::session_key(s)).await.unwrap(), None);
@@ -450,6 +457,8 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
             ("record deleted, drop record kept", &one_name, false, Some(&two_names)),
         ];
         let mut rescuer = FsState::new(&mgr).await.expect("mount3");
+        autumn_fs::dir_lease::give_back_all(&st).await;
+        autumn_fs::dir_lease::give_back_all(&dead).await;
         for (point, inode, record, base) in points {
             // A session per point: recovery removes the one it recovers.
             let lease = fresh_session(&mut dead).await;
@@ -464,9 +473,8 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
             lease::release(&dead.client, &dead.client_id, s).await.unwrap();
             // Twice: a recovery that ran to the end and found nothing to do
             // must change nothing either.
-            for _ in 0..2 {
-                publish::recover_dead_sessions(&mut rescuer).await.unwrap();
-            }
+            assert_eq!(recover(&mut rescuer, 1).await, 1, "{point}");
+            publish::recover_dead_sessions(&mut rescuer).await.unwrap();
             let m = meta::fetch_inode(&mut rescuer, old).await.unwrap_or_else(|e| panic!("{point}: inode gone: {e}"));
             assert_eq!(m.nlink, 1, "{point}");
             assert_eq!(read_name(&mut rescuer, 1, "alias").await.unwrap(), body, "{point}");
@@ -485,7 +493,8 @@ fn a_retire_is_recovered_once_from_every_crash_point() {
         let swapped = schema::encode_dirent(&schema::DirentValue { child_inode: succ, file_type: schema::DT_REG });
         assert!(dead.client.compare_put(&key::dirent_key(1, b"solo"), Some(&named), Some(bytes::Bytes::copy_from_slice(&swapped)), autumn_client::WriteOptions::default()).await.unwrap());
         lease::release(&dead.client, &dead.client_id, s).await.unwrap();
-        publish::recover_dead_sessions(&mut rescuer).await.unwrap();
+        autumn_fs::dir_lease::give_back_all(&st).await;
+        assert_eq!(recover(&mut rescuer, 1).await, 1);
         assert!(rescuer.kv_get_opt(&key::inode_key(solo)).await.unwrap().is_none(), "the single-name inode was not reclaimed");
     });
 }
@@ -525,6 +534,7 @@ fn a_stalled_session_s_retire_is_fenced_after_its_recovery() {
 
         let mut stalled = FsState::new(&mgr).await.expect("mount2");
         let mut rescuer = FsState::new(&mgr).await.expect("mount3");
+        autumn_fs::dir_lease::give_back_all(&st).await;
         let s = publish::session_lease(&mut stalled).await.unwrap().ino;
         let stalled_id = stalled.client_id.clone();
         let cluster = rescuer.client.clone();
@@ -538,7 +548,9 @@ fn a_stalled_session_s_retire_is_fenced_after_its_recovery() {
             // Its lease gone (as if it had stopped heartbeating), the session
             // is recovered; the recovery drops `object`'s name from `old`.
             lease::release(&cluster, &stalled_id, s).await.unwrap();
-            assert!(publish::recover_dead_sessions(&mut rescuer).await.unwrap() >= 1);
+            // Its DIR_MUTATE on the root lapses with it.
+            lease::release(&cluster, &stalled_id, 1).await.unwrap();
+            assert!(recover(&mut rescuer, 1).await >= 1);
             publish::RETIRE_TEST_HOLD.store(0, Relaxed);
         });
         // Its swap had landed; what it does after is fenced.
@@ -637,4 +649,20 @@ fn execute_bytes_reads_what_execute_reads() {
         let got = read::execute_bytes(read::prepare(&mut st, ino, unit, 1 << 20).await.unwrap()).await;
         assert!(got.is_err(), "execute_bytes answered {:?} bytes for a short data object", got.map(|b| b.len()));
     });
+}
+
+/// Recovers dead sessions until `want` were recovered: their records are
+/// decided under their directory's EXCLUSIVE, refused within the
+/// partition's grace after it opened and while another client holds the
+/// directory (the callers give back the leases of the states they made).
+async fn recover(rescuer: &mut FsState, want: usize) -> usize {
+    let start = std::time::Instant::now();
+    let mut total = 0;
+    while total < want && start.elapsed() < Duration::from_secs(20) {
+        total += publish::recover_dead_sessions(rescuer).await.unwrap();
+        if total < want {
+            compio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    total
 }

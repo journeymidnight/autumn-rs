@@ -366,9 +366,16 @@ pub async fn complete(
         // Completing under this session's pending record.
         Err(e @ MultipartError::Publish(PublishError::Other(_))) => Err(e),
         // Definitely not published.
+        // An undo refused (the session taken over) is left to the session's
+        // recovery; the error is the publish's.
         Err(e) => {
-            undo_complete(state, upload, new_ino, lease).await?;
-            state.kv_delete_fenced(&key::pending_key(s, new_ino), lease).await?;
+            if let Err(u) = undo_complete(state, upload, new_ino, lease).await {
+                tracing::warn!(upload, error = %u, "undoing a failed Complete failed; the session's recovery undoes it");
+                return Err(e);
+            }
+            if let Err(u) = state.kv_delete_fenced(&key::pending_key(s, new_ino), lease).await {
+                tracing::warn!(upload, error = %u, "dropping a failed Complete's record failed; the session's recovery drops it");
+            }
             Err(e)
         }
     }
@@ -582,6 +589,9 @@ async fn undo_complete(state: &mut FsState, upload: u64, new_ino: u64, lease: In
 /// is `NoSuchUpload`; one being completed by a live session is `Busy`.
 pub async fn abort(state: &mut FsState, upload: u64) -> std::result::Result<(), MultipartError> {
     let lease = publish::session_lease(state).await?;
+    // A dead session recovered once and still completing: its record waits
+    // for a busy directory.
+    let mut recovered = None;
     loop {
         let Some((cur, rec)) = load(&state.client, upload).await? else {
             return Err(MultipartError::NoSuchUpload);
@@ -603,9 +613,10 @@ pub async fn abort(state: &mut FsState, upload: u64) -> std::result::Result<(), 
             UploadState::Completing { session, .. } => {
                 // Its Complete decides unless its session is dead; then
                 // recover that session and look again.
-                if *session == lease.ino || !take_over_dead(state, *session).await? {
+                if *session == lease.ino || recovered == Some(*session) || !take_over_dead(state, *session).await? {
                     return Err(MultipartError::Busy("the upload is being completed".into()));
                 }
+                recovered = Some(*session);
                 continue;
             }
         }
@@ -614,7 +625,8 @@ pub async fn abort(state: &mut FsState, upload: u64) -> std::result::Result<(), 
     }
 }
 
-/// If session `s`'s owner is gone, recover it. Returns whether it was.
+/// If session `s`'s owner is gone, recover it (records waiting for a busy
+/// directory stay). Returns whether it was taken over.
 async fn take_over_dead(state: &mut FsState, s: u64) -> Result<bool> {
     let cluster = state.client.clone();
     let id = state.client_id.clone();
@@ -627,7 +639,7 @@ async fn take_over_dead(state: &mut FsState, s: u64) -> Result<bool> {
     };
     let r = publish::recover_session(state, s, InoLease { ino: s, lease_epoch: epoch }).await;
     let _ = lease::release(&cluster, &id, s).await;
-    r.map(|_| true)
+    r.map(|_left| true)
 }
 
 // ── cleanup ──────────────────────────────────────────────────────────────────
@@ -797,6 +809,16 @@ pub(crate) async fn recover_part(
         drop_part_object(&state.client, upload, part, s, d, lease).await?;
     }
     Ok(())
+}
+
+/// The directory whose name decides upload `upload`'s Complete by session
+/// `s`, while it is that session's to finish.
+pub(crate) async fn completing_parent(client: &ClusterClient, upload: u64, s: u64) -> Result<Option<u64>> {
+    let Some((_, rec)) = load(client, upload).await? else { return Ok(None) };
+    Ok(match &rec.state {
+        UploadState::Completing { session, .. } if *session == s => Some(rec.parent),
+        _ => None,
+    })
 }
 
 /// A dead session was completing `upload` into `new_ino`: finish it if the

@@ -372,7 +372,7 @@ fn multipart_complete_is_metadata_only_and_races_resolve() {
         // `st`'s own session expired too (no heartbeat in this test); a fresh
         // one recovers.
         let mut rescuer = FsState::new(&mgr).await.expect("mount3");
-        assert!(publish::recover_dead_sessions(&mut rescuer).await.unwrap() >= 1);
+        assert!(recover(&mut rescuer, 1).await >= 1);
         assert_eq!(multipart::get(&mut rescuer, up).await.unwrap().unwrap().state, UploadState::Open, "unpublished Complete undone");
         assert!(matches!(orphan.finish(&dead.client).await, Err(_)), "the dead writer is fenced out");
         let (keys, _) = rescuer
@@ -387,4 +387,20 @@ fn multipart_complete_is_metadata_only_and_races_resolve() {
         assert_eq!(multipart::get(&mut rescuer, up_g).await.unwrap().unwrap().state, UploadState::Open);
         assert_eq!(rescuer.kv_get_opt(&key::inode_key(g_ino)).await.unwrap(), None, "g's unpublished file undone");
     });
+}
+
+/// Recovers dead sessions until `want` were recovered: their records are
+/// decided under their directory's EXCLUSIVE, refused within the
+/// partition's grace after it opened and while another client holds the
+/// directory (the callers give back the leases of the states they made).
+async fn recover(rescuer: &mut FsState, want: usize) -> usize {
+    let start = std::time::Instant::now();
+    let mut total = 0;
+    while total < want && start.elapsed() < Duration::from_secs(20) {
+        total += publish::recover_dead_sessions(rescuer).await.unwrap();
+        if total < want {
+            compio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    total
 }

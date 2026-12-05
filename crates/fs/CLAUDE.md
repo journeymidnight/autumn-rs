@@ -755,9 +755,45 @@ compare-and-set of the whole inode, anonymous.
   then refused for the lease and the operation undoes what it can (the old
   name back), so it is a weaker hold, not a lost name. A link takes the lease before its count
   moves, and moves it back when the name is not written.
-- **Not yet under it**: the S3 gateway's names (`publish.rs`: publish, delete,
-  `ensure_dirs`, multipart Complete) are written under the session's lease
-  only, so an S3 PUT into a directory being removed can still lose its name.
+- **S3** (`publish.rs`: publish, delete, `ensure_dirs`, multipart Complete)
+  writes names under the directory's DIR_MUTATE too, with an order of its
+  own (`name_lease`): the directory's lease first, then the publishing
+  session shown held after that grant, then the write; a write refused for
+  the directory's lease goes through all of it again, never through a new
+  grant alone. Otherwise a session taken over and recovered could come back,
+  get a fresh grant and name a file its recovery deleted. The session is
+  shown held by a write admitted under its lease after the grant
+  (`FsState::lease_confirmed` vs `FsState::dir_granted`): admission compares
+  at the partition that issues the lease, or on its word, given only after
+  it proved it still owns its log, so a deposed instance cannot show it (a
+  heartbeat, answered from memory, does not count). An upload takes the
+  directory's lease before its own record and inode writes, which then show
+  it; `ensure_dirs` likewise before the new directory's inode. Only a grant
+  newer than those (an upload past the idle release) costs a write of its
+  own, the session key again. Measured, 4 KiB PUTs, one new directory per
+  object, against the build before: 2044 → 2010 and 1424 → 1390 obj/s (an
+  explicit write per grant cost 8% and 5%); one directory: 9 MiB/s both.
+  An Abort meeting a dead session whose records wait for a busy directory is
+  `Busy`. The recovery of a dead session decides each record that a name decides
+  (publish, retire, Complete) after a grant of that directory's EXCLUSIVE,
+  asked for once (`dir_lease::try_exclusive`) and given back at once: the
+  grant moves the version, so the dead session's name writes landed before
+  it (and are read) or are refused, and a new grant of its own needs the
+  session shown held, which the takeover ended. A directory another client
+  is changing refuses it; the record and the session wait for a later sweep,
+  and a directory always busy keeps them (accepted: EXCLUSIVE is a heavy
+  operation). An upload or `ensure_dirs` refused the directory's lease
+  (gone, being removed, held by another client) is `Busy` (409 at the
+  gateway); one that could not have it just now (a partition moving,
+  unreachable) or whose session-key write in `name_lease` failed (Fenced
+  included: the session was taken over, and a retry makes a new one) is
+  `Unavailable` (503 SlowDown, which SDKs retry). The upload's own writes
+  under a taken-over session (its record, its inode) fail as before, as
+  `Other` (500). `Busy` and `Unavailable` wrote nothing and undo the file; an undo
+  that fails is logged and left to the session's recovery by its pending
+  record (a new directory's inode from `ensure_dirs` has none and leaks). A
+  directory always being changed keeps its dead sessions' records (and an
+  Abort of such a session's Completing upload answers 409) until it idles.
 - Tests: `crates/manager/tests/system_fs_dir_leases.rs` (a move into a
   directory being removed keeps its name; a refused create leaves no inode; a
   non-empty directory refused at once; rmdir and rename over
@@ -768,7 +804,14 @@ compare-and-set of the whole inode, anonymous.
   change). Each red without its mechanism; where two layers protect the same
   property (a create's and a link's lease before the write and their undo on
   `NotWritten`, a rename's leases before the old name goes and its old name
-  put back), only with both removed.
+  put back, an S3 publish's lease before the write and the write under it),
+  only with both removed. S3: a publish and a directory made into a
+  directory being removed fail and leave nothing; a dead session's record
+  in a busy directory is left at once (no wait) and recovered once it is
+  idle; a recovered session's late publish names nothing (red without the
+  session shown held after the grant, `system_publish`). Not covered: a
+  delete's name under the lease, a deposed partition instance refusing the
+  session's write, an Abort behind a busy directory.
 
 ## Intent records and their settlement (`settle.rs`)
 

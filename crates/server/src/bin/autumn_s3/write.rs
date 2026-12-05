@@ -112,6 +112,7 @@ fn publish_error(e: PublishError, res: &str) -> S3Error {
             format!("'{m}' is a directory where an object is needed, or an object where a directory is"),
             res,
         ),
+        PublishError::Unavailable(m) => S3Error::slow_down(m, res),
         PublishError::Other(e) => S3Error::internal(format!("{e:#}"), res),
     }
 }
@@ -335,7 +336,7 @@ async fn begin_file(
     declared: Option<u64>,
     res: &str,
 ) -> Result<Unpublished, S3Error> {
-    let f = NewFile::begin(st, parent, name.as_bytes()).await.map_err(|e| internal(e, res))?;
+    let f = NewFile::begin(st, parent, name.as_bytes()).await.map_err(|e| publish_error(e, res))?;
     let mut w = Unpublished { client: st.client.clone(), file: Some(f) };
     if large {
         w.file().start_object(st, declared).await.map_err(|e| internal(e, res))?;

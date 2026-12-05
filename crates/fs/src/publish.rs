@@ -50,6 +50,10 @@ pub enum PublishError {
     /// A path component, or the name itself, is a directory where a file is
     /// needed, or a file where a directory is.
     NotAFile(String),
+    /// Nothing was written and a retry may succeed: the directory's lease
+    /// or the session's check could not be had just now (a partition
+    /// moving, unreachable).
+    Unavailable(String),
     Other(anyhow::Error),
 }
 
@@ -66,6 +70,7 @@ impl std::fmt::Display for PublishError {
             PublishError::NoSuchKey => write!(f, "no such key"),
             PublishError::Busy(m) => write!(f, "busy: {m}"),
             PublishError::NotAFile(m) => write!(f, "not a file: {m}"),
+            PublishError::Unavailable(m) => write!(f, "unavailable: {m}"),
             PublishError::Other(e) => write!(f, "{e:#}"),
         }
     }
@@ -109,6 +114,7 @@ pub async fn session_lease(state: &mut FsState) -> Result<InoLease> {
         }
         tracing::warn!(session = s, "publishing session lost its lease; starting a new one");
         state.session = None;
+        state.lease_confirmed.borrow_mut().remove(&s);
     }
     let s = meta::alloc_inode(state).await?;
     let cluster = state.client.clone();
@@ -123,7 +129,9 @@ pub async fn session_lease(state: &mut FsState) -> Result<InoLease> {
     let lease = InoLease { ino: s, lease_epoch: epoch };
     let host = state.client_id.id().host.clone();
     // The session key first: a session nobody can find is one nobody would
-    // recover. A failure hands the lease straight back.
+    // recover. A failure hands the lease straight back. Admitted under the
+    // lease, it also shows the session held (`name_lease`).
+    let asked = std::time::Instant::now();
     if let Err(e) = state.kv_put_fenced(&key::session_key(s), host.as_bytes(), lease).await {
         let _ = lease::release(&cluster, &id, s).await;
         return Err(e);
@@ -133,7 +141,75 @@ pub async fn session_lease(state: &mut FsState) -> Result<InoLease> {
         FuseLease { writer_refs: 1, reader_refs: 0, mode: LEASE_MODE_WRITE, lease_epoch: epoch, revoked: false },
     );
     state.session = Some(s);
+    state.lease_confirmed.borrow_mut().insert(s, asked);
     Ok(lease)
+}
+
+/// `parent`'s DIR_MUTATE for a name this session writes, with the session
+/// shown held after that lease was granted. A session taken over has its
+/// records recovered under `parent`'s EXCLUSIVE, which moves the version:
+/// its late writes under the old grant are refused, and a grant asked for
+/// after the takeover finds the session gone here. So a refused write goes
+/// through this again, never through a new grant alone. The session is
+/// shown held by a write admitted under its lease (its own key, the same
+/// bytes): admission compares at the partition that issues the lease or on
+/// its word, which it gives only after proving it still owns its log, so a
+/// deposed instance cannot answer it (a heartbeat is answered from memory).
+/// Sent once per grant: about once per directory per idle period.
+async fn name_lease(state: &mut FsState, parent: u64, session: InoLease) -> std::result::Result<InoLease, PublishError> {
+    // Boxed: the grant may settle the directory first, a large future.
+    let d = Box::pin(crate::dir_lease::mutate(state, parent)).await.map_err(lease_refusal)?;
+    let granted = state.dir_granted.borrow().get(&parent).copied();
+    let shown = state.lease_confirmed.borrow().get(&session.ino).copied();
+    if matches!((granted, shown), (Some(g), Some(c)) if c > g) {
+        return Ok(d);
+    }
+    let sent = std::time::Instant::now();
+    let host = state.client_id.id().host.clone();
+    match state.kv_put_fenced(&key::session_key(session.ino), host.as_bytes(), session).await {
+        Ok(()) => {
+            shown_held(state, session.ino, sent);
+            Ok(d)
+        }
+        // Nothing written either way, and a retry may succeed: a session
+        // taken over is replaced by the next request's.
+        Err(e) => {
+            if crate::dir_lease::is_fenced(&e) {
+                if let Some(l) = state.held_leases.borrow_mut().get_mut(&session.ino) {
+                    l.revoked = true;
+                }
+            }
+            Err(PublishError::Unavailable(format!("session {}: {e:#}", session.ino)))
+        }
+    }
+}
+
+/// A write admitted under session `s`'s lease, sent at `sent`: the session
+/// was held after `sent`. The writes an upload makes anyway (its record,
+/// its inode) count when made after the directory's grant, so a publish
+/// seldom needs a write of its own (`name_lease`).
+fn shown_held(state: &FsState, s: u64, sent: std::time::Instant) {
+    let mut m = state.lease_confirmed.borrow_mut();
+    let at = m.entry(s).or_insert(sent);
+    if *at < sent {
+        *at = sent;
+    }
+}
+
+/// A directory lease not had: `Busy` when another client holds it or the
+/// directory is gone, `Unavailable` otherwise. Nothing was written either
+/// way.
+fn lease_refusal(e: anyhow::Error) -> PublishError {
+    let m = format!("{e:#}");
+    if m.contains("EBUSY") || m.contains("ENOENT") {
+        PublishError::Busy(m)
+    } else {
+        PublishError::Unavailable(m)
+    }
+}
+
+fn is_fenced(e: &autumn_client::AutumnError) -> bool {
+    matches!(e, autumn_client::AutumnError::Fenced(_))
 }
 
 // ── writing a new file ───────────────────────────────────────────────────────
@@ -154,13 +230,19 @@ pub struct NewFile {
 impl NewFile {
     /// Begin a file that will be published as `parent`/`name`. Records the
     /// operation under the session before anything else is written.
-    pub async fn begin(state: &mut FsState, parent: u64, name: &[u8]) -> Result<Self> {
+    pub async fn begin(state: &mut FsState, parent: u64, name: &[u8]) -> std::result::Result<Self, PublishError> {
         let lease = session_lease(state).await?;
         let ino = meta::alloc_inode(state).await?;
+        // The directory's lease before the record: the record then shows
+        // the session held after the grant. Refused (gone, being removed):
+        // nothing written.
+        Box::pin(crate::dir_lease::mutate(state, parent)).await.map_err(lease_refusal)?;
         let op = PendingOp::Publish { parent, name: name.to_vec(), new_ino: ino };
+        let sent = std::time::Instant::now();
         state
             .kv_put_fenced(&key::pending_key(lease.ino, ino), &schema::encode_pending(&op), lease)
             .await?;
+        shown_held(state, lease.ino, sent);
         Ok(NewFile { ino, parent, name: name.to_vec(), lease, small: BytesMut::new(), object: None })
     }
 
@@ -239,9 +321,11 @@ impl NewFile {
                 m.segments = Some(SegmentMap { inline: vec![o.segment(0)], map_id: 0, page_starts: Vec::new(), count: 1 });
             }
         }
+        let sent = std::time::Instant::now();
         state
             .kv_put_fenced(&key::inode_key(self.ino), &schema::encode_inode_meta(&m), self.lease)
             .await?;
+        shown_held(state, self.lease.ino, sent);
         Ok(m)
     }
 
@@ -256,8 +340,13 @@ impl NewFile {
             // Whether the swap landed is unknown: the pending record stays,
             // and the session's recovery decides by what the dirent names.
             Err(e @ PublishError::Other(_)) => Err(e),
+            // An undo refused (the session taken over) leaves the file to
+            // the session's recovery, by its pending record; the error is
+            // the publish's.
             Err(e) => {
-                undo_new_file(&state.client, self.ino, self.lease).await?;
+                if let Err(u) = undo_new_file(&state.client, self.ino, self.lease).await {
+                    tracing::warn!(ino = self.ino, error = %u, "undoing an unpublished file failed; the session's recovery removes it");
+                }
                 Err(e)
             }
         }
@@ -330,9 +419,23 @@ pub(crate) async fn publish_inode(
         if let Some(o) = replacing {
             recorded = hold_for_swap(state, parent, name, o, Some(ino), cond, lease).await?;
         }
-        let swapped = state.client.compare_put(&dk, current.as_deref(), Some(bytes::Bytes::copy_from_slice(&new)), WriteOptions::fenced(lease)).await;
+        let d = match name_lease(state, parent, lease).await {
+            Ok(d) => d,
+            Err(e) => {
+                end_swap(state, replacing, recorded, lease).await;
+                return Err(e);
+            }
+        };
+        let swapped = state.client.compare_put(&dk, current.as_deref(), Some(bytes::Bytes::copy_from_slice(&new)), WriteOptions::fenced(d)).await;
         let swapped = match swapped {
             Ok(s) => s,
+            // Refused for the directory's lease: nothing written; the whole
+            // order again.
+            Err(e) if is_fenced(&e) => {
+                crate::dir_lease::forget(state, parent);
+                end_swap(state, replacing, recorded, lease).await;
+                continue;
+            }
             // The reply was lost, not necessarily the write: look.
             // A request still in flight may land later even if the name reads
             // unchanged now, so short of seeing it landed the outcome stays
@@ -502,8 +605,20 @@ pub async fn delete_name(
             return Ok(false);
         }
         let recorded = hold_for_swap(state, parent, name, d.child_inode, None, cond, lease).await?;
-        let removed = match state.client.compare_put(&dk, Some(&current), None, WriteOptions::fenced(lease)).await {
+        let dl = match name_lease(state, parent, lease).await {
+            Ok(dl) => dl,
+            Err(e) => {
+                end_swap(state, Some(d.child_inode), recorded, lease).await;
+                return Err(e);
+            }
+        };
+        let removed = match state.client.compare_put(&dk, Some(&current), None, WriteOptions::fenced(dl)).await {
             Ok(r) => r,
+            Err(e) if is_fenced(&e) => {
+                crate::dir_lease::forget(state, parent);
+                end_swap(state, Some(d.child_inode), recorded, lease).await;
+                continue;
+            }
             Err(e) => match state.kv_get_opt(&dk).await {
                 Ok(None) => true,
                 _ => {
@@ -679,12 +794,36 @@ pub async fn ensure_dirs(
             let lease = session_lease(state).await?;
             let ino = meta::alloc_inode(state).await?;
             let m = meta::new_dir_meta(0o755, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+            // The directory's lease before the inode: the inode's write then
+            // shows the session held after the grant.
+            Box::pin(crate::dir_lease::mutate(state, dir)).await.map_err(lease_refusal)?;
+            let sent = std::time::Instant::now();
             state.kv_put_fenced(&key::inode_key(ino), &schema::encode_inode_meta(&m), lease).await?;
-            let created = state
+            shown_held(state, lease.ino, sent);
+            let d = match name_lease(state, dir, lease).await {
+                Ok(d) => d,
+                Err(e) => {
+                    if let Err(u) = state.kv_delete_fenced(&key::inode_key(ino), lease).await {
+                        tracing::warn!(ino, error = %u, "removing an unnamed directory inode failed");
+                    }
+                    return Err(e);
+                }
+            };
+            let created = match state
                 .client
-                .compare_put(&key::dirent_key(dir, comp), None, Some(bytes::Bytes::copy_from_slice(&dirent_bytes(ino, DT_DIR))), WriteOptions::fenced(lease))
+                .compare_put(&key::dirent_key(dir, comp), None, Some(bytes::Bytes::copy_from_slice(&dirent_bytes(ino, DT_DIR))), WriteOptions::fenced(d))
                 .await
-                .map_err(|e| anyhow!("mkdir {}: {e}", String::from_utf8_lossy(comp)))?;
+            {
+                Ok(c) => c,
+                Err(e) if is_fenced(&e) => {
+                    crate::dir_lease::forget(state, dir);
+                    if let Err(u) = state.kv_delete_fenced(&key::inode_key(ino), lease).await {
+                        tracing::warn!(ino, error = %u, "removing an unnamed directory inode failed");
+                    }
+                    continue;
+                }
+                Err(e) => return Err(anyhow!("mkdir {}: {e}", String::from_utf8_lossy(comp)).into()),
+            };
             if created {
                 // `..` of the new directory, as `dir::mkdir` counts it.
                 crate::dir::update_dir(state, dir, None, |m| m.nlink += 1).await;
@@ -747,7 +886,8 @@ async fn recover_page(state: &mut FsState, keys: &[Vec<u8>]) -> usize {
         let r = recover_session(state, s, lease).await;
         let _ = lease::release(&cluster, &id, s).await;
         match r {
-            Ok(()) => recovered += 1,
+            Ok(0) => recovered += 1,
+            Ok(left) => tracing::info!(session = s, left, "dead session's records wait for busy directories; retried next sweep"),
             Err(e) => tracing::warn!(session = s, error = %e, "session recovery incomplete; retried next sweep"),
         }
     }
@@ -757,60 +897,57 @@ async fn recover_page(state: &mut FsState, keys: &[Vec<u8>]) -> usize {
 /// Finish or undo every operation session `s` left, then remove the session.
 /// The caller holds `s`'s lease (`lease`), taken over from its dead owner:
 /// every write the dead session made under its own epoch and has not landed
-/// is refused from now on, wherever it goes.
-pub(crate) async fn recover_session(state: &mut FsState, s: u64, lease: InoLease) -> Result<()> {
+/// is refused from now on, wherever it goes. A record decided by a name is
+/// decided after a grant of that directory's EXCLUSIVE, asked for once and
+/// given back at once: the grant moves the directory's version, so the dead
+/// session's name writes landed before it (and are read) or are refused, and
+/// a new grant needs the session shown held, which it no longer is
+/// (`name_lease`). A directory someone is changing refuses it; that record,
+/// and the session, wait for the next sweep. Returns how many records wait so; the session is removed only
+/// when none does.
+pub(crate) async fn recover_session(state: &mut FsState, s: u64, lease: InoLease) -> Result<usize> {
     let prefix = key::pending_prefix(s);
+    let mut from = prefix.clone();
+    let mut left = 0usize;
     loop {
-        let (keys, has_more) = state.kv_range_page(&prefix, &prefix, 256).await?;
+        let (keys, has_more) = state.kv_range_page(&prefix, &from, 256).await?;
         for k in &keys {
             let Some(bytes) = state.kv_get_opt(k).await? else { continue };
-            match schema::decode_pending(&bytes).map_err(|e| anyhow!("pending record: {e}"))? {
-                PendingOp::Publish { parent, name, new_ino } => {
-                    let named = state.kv_get_opt(&key::dirent_key(parent, &name)).await?;
-                    let published = named
-                        .as_deref()
-                        .and_then(|v| schema::decode_dirent(v).ok())
-                        .is_some_and(|d| d.child_inode == new_ino);
-                    if !published {
-                        segment::reclaim(state, new_ino, None, lease).await?;
-                        state.kv_delete_fenced(&key::inode_key(new_ino), lease).await?;
+            let op = schema::decode_pending(&bytes).map_err(|e| anyhow!("pending record: {e}"))?;
+            let dir = match &op {
+                PendingOp::Publish { parent, .. } | PendingOp::Retire { parent, .. } => Some(*parent),
+                PendingOp::Complete { upload } => crate::multipart::completing_parent(&state.client, *upload, s).await?,
+                PendingOp::Part { .. } => None,
+            };
+            if let Some(d) = dir {
+                match Box::pin(crate::dir_lease::try_exclusive(state, d)).await {
+                    Ok(crate::dir_lease::Tried::Held(_)) => crate::dir_lease::give_back(state, d).await,
+                    // Gone: no name in it is written again.
+                    Ok(crate::dir_lease::Tried::Gone) => {}
+                    Ok(crate::dir_lease::Tried::Busy(m)) => {
+                        tracing::info!(session = s, dir = d, reason = %m, "a dead session's record waits for its directory to be idle");
+                        left += 1;
+                        continue;
                     }
-                }
-                PendingOp::Retire { parent, name, ino, successor } => {
-                    let named = state.kv_get_opt(&key::dirent_key(parent, &name)).await?;
-                    let holder = named.as_deref().and_then(|v| schema::decode_dirent(v).ok()).map(|d| d.child_inode);
-                    // Only this session's own swap landing hands the name to
-                    // exactly `successor`; any other holder retired `ino`
-                    // itself, and dropping a name from it again could delete
-                    // an inode another link still names.
-                    if holder == successor {
-                        match state.kv_get_opt(&key::retire_base_key(s, ino)).await? {
-                            Some(before) => {
-                                if finish_drop(state, ino, &before, lease).await? {
-                                    crate::extent::reclaim_unreachable(state, ino).await?;
-                                }
-                            }
-                            None => {
-                                if let Dropped::LastName { reclaim: true, .. } = drop_name_of(state, ino, lease).await? {
-                                    crate::extent::reclaim_unreachable(state, ino).await?;
-                                }
-                            }
-                        }
+                    // Its partition moving or unreachable: this record waits,
+                    // the others go on.
+                    Err(e) => {
+                        tracing::warn!(session = s, dir = d, error = %e, "a dead session's record waits for its directory's lease");
+                        left += 1;
+                        continue;
                     }
-                }
-                PendingOp::Part { upload, part, data_ino } => {
-                    crate::multipart::recover_part(state, s, upload, part, data_ino, lease).await?;
-                }
-                PendingOp::Complete { upload } => {
-                    let (_, new_ino) = key::parse_pending_key(k).ok_or_else(|| anyhow!("pending key {k:?}"))?;
-                    crate::multipart::recover_complete(state, s, upload, new_ino, lease).await?;
                 }
             }
+            recover_record(state, s, k, op, lease).await?;
             state.kv_delete_fenced(k, lease).await?;
         }
-        if !has_more {
-            break;
+        match (has_more, keys.last()) {
+            (true, Some(last)) => from = crate::dir::name_successor(last),
+            _ => break,
         }
+    }
+    if left > 0 {
+        return Ok(left);
     }
     // Bases outlive their records only until here (`retire` deletes the
     // record first).
@@ -825,6 +962,53 @@ pub(crate) async fn recover_session(state: &mut FsState, s: u64, lease: InoLease
         }
     }
     state.kv_delete_fenced(&key::session_key(s), lease).await?;
+    Ok(0)
+}
+
+/// Finish or undo one operation of dead session `s`.
+async fn recover_record(state: &mut FsState, s: u64, k: &[u8], op: PendingOp, lease: InoLease) -> Result<()> {
+    match op {
+        PendingOp::Publish { parent, name, new_ino } => {
+            let named = state.kv_get_opt(&key::dirent_key(parent, &name)).await?;
+            let published = named
+                .as_deref()
+                .and_then(|v| schema::decode_dirent(v).ok())
+                .is_some_and(|d| d.child_inode == new_ino);
+            if !published {
+                segment::reclaim(state, new_ino, None, lease).await?;
+                state.kv_delete_fenced(&key::inode_key(new_ino), lease).await?;
+            }
+        }
+        PendingOp::Retire { parent, name, ino, successor } => {
+            let named = state.kv_get_opt(&key::dirent_key(parent, &name)).await?;
+            let holder = named.as_deref().and_then(|v| schema::decode_dirent(v).ok()).map(|d| d.child_inode);
+            // Only this session's own swap landing hands the name to
+            // exactly `successor`; any other holder retired `ino`
+            // itself, and dropping a name from it again could delete
+            // an inode another link still names.
+            if holder == successor {
+                match state.kv_get_opt(&key::retire_base_key(s, ino)).await? {
+                    Some(before) => {
+                        if finish_drop(state, ino, &before, lease).await? {
+                            crate::extent::reclaim_unreachable(state, ino).await?;
+                        }
+                    }
+                    None => {
+                        if let Dropped::LastName { reclaim: true, .. } = drop_name_of(state, ino, lease).await? {
+                            crate::extent::reclaim_unreachable(state, ino).await?;
+                        }
+                    }
+                }
+            }
+        }
+        PendingOp::Part { upload, part, data_ino } => {
+            crate::multipart::recover_part(state, s, upload, part, data_ino, lease).await?;
+        }
+        PendingOp::Complete { upload } => {
+            let (_, new_ino) = key::parse_pending_key(k).ok_or_else(|| anyhow!("pending key {k:?}"))?;
+            crate::multipart::recover_complete(state, s, upload, new_ino, lease).await?;
+        }
+    }
     Ok(())
 }
 

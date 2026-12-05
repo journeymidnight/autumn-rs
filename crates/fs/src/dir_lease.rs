@@ -66,6 +66,7 @@ pub async fn mutate(state: &mut FsState, dir: u64) -> Result<InoLease> {
             FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_MUTATE, lease_epoch: version, revoked: false },
         );
         state.dir_leases.borrow_mut().insert(dir, Instant::now());
+        state.dir_granted.borrow_mut().insert(dir, Instant::now());
         return Ok(InoLease { ino: dir, lease_epoch: version });
     }
     unreachable!("the second pass returns")
@@ -78,8 +79,10 @@ pub async fn mutate(state: &mut FsState, dir: u64) -> Result<InoLease> {
 /// are records to settle.
 async fn held_after_split_read(state: &mut FsState, dir: u64) -> Result<Option<u64>> {
     let want = Want { with_value: true, ..Want::new(ino_lease::name(dir), MODE_DIR_MUTATE) };
-    let Asked::Granted(v) = ask(state, dir, want).await? else {
-        return Err(anyhow!("ENOENT: directory {dir}"));
+    let v = match ask(state, dir, want).await? {
+        Asked::Granted(v) => v,
+        Asked::Gone => return Err(anyhow!("ENOENT: directory {dir}")),
+        Asked::Settle(_) => return Ok(None),
     };
     // Held at the partition but not here yet: given back on any error, or
     // it holds removals off until it lapses.
@@ -127,6 +130,7 @@ pub fn forget(state: &FsState, dir: u64) {
         held.remove(&dir);
     }
     state.dir_leases.borrow_mut().remove(&dir);
+    state.dir_granted.borrow_mut().remove(&dir);
 }
 
 enum Asked {
@@ -164,8 +168,30 @@ async fn ask(state: &FsState, dir: u64, want: Want) -> Result<Asked> {
 /// finds are settled under it before it is returned. `None` when `dir` is
 /// gone. Release it with `give_back`.
 pub async fn exclusive(state: &mut FsState, dir: u64) -> Result<Option<InoLease>> {
+    match exclusive_within(state, dir, budget(state)).await? {
+        Tried::Held(x) => Ok(Some(x)),
+        Tried::Gone => Ok(None),
+        Tried::Busy(m) => Err(anyhow!("EBUSY: directory {dir}: {m}")),
+    }
+}
+
+/// What one request for a directory's EXCLUSIVE came to.
+pub enum Tried {
+    Held(InoLease),
+    Gone,
+    /// Another client holds or is recalled from it.
+    Busy(String),
+}
+
+/// `dir`'s EXCLUSIVE asked for once, not waited for (a reclaimer that
+/// takes it when the directory is idle and tries again next round).
+pub async fn try_exclusive(state: &mut FsState, dir: u64) -> Result<Tried> {
+    exclusive_within(state, dir, Duration::ZERO).await
+}
+
+async fn exclusive_within(state: &mut FsState, dir: u64, budget: Duration) -> Result<Tried> {
     let want = Want { with_value: true, pending_suffix: vec![key::INTENT_SUFFIX], ..Want::new(ino_lease::name(dir), MODE_EXCLUSIVE) };
-    let deadline = Instant::now() + budget(state);
+    let deadline = Instant::now() + budget;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         let answer = state.client.lease_acquire_waiting(&state.client_id, std::slice::from_ref(&want), left).await.pop().expect("one answer");
@@ -175,24 +201,24 @@ pub async fn exclusive(state: &mut FsState, dir: u64) -> Result<Option<InoLease>
                 forget(state, dir);
                 let x = InoLease { ino: dir, lease_epoch: version };
                 if pending.keys.is_empty() && !pending.partial {
-                    return Ok(Some(x));
+                    return Ok(Tried::Held(x));
                 }
                 // Given back on any error: nothing renews it.
                 return match crate::settle::settle_dir(state, dir, x).await {
-                    Ok(()) => Ok(Some(x)),
+                    Ok(()) => Ok(Tried::Held(x)),
                     Err(e) => {
                         give_back(state, dir).await;
                         Err(e)
                     }
                 };
             }
-            Grant::NotFound => return Ok(None),
+            Grant::NotFound => return Ok(Tried::Gone),
             Grant::Conflict(m) | Grant::Unavailable(m) if Instant::now() < deadline => {
                 tracing::debug!(dir, message = %m, "directory busy; asking for EXCLUSIVE again");
                 compio::time::sleep(BUSY_AGAIN).await;
             }
-            Grant::Conflict(m) => return Err(anyhow!("EBUSY: directory {dir}: {m}")),
-            Grant::RevokePending(_) => return Err(anyhow!("EBUSY: directory {dir}: still being recalled")),
+            Grant::Conflict(m) => return Ok(Tried::Busy(m)),
+            Grant::RevokePending(_) => return Ok(Tried::Busy("still being recalled".into())),
             Grant::SettleFirst(_) => return Err(anyhow!("lease on directory {dir}: settle-first for EXCLUSIVE")),
             Grant::Unavailable(m) => return Err(anyhow!("lease on directory {dir} unavailable: {m}")),
             Grant::Invalid(m) => return Err(anyhow!("lease on directory {dir}: {m}")),
@@ -280,7 +306,7 @@ pub async fn compare_put_settled(state: &mut FsState, dir: u64, key: &[u8], expe
     unreachable!("the second try returns")
 }
 
-fn is_fenced(e: &anyhow::Error) -> bool {
+pub(crate) fn is_fenced(e: &anyhow::Error) -> bool {
     e.chain().any(|c| matches!(c.downcast_ref::<AutumnError>(), Some(AutumnError::Fenced(_))))
 }
 
