@@ -183,6 +183,10 @@ crate::params! {
         /// A forced WRITE acquire deposes the current writer after this
         /// grace, which the writer hears about at once.
         lease_revoke_grace_ms: u64 = 5000, [0, 60_000];
+        /// A recalled directory delegation whose holder keeps reporting that
+        /// it is flushing is deposed at the latest this long after the
+        /// recall. Below the client RPC timeout (30 s).
+        lease_recall_cap_ms: u64 = 20_000, [0, 600_000];
         /// After a partition opens, no WRITE or EXCLUSIVE is granted on an
         /// existing key for this long: readers from before the open register
         /// again first. At least the client heartbeat interval (5 s).

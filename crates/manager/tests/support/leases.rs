@@ -17,7 +17,7 @@ fn head(part: u64, who: u8) -> LeaseHead {
 }
 
 pub fn item(name: &[u8], mode: u8) -> AcquireItem {
-    AcquireItem { name: name.to_vec(), mode, force: false, with_value: false }
+    AcquireItem { name: name.to_vec(), mode, force: false, with_value: false, pending_suffix: Vec::new() }
 }
 
 pub async fn try_acquire(c: &RpcClient, part: u64, who: u8, items: Vec<AcquireItem>) -> Result<Vec<AcquireResult>, String> {
@@ -37,7 +37,7 @@ pub async fn release(c: &RpcClient, part: u64, who: u8, name: &[u8]) -> ReleaseR
 }
 
 pub async fn try_heartbeat(c: &RpcClient, part: u64, who: u8, names: &[&[u8]]) -> Result<Vec<HeartbeatResult>, String> {
-    let req = LeaseHeartbeatReq { head: head(part, who), names: names.iter().map(|n| n.to_vec()).collect() };
+    let req = LeaseHeartbeatReq { head: head(part, who), names: names.iter().map(|n| n.to_vec()).collect(), flushing: Vec::new() };
     let bytes = c.call_timeout(MSG_LEASE_HEARTBEAT, rkyv_encode(&req), CALL).await.map_err(|e| e.to_string())?;
     Ok(rkyv_decode::<LeaseHeartbeatResp>(&bytes).expect("decode LeaseHeartbeatResp").items)
 }

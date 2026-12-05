@@ -77,7 +77,7 @@ fn writer_slots_conflict_and_readers_hear_the_close() {
         assert!(w2.version > rel.version);
 
         // One request, several names, answered item by item.
-        let items = try_acquire(&c, PART, 3, vec![item(b"f-2", MODE_WRITE), item(b"f-1", MODE_WRITE), item(b"f-3", 7)])
+        let items = try_acquire(&c, PART, 3, vec![item(b"f-2", MODE_WRITE), item(b"f-1", MODE_WRITE), item(b"f-3", 9)])
             .await
             .expect("acquire");
         assert_eq!(items.iter().map(|i| i.code).collect::<Vec<_>>(), vec![LEASE_OK, LEASE_CONFLICT, LEASE_INVALID]);
@@ -175,17 +175,20 @@ fn a_forced_acquire_deposes_the_writer_after_its_grace() {
         past_grace().await;
         let w1 = acquire(&c, PART, 1, item(b"f-1", MODE_WRITE)).await;
         assert_eq!(w1.code, LEASE_OK);
+        // The forced acquire waits on the partition (under its 2 s park) and
+        // is answered when the writer is deposed after the grace.
         let forced = AcquireItem { force: true, ..item(b"f-1", MODE_WRITE) };
-        let pending = acquire(&c, PART, 2, forced.clone()).await;
-        assert_eq!(pending.code, LEASE_REVOKE_PENDING);
-        assert!(pending.eta_ms as u64 <= FORCE_MS);
+        let t0 = Instant::now();
+        let asking = {
+            let c = c.clone();
+            compio::runtime::spawn(async move { acquire(&c, PART, 2, forced).await })
+        };
         let warned = poll(&c, PART, 1, 2000).await;
         assert_eq!(warned.len(), 1, "{warned:?}");
         assert_eq!((warned[0].kind, warned[0].version), (EVENT_WILL_REVOKE_IN, FORCE_MS));
-
-        compio::time::sleep(Duration::from_millis(pending.eta_ms as u64 + 50)).await;
-        let w2 = acquire(&c, PART, 2, forced).await;
+        let w2 = asking.await.expect("forced acquire");
         assert_eq!(w2.code, LEASE_OK, "{}", w2.message);
+        assert!(t0.elapsed() >= Duration::from_millis(FORCE_MS), "deposed before the grace");
         let revoked = poll(&c, PART, 1, 2000).await;
         assert_eq!(revoked.len(), 1, "{revoked:?}");
         assert_eq!(revoked[0].kind, EVENT_LEASE_REVOKED);

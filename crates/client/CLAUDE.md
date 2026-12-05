@@ -541,6 +541,17 @@ Layer A an acquire's names); events come back with the names stripped.
   or in `Unavailable` (a `with_value` read can fail after the grant), may hold
   the lease: release it or let it lapse. An unknown item code is
   `Grant::Invalid`, never "ask again".
+- **Directory leases**: `Want.pending_suffix` asks the partition to read
+  the keys under `name ++ suffix` after the grant; `Grant::SettleFirst(Pending)`
+  is the answer when it found some (or the range is split across partitions,
+  `Pending.partial`): nothing granted. An EXCLUSIVE grant carries them in
+  `Grant::Granted.pending`. Keys come back relative to the binding.
+  `lease_heartbeat_flushing` renews and names the DIR_DELEG holdings this
+  holder is being recalled from and still flushing (each moves the recall's
+  deadline on, up to the partition's cap); `lease_heartbeat` names none. A
+  recall makes the partition hold the acquire up to 2 s and answer
+  `RevokePending(1 ms)` after that, so `lease_acquire_waiting` asks again at
+  once.
 - **Polls** are per partition, with a call timeout of the wait plus 5 s (not
   the first-attempt timeout, 5 s by default, which a 10 s wait outlasts). The
   server drains the inbox only after its head checks, so a refusal a refresh

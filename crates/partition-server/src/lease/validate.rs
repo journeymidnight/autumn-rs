@@ -249,7 +249,7 @@ fn namespace(key: &[u8]) -> &[u8] {
 }
 
 fn not_the_writer(op: &Op) -> String {
-    format!("lease epoch {} is not the writer slot of its name", op.epoch)
+    format!("lease epoch {} is not admitted under its name", op.epoch)
 }
 
 /// Decide the writes `ops` of `req`: `Some` with one verdict per op, or
@@ -283,7 +283,7 @@ pub(crate) fn admit(
             } else if fenced.iter().any(|(n, e)| n == op.name && *e == op.epoch) {
                 Verdict::Refuse(CODE_FENCED, not_the_writer(op))
             } else if in_range(&p.rg, op.name) {
-                match p.leases.writer_is(op.name, op.epoch) {
+                match p.leases.admits(op.name, op.epoch) {
                     true => Verdict::Admit(None),
                     false => Verdict::Refuse(CODE_FENCED, not_the_writer(op)),
                 }

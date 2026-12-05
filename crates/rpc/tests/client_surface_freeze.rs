@@ -118,11 +118,11 @@ use autumn_rpc::partition_rpc::{
 /// `(form name, encoding)`. Read this file's header before touching a value.
 const GOLDEN: &[(&str, &str)] = &[
     // partition leases
-    ("LeaseAcquireReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000520101001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
-    ("LeaseAcquireResp", "616371756972652d6d6573736167656974656d2d6d6573736167657468652d76616c756500000000080000008c000000e3ffffff00000000585756555453525101000000646362617473727101000000cbffffff09000000070000008f000000a4ffffffc4ffffff01000000"),
+    ("LeaseAcquireReq", "6c656173652d686f73746c656173652d6e616d6570656e64696e672d7375666669780000e6ffffff0a00000052010100e4ffffff0e0000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000a4ffffff00000000bcffffff01000000"),
+    ("LeaseAcquireResp", "616371756972652d6d6573736167656974656d2d6d6573736167657468652d76616c756570656e64696e672d6b657970656e64696e672d76616c7565e8ffffff0b000000ebffffff0d00000000000000080000008c000000bbffffff00000000585756555453525101000000646362617473727101000000a3ffffff09000000bcffffff010000000100000000000000070000008f0000006cffffffb4ffffff01000000"),
     ("LeaseReleaseReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
     ("LeaseReleaseResp", "72656c656173652d6d6573736167656974656d2d6d6573736167650000000000080000008c000000ebffffff000000005857565554535251070000008f000000c4ffffffdcffffff01000000"),
-    ("LeaseHeartbeatReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000bcffffff00000000c4ffffff01000000"),
+    ("LeaseHeartbeatReq", "6c656173652d686f73746c656173652d6e616d65f6ffffff0a000000666c757368696e672d6e616d65000000f0ffffff0d000000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000a4ffffff00000000acffffff01000000bcffffff01000000"),
     ("LeaseHeartbeatResp", "6865617274626561742d6d65737361676500000000000000010000000000000058575655545352510700000091000000d4ffffff64636261e0ffffff01000000"),
     ("LeasePollReq", "6c656173652d686f73740000000000001817161514131211282726252423222131404142434445464748494a4b4c4d4e4f0000008a000000ccffffff000000006463626100000000"),
     ("LeasePollResp", "706f6c6c2d6d6573736167656c656173652d6e616d650000f4ffffff0a00000058575655545352516300000000000000070000008c000000ccffffffdcffffff01000000"),
@@ -284,7 +284,13 @@ fn forms() -> Vec<Frozen> {
             LeaseAcquireReq,
             LeaseAcquireReq {
                 head: a_lease_head(),
-                items: vec![AcquireItem { name: b"lease-name".to_vec(), mode: 0x52, force: true, with_value: true }],
+                items: vec![AcquireItem {
+                    name: b"lease-name".to_vec(),
+                    mode: 0x52,
+                    force: true,
+                    with_value: true,
+                    pending_suffix: b"pending-suffix".to_vec(),
+                }],
             }
         ),
         frozen!(
@@ -302,6 +308,8 @@ fn forms() -> Vec<Frozen> {
                     ttl_ms: 0x61626364,
                     eta_ms: 0x71727374,
                     value: Some(b"the-value".to_vec()),
+                    pending: vec![(b"pending-key".to_vec(), b"pending-value".to_vec())],
+                    pending_partial: true,
                 }],
             }
         ),
@@ -325,7 +333,11 @@ fn forms() -> Vec<Frozen> {
             &[(Ps, lease::MSG_LEASE_HEARTBEAT)],
             Req,
             LeaseHeartbeatReq,
-            LeaseHeartbeatReq { head: a_lease_head(), names: vec![b"lease-name".to_vec()] }
+            LeaseHeartbeatReq {
+                head: a_lease_head(),
+                names: vec![b"lease-name".to_vec()],
+                flushing: vec![b"flushing-name".to_vec()],
+            }
         ),
         frozen!(
             &[(Ps, lease::MSG_LEASE_HEARTBEAT)],
@@ -1110,12 +1122,15 @@ fn the_numbers_a_client_interprets_are_frozen() {
             lease::MODE_STABLE,
             lease::MODE_REPLACE,
             lease::MODE_EXCLUSIVE,
+            lease::MODE_DIR_MUTATE,
+            lease::MODE_DIR_DELEG,
             lease::LEASE_OK,
             lease::LEASE_CONFLICT,
             lease::LEASE_REVOKE_PENDING,
             lease::LEASE_NOT_FOUND,
             lease::LEASE_INVALID,
             lease::LEASE_UNAVAILABLE,
+            lease::LEASE_SETTLE_FIRST,
             lease::EVENT_WRITER_CLOSED,
             lease::EVENT_LEASE_REVOKED,
             lease::EVENT_META_CHANGED,
@@ -1125,7 +1140,7 @@ fn the_numbers_a_client_interprets_are_frozen() {
             lease::CLIENT_KIND_PYTHON,
             lease::CLIENT_KIND_TOOL,
         ],
-        [1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 1, 2, 3, 4, 1, 2, 3, 4],
+        [1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 1, 2, 3, 4, 1, 2, 3, 4],
         "partition lease modes, item codes, events and holder kinds"
     );
 }

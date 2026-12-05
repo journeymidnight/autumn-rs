@@ -87,6 +87,7 @@ async fn ask(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8, f
         Grant::NotFound => Ok(AcquireResult::NotFound),
         Grant::Unavailable(why) => Err(anyhow!("lease on ino {ino} unavailable: {why}")),
         Grant::Invalid(why) => Err(anyhow!("lease on ino {ino}: {why}")),
+        Grant::SettleFirst(_) => Err(anyhow!("lease on ino {ino}: answered settle-first, never asked to read pending keys")),
     }
 }
 

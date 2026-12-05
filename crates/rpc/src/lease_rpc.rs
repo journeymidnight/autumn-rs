@@ -1,7 +1,7 @@
 //! Leases issued by partition servers: the persisted forms.
 //!
 //! A partition issues leases on names that fall in its key range (fs uses an
-//! inode's key). The writer slot (WRITE / REPLACE / EXCLUSIVE) is persisted:
+//! inode's key). The writer slot (WRITE / REPLACE / EXCLUSIVE / DIR_DELEG) is persisted:
 //! every grant and release is a log record, and every checkpoint carries the
 //! held writer slots. Readers are memory-only. These are the persisted shapes;
 //! they live here because `TableLocations`, the checkpoint, does.
@@ -18,6 +18,12 @@ pub const MODE_STABLE: u8 = 3;
 pub const MODE_REPLACE: u8 = 4;
 /// Reclaiming the data: excludes every other holder.
 pub const MODE_EXCLUSIVE: u8 = 5;
+/// Changing a directory's entries synchronously: many holders at once, in
+/// memory only, at the name's version.
+pub const MODE_DIR_MUTATE: u8 = 6;
+/// A directory delegated to one holder, which answers name operations itself
+/// and commits them later: the writer slot, persisted.
+pub const MODE_DIR_DELEG: u8 = 7;
 
 /// One held writer slot, in a checkpoint and in a `LEASE_HOLD` log record.
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -27,7 +33,7 @@ pub struct LeaseRecord {
     pub version: u64,
     /// The holder: (client kind, client uuid).
     pub holder: (u8, [u8; 16]),
-    /// `MODE_WRITE`, `MODE_REPLACE` or `MODE_EXCLUSIVE`.
+    /// `MODE_WRITE`, `MODE_REPLACE`, `MODE_EXCLUSIVE` or `MODE_DIR_DELEG`.
     pub mode: u8,
 }
 
@@ -72,7 +78,7 @@ pub const MSG_LEASE_POLL: u8 = 0x66;
 pub const LEASE_OK: u8 = 0;
 /// Another client's holding refuses the mode.
 pub const LEASE_CONFLICT: u8 = 1;
-/// Ask again after `eta_ms`: a forced acquire's grace, or the partition's
+/// Ask again after `eta_ms`: a holder being recalled, or the partition's
 /// grace after it opened.
 pub const LEASE_REVOKE_PENDING: u8 = 2;
 /// `with_value` and the name's key does not exist: nothing granted.
@@ -84,6 +90,10 @@ pub const LEASE_INVALID: u8 = 4;
 /// grant stands but the value could not be read. Asking again for what is
 /// held renews it.
 pub const LEASE_UNAVAILABLE: u8 = 5;
+/// Keys were found under `name ++ pending_suffix` (or that range is not all
+/// in this partition): nothing granted. They are in `pending`; settle them
+/// under `MODE_EXCLUSIVE` and ask again.
+pub const LEASE_SETTLE_FIRST: u8 = 6;
 
 /// Inbox event kinds.
 pub const EVENT_WRITER_CLOSED: u8 = 1;
@@ -92,7 +102,7 @@ pub const EVENT_LEASE_REVOKED: u8 = 2;
 /// Events were lost (the inbox overflowed): everything held in this partition
 /// must be read again. Its name is empty.
 pub const EVENT_META_CHANGED: u8 = 3;
-/// To a writer a forced acquire will depose; `version` carries the grace in ms.
+/// To a writer being recalled: release within the grace, `version` ms.
 pub const EVENT_WILL_REVOKE_IN: u8 = 4;
 
 /// What kind of client a `ClientId` is; part of the holder's identity.
@@ -125,6 +135,11 @@ pub struct AcquireItem {
     /// Also answer the value of the key `name` (read after the grant);
     /// grant nothing when it does not exist.
     pub with_value: bool,
+    /// Non-empty: after the grant, read the keys under `name ++
+    /// pending_suffix`. Any found (or the range not all in this partition)
+    /// takes a grant other than `MODE_EXCLUSIVE` back (`LEASE_SETTLE_FIRST`);
+    /// an EXCLUSIVE grant stands and carries them.
+    pub pending_suffix: Vec<u8>,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -144,7 +159,16 @@ pub struct AcquireResult {
     /// `LEASE_REVOKE_PENDING`: when to ask again.
     pub eta_ms: u32,
     pub value: Option<Vec<u8>>,
+    /// `pending_suffix`: the keys found and their values (at most
+    /// `MAX_PENDING_KEYS`, in key order).
+    pub pending: Vec<(Vec<u8>, Vec<u8>)>,
+    /// `pending_suffix`: the range is not all in this partition (a split cut
+    /// inside it), so `pending` may miss keys: read them across partitions.
+    pub pending_partial: bool,
 }
+
+/// The most keys an acquire answers under `pending_suffix`.
+pub const MAX_PENDING_KEYS: u32 = 256;
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LeaseAcquireResp {
@@ -178,6 +202,9 @@ pub struct LeaseReleaseResp {
 pub struct LeaseHeartbeatReq {
     pub head: LeaseHead,
     pub names: Vec<Vec<u8>>,
+    /// Names among `names` this holder is being recalled from and still
+    /// flushing: each moves the recall's deadline on (`MODE_DIR_DELEG` only).
+    pub flushing: Vec<Vec<u8>>,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -474,9 +474,9 @@ pub const CODE_UNAVAILABLE: u8 = 7;
 /// `StatusCode::FailedPrecondition` frame error which routes through
 /// the same SDK refresh path.
 pub const CODE_REGION_EPOCH_STALE: u8 = 8;
-/// The write's lease is not the writer slot of its name: the partition
-/// issuing the lease holds another epoch (or none). The SDK maps this to
-/// `AutumnError::Fenced`.
+/// The write's lease is not admitted under its name: the partition issuing
+/// the lease holds another epoch, or nobody holds it to write. The SDK maps
+/// this to `AutumnError::Fenced`.
 pub const CODE_FENCED: u8 = 9;
 /// The op was handed to storage and then given up: it may or may not have
 /// been applied (`StatusCode::OutcomeUnknown`). `CODE_UNAVAILABLE` on a write
@@ -1102,7 +1102,7 @@ mod msg_type_tests {
         let cases = [
             (MSG_LEASE_ACQUIRE, rkyv_encode(&LeaseAcquireReq { head: head.clone(), items: vec![] })),
             (MSG_LEASE_RELEASE, rkyv_encode(&LeaseReleaseReq { head: head.clone(), names: vec![] })),
-            (MSG_LEASE_HEARTBEAT, rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: vec![] })),
+            (MSG_LEASE_HEARTBEAT, rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: vec![], flushing: vec![] })),
             (MSG_LEASE_POLL, rkyv_encode(&LeasePollReq { head, wait_ms: 1 })),
         ];
         let peer = PeerHead { part_id: 78, from_part: 5, from_owner_epoch: 6 };

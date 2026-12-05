@@ -776,6 +776,8 @@ async fn lease_names_are_routed_from_an_empty_cache_and_a_lost_reply_is_resent()
                     ttl_ms: 30_000,
                     eta_ms: 0,
                     value: None,
+                    pending: Vec::new(),
+                    pending_partial: false,
                 })
                 .collect();
             Reply::Frame(autumn_rpc::Frame::response(

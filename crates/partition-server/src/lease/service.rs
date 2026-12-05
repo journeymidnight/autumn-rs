@@ -19,7 +19,7 @@ use super::registry::{Acquired, ClientKey, Released};
 use super::{queue, Committed};
 use autumn_rpc::HandlerResult;
 
-use crate::rpc_handlers::{check_region_epoch, get_value, lookup_live, GetOutcome, KeyRead};
+use crate::rpc_handlers::{check_region_epoch, get_value, handle_range, lookup_live, GetOutcome, KeyRead};
 use crate::{in_range, PartitionData};
 
 /// A writer-slot condition that clears within this is waited for rather
@@ -28,6 +28,11 @@ const HOLD_UP: Duration = Duration::from_millis(100);
 
 /// The longest long poll.
 const MAX_POLL_MS: u32 = 10_000;
+
+/// How long one request waits on the partition for a recalled holder to
+/// release, before it answers "ask again" at once: under the SDK's
+/// first-attempt timeout (5 s), so a waiting request is not taken for lost.
+const RECALL_PARK: Duration = Duration::from_secs(2);
 
 fn client_key(c: &ClientId) -> ClientKey {
     ClientKey { kind: c.kind, uuid: c.uuid }
@@ -89,11 +94,21 @@ async fn acquire(payload: Bytes, part: &Rc<RefCell<PartitionData>>) -> HandlerRe
 }
 
 fn answer(code: u8, message: String) -> AcquireResult {
-    AcquireResult { code, message, version: 0, writer_present: false, ttl_ms: 0, eta_ms: 0, value: None }
+    AcquireResult {
+        code,
+        message,
+        version: 0,
+        writer_present: false,
+        ttl_ms: 0,
+        eta_ms: 0,
+        value: None,
+        pending: Vec::new(),
+        pending_partial: false,
+    }
 }
 
 enum Next {
-    Granted { version: u64, writer_present: bool },
+    Granted { version: u64, writer_present: bool, renewed: bool },
     Answer(AcquireResult),
     /// A record of this name is in flight: ask again once it ends.
     WaitTurn(Option<oneshot::Receiver<()>>),
@@ -105,6 +120,8 @@ enum Next {
     Sleep(Duration),
     /// A gate before a new writer: held once, until it may have opened.
     Gate(oneshot::Receiver<()>),
+    /// A holder being recalled: until its drop applies or `eta` passes.
+    Recall(oneshot::Receiver<()>, Duration),
 }
 
 fn revoke_pending(eta: Duration) -> AcquireResult {
@@ -112,8 +129,29 @@ fn revoke_pending(eta: Duration) -> AcquireResult {
 }
 
 async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item: &AcquireItem) -> AcquireResult {
+    let wants_pending = !item.pending_suffix.is_empty();
+    let renewing = part.borrow().leases.holds_mode(&item.name, client, item.mode);
+    if wants_pending && item.mode != MODE_EXCLUSIVE && !renewing {
+        // Known before the grant, so nothing is granted and taken back: a
+        // range split across partitions, or (for a delegation, whose grant
+        // and give-back are two records and move the version twice) keys
+        // already there. The read after the grant still decides.
+        let read = item.mode == MODE_DIR_DELEG || pending_partial(&part.borrow(), &item.name, &item.pending_suffix);
+        let found = match read {
+            true => read_pending(part, &item.name, &item.pending_suffix).await,
+            false => Ok((Vec::new(), false)),
+        };
+        match found {
+            Ok((pending, partial)) if !pending.is_empty() || partial => {
+                return AcquireResult { pending, pending_partial: partial, ..answer(LEASE_SETTLE_FIRST, String::new()) };
+            }
+            Ok(_) => {}
+            Err(m) => return answer(LEASE_UNAVAILABLE, m),
+        }
+    }
     let mut gate_held = false;
-    let (version, writer_present) = loop {
+    let parked_until = Instant::now() + RECALL_PARK;
+    let (version, writer_present, renewed) = loop {
         // The grace after an open guards existing keys only.
         let in_grace = matches!(item.mode, MODE_WRITE | MODE_EXCLUSIVE) && Instant::now() < part.borrow().leases.grace_until;
         let key_exists = match in_grace {
@@ -132,12 +170,17 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
                 return answer(LEASE_UNAVAILABLE, m);
             }
             match p.leases.acquire(&item.name, client, item.mode, item.force, key_exists, Instant::now()) {
-                Acquired::Granted(g) => Next::Granted { version: g.version, writer_present: g.writer_present },
+                Acquired::Granted(g) => Next::Granted { version: g.version, writer_present: g.writer_present, renewed: g.renewed },
                 Acquired::Record(r) => Next::Commit(queue(p, r)),
                 Acquired::Depose(r) => Next::Depose(queue(p, r)),
                 Acquired::Busy => Next::WaitTurn(p.leases.wait(&item.name)),
                 Acquired::RevokePending { eta } if eta <= HOLD_UP => Next::Sleep(eta),
                 Acquired::RevokePending { eta } => Next::Answer(revoke_pending(eta)),
+                Acquired::Recalling { eta } => match parked_until.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => Next::Recall(p.leases.gate_wait(), eta.min(left)),
+                    // Parked long enough: the client asks again at once.
+                    _ => Next::Answer(revoke_pending(Duration::from_millis(1))),
+                },
                 // Acks usually come within a millisecond: wait for one once.
                 Acquired::AwaitGate { .. } if !gate_held => {
                     gate_held = true;
@@ -149,7 +192,7 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
             }
         };
         match next {
-            Next::Granted { version, writer_present } => break (version, writer_present),
+            Next::Granted { version, writer_present, renewed } => break (version, writer_present, renewed),
             Next::Answer(a) => return a,
             Next::WaitTurn(turn) => {
                 if let Some(turn) = turn {
@@ -158,7 +201,7 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
                 }
             }
             Next::Commit(rx) => match rx.await {
-                Ok(Ok(version)) => break (version, true),
+                Ok(Ok(version)) => break (version, true, false),
                 Ok(Err(m)) => return answer(LEASE_UNAVAILABLE, m),
                 Err(_) => return answer(LEASE_UNAVAILABLE, "the partition closed before the grant committed".to_string()),
             },
@@ -171,10 +214,34 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
             Next::Gate(opened) => {
                 let _ = select(opened, Box::pin(compio::time::sleep(HOLD_UP))).await;
             }
+            // Woken by any drop or gate change; asking again sorts it out.
+            Next::Recall(woken, wait) => {
+                let _ = select(woken, Box::pin(compio::time::sleep(wait))).await;
+            }
         }
     };
     let ttl_ms = part.borrow().leases.ttl.as_millis().min(u32::MAX as u128) as u32;
-    let granted = AcquireResult { version, writer_present, ttl_ms, ..answer(LEASE_OK, String::new()) };
+    let mut granted = AcquireResult { version, writer_present, ttl_ms, ..answer(LEASE_OK, String::new()) };
+    // A renewal does not read: the holder's own pending keys would take its
+    // grant back.
+    if wants_pending && !renewed {
+        // Read after the grant: a key written before it is found.
+        let (pending, partial) = match read_pending(part, &item.name, &item.pending_suffix).await {
+            Ok(found) => found,
+            Err(m) => {
+                if item.mode != MODE_EXCLUSIVE {
+                    give_up(part, client, &item.name).await;
+                }
+                return answer(LEASE_UNAVAILABLE, m);
+            }
+        };
+        if (!pending.is_empty() || partial) && item.mode != MODE_EXCLUSIVE {
+            give_up(part, client, &item.name).await;
+            return AcquireResult { pending, pending_partial: partial, ..answer(LEASE_SETTLE_FIRST, String::new()) };
+        }
+        granted.pending = pending;
+        granted.pending_partial = partial;
+    }
     if !item.with_value {
         return granted;
     }
@@ -191,6 +258,55 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
         // Granted all the same; the holder asks again.
         Err((_, m)) => answer(LEASE_UNAVAILABLE, m),
     }
+}
+
+/// The keys under `name ++ suffix` in this partition (at most
+/// `MAX_PENDING_KEYS`), and whether part of that range is outside it.
+async fn read_pending(part: &Rc<RefCell<PartitionData>>, name: &[u8], suffix: &[u8]) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, bool), String> {
+    let mut prefix = name.to_vec();
+    prefix.extend_from_slice(suffix);
+    let (part_id, partial) = {
+        let p = part.borrow();
+        (p.part_id, pending_partial(&p, name, suffix))
+    };
+    let req = partition_rpc::RangeReq { part_id, prefix, start: Vec::new(), limit: MAX_PENDING_KEYS, region_epoch: 0 };
+    let bytes = handle_range(partition_rpc::rkyv_encode(&req), part).await.map_err(|(_, m)| format!("read pending keys: {m}"))?;
+    let resp: partition_rpc::RangeResp = partition_rpc::rkyv_decode(&bytes).map_err(|e| format!("read pending keys: {e}"))?;
+    // More than the limit reads as partial too: the holder reads the rest.
+    let partial = partial || resp.has_more;
+    // A range answers keys only.
+    let mut found = Vec::with_capacity(resp.entries.len());
+    for e in resp.entries {
+        let read = KeyRead { key: e.key.clone(), offset: 0, length: 0, region_epoch: 0, direct: false, resolve_large: true };
+        match get_value(read, part).await.map_err(|(_, m)| format!("read pending key: {m}"))? {
+            GetOutcome::Value(v) => found.push((e.key, v.to_vec())),
+            // Deleted since the range read it.
+            GetOutcome::NotFound => {}
+            GetOutcome::Position(_) | GetOutcome::Declined => unreachable!("not a direct read"),
+        }
+    }
+    Ok((found, partial))
+}
+
+/// Whether part of the range under `name ++ suffix` is past this
+/// partition's end: a split can cut inside it.
+fn pending_partial(p: &PartitionData, name: &[u8], suffix: &[u8]) -> bool {
+    let mut prefix = name.to_vec();
+    prefix.extend_from_slice(suffix);
+    !p.rg.end_key.is_empty() && prefix_end(&prefix).is_none_or(|end| p.rg.end_key.as_slice() < end.as_slice())
+}
+
+/// The first key after every key starting with `prefix`; `None` when there
+/// is none (all `0xff`).
+fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut end = prefix.to_vec();
+    while let Some(last) = end.pop() {
+        if last < 0xff {
+            end.push(last + 1);
+            return Some(end);
+        }
+    }
+    None
 }
 
 /// Release everything `client` holds on `name`; the version after it.
@@ -217,7 +333,8 @@ async fn release_name(part: &Rc<RefCell<PartitionData>>, client: ClientKey, name
     }
 }
 
-/// `with_value` found no key: the grant is taken back.
+/// `with_value` found no key, or `pending_suffix` found some: the grant is
+/// taken back.
 async fn give_up(part: &Rc<RefCell<PartitionData>>, client: ClientKey, name: &[u8]) {
     if let Err(e) = release_name(part, client, name).await {
         // The slot then ends with its TTL: nobody renews it.
@@ -243,10 +360,13 @@ fn heartbeat(payload: Bytes, part: &Rc<RefCell<PartitionData>>) -> HandlerResult
     let req: LeaseHeartbeatReq = partition_rpc::rkyv_decode(&payload).map_err(|e| (StatusCode::InvalidArgument, e))?;
     check_head(part, &req.head, req.names.iter().map(Vec::as_slice))?;
     let names: Vec<&[u8]> = req.names.iter().map(Vec::as_slice).collect();
+    // Only names the request also renews: those are the ones its head and
+    // the authz gate checked.
+    let flushing: Vec<&[u8]> = req.flushing.iter().map(Vec::as_slice).filter(|f| names.contains(f)).collect();
     let mut p = part.borrow_mut();
     let items = p
         .leases
-        .heartbeat(client_key(&req.head.client), &names, Instant::now())
+        .heartbeat(client_key(&req.head.client), &names, &flushing, Instant::now())
         .into_iter()
         .map(|(held, version)| HeartbeatResult { held, version })
         .collect();

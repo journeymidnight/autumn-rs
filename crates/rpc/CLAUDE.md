@@ -792,9 +792,9 @@ overflows the frame.
 
 ## Wire version, and the two checks over it
 
-`WIRE_VERSION` (currently **96**: writes carry a lease name) is the schema this binary speaks.
-`MIN_CLIENT_WIRE_VERSION` (**96**: that change was made in place, so every client is rebuilt — chosen
-over a second form of each write; `client_surface_freeze.rs` re-recorded those five forms)
+`WIRE_VERSION` (currently **97**: directory lease modes) is the schema this binary speaks.
+`MIN_CLIENT_WIRE_VERSION` (**97**: that change was made in place on lease messages no released
+client speaks, so every client is rebuilt; `client_surface_freeze.rs` re-recorded those three forms)
 is the oldest CLIENT it serves. Both are maintained
 **BY HAND**. There is no schema fingerprint — hashing the sources byte for byte cost
 more than it caught (a translated comment once split a rolling cluster, and each false
@@ -820,7 +820,7 @@ is routine rather than exotic — a client built from newer sources often runs
 ahead of a cluster nobody has upgraded yet. The refusal says which way round it is,
 because the fix differs (deploy the cluster vs rebuild the client).
 
-**The window is `[96, 96]`.** It was open from 43 to 78, widened by raising
+**The window is `[97, 97]`.** It was open from 43 to 78, widened by raising
 the CEILING; wire 79 replaced the read messages every older client sends
 (`GET_BULK`, `GET_REDIRECT`, `GET_REDIRECT_MANY`, `BATCH_GET_BULK`, the extent
 node's `READ_BYTES_BULK`) with `MSG_GET`, `MSG_BATCH_GET` and `MSG_READ`, and
@@ -828,7 +828,8 @@ wire 81 deleted the inline write forms (rkyv `PUT`, `BATCH_PUT`,
 `COMPARE_PUT`, `COMPARE_WRITE`, `COMPARE_PUT_BULK`) a wire-80 client sends for
 small values, wire 82 made the put ctrl rkyv, wire 83 added block crcs to the
 read, wire 87 added `evict_rank` to the puts in place, and wire 96 replaced
-every write's `inode_hint` with `lease_name`; the floor rose with each and every
+every write's `inode_hint` with `lease_name`, and wire 97 added the directory
+lease fields to the lease messages; the floor rose with each and every
 embedded client was rebuilt with the cluster. Wire 88 (internal
 only) raised the ceiling.
 
@@ -1100,7 +1101,7 @@ an unknown opcode.
 Manager opcodes 0x46-0x49 (the inode leases) and 0x53 (the inode-number grant),
 and manager code 6 (`CODE_REVOKE_PENDING`), are retired the same way and stay
 reserved: the partition servers issue leases (`lease_rpc`) and the fs tree keeps
-its own inode counter. No released client inside the window [96, 96] sends
+its own inode counter. No released client inside the window [97, 97] sends
 them (0.4.x is below it; the unreleased build of the switch commit still asked
 for inode numbers; refused now, it cannot hand out numbers the tree's counter
 also hands out), so WIRE_VERSION was not bumped.
@@ -1155,6 +1156,20 @@ the bytes of the bulk forms they replace (`client_surface_freeze.rs` records
 `CompareWriteReq` and `BatchPutReq` with the bytes of `CompareWriteBulkReq` and
 `BatchPutBulkReq`), so only names changed on them; the floor rose because a
 wire-80 client sends the deleted forms for small values.
+
+## Directory leases (wire 97)
+
+`MODE_DIR_MUTATE` (6) and `MODE_DIR_DELEG` (7); `LEASE_SETTLE_FIRST` (6);
+`AcquireItem.pending_suffix` (read the keys under `name ++ suffix` after the
+grant), `AcquireResult.pending` / `pending_partial` (what was found, and
+whether the range runs past the partition), `MAX_PENDING_KEYS` (256);
+`LeaseHeartbeatReq.flushing` (DIR_DELEG names the holder is being recalled
+from and still flushing). In place: the lease messages (wire 95) were never in
+a release, so the floor rose to 97 instead of a second form, and
+`client_surface_freeze.rs` re-recorded `LeaseAcquireReq`, `LeaseAcquireResp`
+and `LeaseHeartbeatReq`, and pins the new numbers. `CODE_FENCED` now reads
+"not admitted under its name" (partition-server CLAUDE.md, "Writes under a
+lease").
 
 ## Writes carry a lease name (wire 96)
 

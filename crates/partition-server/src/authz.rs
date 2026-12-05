@@ -598,7 +598,7 @@ mod tests {
         let p = acme();
         let now = 999_000;
         let head = LeaseHead { part_id: 1, region_epoch: 0, client: ClientId { kind: 1, uuid: [0; 16], host: String::new() } };
-        let item = |name: &[u8]| AcquireItem { name: name.to_vec(), mode: MODE_WRITE, force: false, with_value: false };
+        let item = |name: &[u8]| AcquireItem { name: name.to_vec(), mode: MODE_WRITE, force: false, with_value: false, pending_suffix: Vec::new() };
         let acquire = |names: &[&[u8]]| {
             rkyv_encode(&LeaseAcquireReq { head: head.clone(), items: names.iter().map(|n| item(n)).collect() })
         };
@@ -607,9 +607,9 @@ mod tests {
         let names = |n: &[u8]| vec![b"mem/acme/1".to_vec(), n.to_vec()];
         let release = rkyv_encode(&LeaseReleaseReq { head: head.clone(), names: names(b"mem/other/1") });
         assert!(authz_check(MSG_LEASE_RELEASE, &release, Some(&p), &inner, now).is_some());
-        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/other/1") });
+        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/other/1"), flushing: Vec::new() });
         assert!(authz_check(MSG_LEASE_HEARTBEAT, &heartbeat, Some(&p), &inner, now).is_some());
-        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/acme/2") });
+        let heartbeat = rkyv_encode(&LeaseHeartbeatReq { head: head.clone(), names: names(b"mem/acme/2"), flushing: Vec::new() });
         assert!(authz_check(MSG_LEASE_HEARTBEAT, &heartbeat, Some(&p), &inner, now).is_none());
         let poll = rkyv_encode(&LeasePollReq { head, wait_ms: 0 });
         assert!(authz_check(MSG_LEASE_POLL, &poll, None, &inner, now).is_some());
@@ -905,7 +905,7 @@ mod tests {
         let acquire = |name: &[u8]| {
             rkyv_encode(&LeaseAcquireReq {
                 head: LeaseHead { part_id: 1, region_epoch: 0, client: ClientId { kind: 1, uuid: [0; 16], host: String::new() } },
-                items: vec![AcquireItem { name: name.to_vec(), mode: MODE_READ, force: false, with_value: false }],
+                items: vec![AcquireItem { name: name.to_vec(), mode: MODE_READ, force: false, with_value: false, pending_suffix: Vec::new() }],
             })
         };
         assert!(check_layer_a(MSG_LEASE_ACQUIRE, &acquire(b"fs/1"), &inner).is_none());

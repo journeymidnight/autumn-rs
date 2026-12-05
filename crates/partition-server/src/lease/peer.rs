@@ -294,6 +294,22 @@ pub(crate) async fn validate(payload: Bytes, part: &Rc<RefCell<PartitionData>>) 
         }
     }
     confirm_owner(part).await.map_err(|m| (StatusCode::Unavailable, m))?;
+    // A reopen tells the namespace to forget old words only when a lease
+    // record was ever applied; a DIR_MUTATE writes none, so the first valid
+    // word given takes one (with no record applied, only a DIR_MUTATE can be
+    // valid).
+    let needs_base = {
+        let p = part.borrow();
+        p.leases.applied_rec == 0 && req.items.iter().any(|i| p.leases.admits(&i.name, i.epoch))
+    };
+    if needs_base {
+        let committed = super::queue_base(&mut part.borrow_mut());
+        match committed.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(m)) => return Err((StatusCode::Unavailable, format!("lease base record: {m}"))),
+            Err(_) => return Err((StatusCode::Unavailable, "the partition closed".to_string())),
+        }
+    }
     let p = &mut *part.borrow_mut();
     // Checked again: the probe awaited. A split that moved a name away is
     // FailedPrecondition, never "invalid": P asks the new owner.

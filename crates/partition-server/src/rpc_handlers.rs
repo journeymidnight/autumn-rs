@@ -726,8 +726,8 @@ async fn compare(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result
     // and the drain before it may have changed a writer slot issued here.
     conditional_admissible(req, part)?;
     let p = part.borrow();
-    if !req.lease_name.is_empty() && in_range(&p.rg, &req.lease_name) && !p.leases.writer_is(&req.lease_name, req.lease_epoch) {
-        return Ok(Compared::Fenced(format!("lease epoch {} is not the writer slot of its name", req.lease_epoch)));
+    if !req.lease_name.is_empty() && in_range(&p.rg, &req.lease_name) && !p.leases.admits(&req.lease_name, req.lease_epoch) {
+        return Ok(Compared::Fenced(format!("lease epoch {} is not admitted under its name", req.lease_epoch)));
     }
     Ok(Compared::Decided(matches))
 }

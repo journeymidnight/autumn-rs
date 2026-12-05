@@ -5831,7 +5831,7 @@ autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F [--parallel
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F   # → 0 converted
 # 3. Start the 0.5.0 PS; rebalance (below); restore the policy.
 # 4. Every client on 0.5.0 (fuse, S3 gateway, autumnfs, the Python wheel,
-#    autumn-client): a 0.4.x one is refused at connect (client wire floor 96).
+#    autumn-client): a 0.4.x one is refused at connect (client wire floor 97).
 ```
 
 Per partition it takes the owner lock, fences and seals the meta tail, appends
@@ -6500,7 +6500,10 @@ records in the partition's log and a table in its checkpoint; readers are
 kept in memory. etcd holds no lease state.
 
 autumn-ps flags (startup only): `--lease-ttl-secs` (30),
-`--lease-revoke-grace-ms` (5000, a forced WRITE acquire waits this long),
+`--lease-revoke-grace-ms` (5000, a recalled holder is deposed after this long),
+`--lease-recall-cap-ms` (20000, below the client RPC timeout: a recalled
+directory delegation that keeps reporting it is flushing is deposed at the
+latest this long after the recall),
 `--lease-grace-ms` (6000, after a partition opens no WRITE / EXCLUSIVE on an
 existing key for this long), `--lease-validate-ttl-ms` (5000, below half the
 lease TTL: how long another partition may act on one confirmation of a

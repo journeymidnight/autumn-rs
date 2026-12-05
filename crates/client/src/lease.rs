@@ -58,12 +58,25 @@ pub struct Want {
     /// Also return the value of the key `name`; nothing is granted when it
     /// does not exist.
     pub with_value: bool,
+    /// Non-empty: after the grant, the partition reads the keys under
+    /// `name ++ pending_suffix`; any found take a grant other than
+    /// `MODE_EXCLUSIVE` back (`Grant::SettleFirst`).
+    pub pending_suffix: Vec<u8>,
 }
 
 impl Want {
     pub fn new(name: impl Into<Vec<u8>>, mode: u8) -> Self {
-        Want { name: name.into(), mode, force: false, with_value: false }
+        Want { name: name.into(), mode, force: false, with_value: false, pending_suffix: Vec::new() }
     }
+}
+
+/// Keys found under a `pending_suffix`, relative to the binding.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Pending {
+    pub keys: Vec<(Vec<u8>, Vec<u8>)>,
+    /// The range is not all in the answering partition: read it across
+    /// partitions, `keys` may miss some.
+    pub partial: bool,
 }
 
 /// What a partition answered for one name.
@@ -76,7 +89,12 @@ pub enum Grant {
         ttl: Duration,
         /// With `with_value`: the key's value.
         value: Option<Vec<u8>>,
+        /// With `pending_suffix` (an EXCLUSIVE grant): the keys found.
+        pending: Pending,
     },
+    /// With `pending_suffix`: keys were found (or the range is split), and
+    /// nothing is granted. Settle them under `MODE_EXCLUSIVE`, then ask again.
+    SettleFirst(Pending),
     /// Another client's holding refuses it.
     Conflict(String),
     /// Ask again after this.
@@ -315,6 +333,7 @@ impl ClusterClient {
                         mode: wants[i].mode,
                         force: wants[i].force,
                         with_value: wants[i].with_value,
+                        pending_suffix: wants[i].pending_suffix.clone(),
                     })
                     .collect(),
             })
@@ -322,7 +341,7 @@ impl ClusterClient {
         let decode = |bytes: &[u8], n: usize| {
             let resp: LeaseAcquireResp = rkyv_decode(bytes).map_err(AutumnError::ServerError)?;
             answer_count(resp.items.len(), n)?;
-            Ok(resp.items.into_iter().map(grant_of).collect())
+            Ok(resp.items.into_iter().map(|r| grant_of(r, |k| self.binding().strip(k))).collect())
         };
         self.lease_grouped(MSG_LEASE_ACQUIRE, &bound, build, decode).await
     }
@@ -402,6 +421,18 @@ impl ClusterClient {
 
     /// Renew what this holder holds on each name: (still held, version).
     pub async fn lease_heartbeat(&self, holder: &LeaseHolder, names: &[impl AsRef<[u8]>]) -> Vec<Result<(bool, u64), AutumnError>> {
+        self.lease_heartbeat_flushing(holder, names, &[]).await
+    }
+
+    /// `lease_heartbeat`, saying for `flushing[i]` whether this holder is
+    /// being recalled from `names[i]` and still commits to it (a directory
+    /// delegation): that moves the recall's deadline on.
+    pub async fn lease_heartbeat_flushing(
+        &self,
+        holder: &LeaseHolder,
+        names: &[impl AsRef<[u8]>],
+        flushing: &[bool],
+    ) -> Vec<Result<(bool, u64), AutumnError>> {
         let bound = match self.bind_all(names.iter()) {
             Ok(b) => b,
             Err(e) => {
@@ -413,6 +444,7 @@ impl ClusterClient {
             rkyv_encode(&LeaseHeartbeatReq {
                 head: LeaseHead { part_id: part, region_epoch, client: holder.id.clone() },
                 names: idx.iter().map(|&i| bound[i].clone()).collect(),
+                flushing: idx.iter().filter(|&&i| flushing.get(i).copied().unwrap_or(false)).map(|&i| bound[i].clone()).collect(),
             })
         };
         let decode = |bytes: &[u8], n: usize| {
@@ -469,14 +501,17 @@ fn answer_count(got: usize, want: usize) -> Result<(), AutumnError> {
     }
 }
 
-fn grant_of(r: AcquireResult) -> Grant {
+fn grant_of(r: AcquireResult, strip: impl Fn(Vec<u8>) -> Vec<u8>) -> Grant {
+    let pending = Pending { keys: r.pending.into_iter().map(|(k, v)| (strip(k), v)).collect(), partial: r.pending_partial };
     match r.code {
         LEASE_OK => Grant::Granted {
             version: r.version,
             writer_present: r.writer_present,
             ttl: Duration::from_millis(r.ttl_ms as u64),
             value: r.value,
+            pending,
         },
+        LEASE_SETTLE_FIRST => Grant::SettleFirst(pending),
         LEASE_CONFLICT => Grant::Conflict(r.message),
         LEASE_REVOKE_PENDING => Grant::RevokePending(Duration::from_millis(r.eta_ms.max(1) as u64)),
         LEASE_NOT_FOUND => Grant::NotFound,
@@ -517,7 +552,7 @@ mod tests {
                 .iter()
                 .map(|&i| match (i, rounds) {
                     (1, r) if r < 3 => Ok(Grant::Unavailable(String::new())),
-                    (i, _) => Ok(Grant::Granted { version: i as u64 + 10, writer_present: false, ttl: Duration::ZERO, value: None }),
+                    (i, _) => Ok(Grant::Granted { version: i as u64 + 10, writer_present: false, ttl: Duration::ZERO, value: None, pending: Pending::default() }),
                 })
                 .collect();
             async move { answers }
@@ -563,8 +598,10 @@ mod tests {
             ttl_ms: 0,
             eta_ms: 0,
             value: None,
+            pending: Vec::new(),
+            pending_partial: false,
         };
-        let g = grant_of(r);
+        let g = grant_of(r, |k| k);
         assert!(matches!(&g, Grant::Invalid(m) if m.contains("99")), "{g:?}");
         assert_eq!(acquire_again(&Ok(g)), None);
     }

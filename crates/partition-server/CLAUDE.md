@@ -493,8 +493,9 @@ A write may name a lease: `lease_name` + `lease_epoch` on `PutReq`,
 each op's lease is judged (`admit_ops` → `lease::validate::admit`):
 
 - **The name is in this partition's range** (this partition issues it, M):
-  admitted iff the name's writer slot holds that epoch
-  (`Registry::writer_is`), else `CODE_FENCED`. Nothing is asked. A
+  admitted iff `Registry::admits`: the epoch is the name's version, the name
+  has a writer or a DIR_MUTATE holder, and no record that changes the
+  version is in flight for it; else `CODE_FENCED`. Nothing is asked. A
   conditional write checks again after its comparison's reads, since its
   drain may have applied a lease record meanwhile.
 - **Elsewhere** (a data partition, P): admitted on M's word for that epoch,
@@ -713,9 +714,26 @@ partitions about them (`MSG_LEASE_VALIDATE` / `INVALIDATE` /
 a lease").
 
 - `registry.rs` is the table, pure: modes READ, WRITE, STABLE, REPLACE,
-  EXCLUSIVE and the conflict table `CONFLICTS[requested][held]`; only WRITE
-  against WRITE is preempted (`force`). A writer-slot change is decided there
-  as a `Pending` record; readers and STABLE readers live in memory only.
+  EXCLUSIVE, DIR_MUTATE, DIR_DELEG and `CLASHES[requested][held]`, each cell
+  `Compatible`, `Deny`, `Recall` or `RecallIfForced` (WRITE against WRITE).
+  Recall is only for what a holder can give back unseen: a DIR_DELEG, by
+  DIR_MUTATE or EXCLUSIVE. Everything else that clashes is refused (a
+  DIR_DELEG over DIR_MUTATE holders too: the asker backs off). A writer-slot
+  change (WRITE, REPLACE, EXCLUSIVE, DIR_DELEG) is decided there as a
+  `Pending` record; readers, STABLE readers and DIR_MUTATE holders
+  (`Entry.mutators`) live in memory only. A DIR_MUTATE is granted at the
+  name's version and moves nothing; a new holder of the writer slot moves the
+  version, which fences the DIR_MUTATE holders' late writes. A Hold drops its
+  holder's own DIR_MUTATE, a Revoked drop the deposed holder's, and a
+  DIR_DELEG holder asking DIR_MUTATE is answered without one (its delegation
+  admits its writes), so a delegation never has a DIR_MUTATE of its own
+  holder beside it to refuse the EXCLUSIVE that recalls or settles it. A new
+  DIR_MUTATE holder waits, like a new writer, until no data partition can
+  still accept writes on a word given for an older version (the deposed
+  delegation's): its validators on an older version, and after an open the
+  broadcast (an earlier instance's words are in no validator); words for the
+  current version do not hold it back. A DIR_DELEG holder's DIR_MUTATE is a
+  renewal.
 - `service.rs` serves the requests on the connection task, like a read: the
   decision is made under one borrow, and a record it needs is queued with
   `lease::queue` into `PartitionData.lease_writes`, which `take_queued_writes`
@@ -742,6 +760,15 @@ record's responder and ends however the record ends — applied, failed, or
 dropped with the write loop — waking the requests that wait for it. They ask
 again, so a request never acts on a decision made before the record before it
 landed.
+
+INVARIANT: no write under a name is admitted while a record that changes its
+version is in flight (`Turns.fencing`: a drop, a Hold for a new holder; a mode
+change of the same holder keeps the version and does not fence). Admission is
+in memory and the record takes effect only at Phase 3, while a DIR_MUTATE is
+granted in memory the moment a drop applies; without the fence a write
+admitted between the drop's decision and its apply could land after that
+grant (an old delegation's intent record the new holder's read missed).
+`writes_wait_for_a_record_that_changes_the_version` (red without the fence).
 
 - **Checkpoint**: `TableLocations.leases` (`LeaseCheckpoint`: writer slots,
   `seq`, `applied_rec`), taken by every publisher under the borrow that takes
@@ -770,14 +797,37 @@ landed.
   (a `with_value` miss must not leave a reader behind); heartbeats and polls
   go on, so holders keep their deadlines; the expiry scan pauses.
 - **Waiting**: a condition that clears within 100 ms (`HOLD_UP`) is waited
-  for; otherwise `LEASE_REVOKE_PENDING` with `eta_ms`. A forced acquire tells
-  the writer (`EVENT_WILL_REVOKE_IN`) and deposes it at the first request
+  for; otherwise `LEASE_REVOKE_PENDING` with `eta_ms`.
+- **Recall** (`Registry::recall`): the first request that recalls tells the
+  holder (`EVENT_WILL_REVOKE_IN`); the holder is deposed at the first request
   after `--lease-revoke-grace-ms` (5 s): a drop record, then the grant. The
-  writer cannot undo that: renewing keeps the deposition pending, and a mode
-  change (out of WRITE, beyond the force's reach) and its own STABLE (which
-  would refuse the force) are refused until it ends. It ends only with a
-  release, an expiry or the deposition: if the forcer never comes back, the
-  next forced acquire, whenever it comes, deposes at once.
+  request waits on the partition (`Acquired::Recalling`, `RECALL_PARK` 2 s,
+  under the SDK's 5 s first-attempt timeout) and is woken when a drop applies,
+  so a holder that releases in 20 ms gets its asker answered in 20 ms, not
+  after the grace; past the park it answers `LEASE_REVOKE_PENDING` with 1 ms
+  and the client asks again (`a_recall_answers_the_waiting_request_once_the_holder_releases`,
+  red with no park and with no wake). The holder cannot undo a recall:
+  renewing keeps it pending, and a mode change and its own STABLE are refused
+  until it ends. It ends only with a release, an expiry or the deposition.
+  One exception: a recalled DIR_DELEG holder that sends heartbeats naming the
+  directory in `flushing` moves its deposition to a grace from then, up to
+  `--lease-recall-cap-ms` (20 s) from the recall
+  (`a_flushing_holder_holds_its_deposition_off_up_to_the_cap`); a forced
+  WRITE's writer cannot. The SDK sends that heartbeat
+  (`lease_heartbeat_flushing`).
+- **`pending_suffix`**: after the grant the partition reads the keys under
+  `name ++ pending_suffix` (`read_pending`: a range, then each value; at most
+  `MAX_PENDING_KEYS`), so a key written before the grant is found. Any found,
+  or the range not all in this partition (a split cut inside it:
+  `pending_partial`), takes a grant other than EXCLUSIVE back (`give_up`) and
+  answers `LEASE_SETTLE_FIRST`; an EXCLUSIVE grant stands and carries them.
+  The fs layer names a directory's intent records this way. More keys than
+  the limit read as partial too. What is known before the grant is answered
+  before it, so nothing is granted and given back: a split range (any mode
+  but EXCLUSIVE) and, for DIR_DELEG (whose grant and give-back are two
+  records, each moving the version), keys already there; the read after the
+  grant still decides. A renewal reads nothing, before or after: the holder's
+  own pending keys would take its grant back.
 - **`with_value`**: the key is read after the grant, so a change committed
   after it reaches the holder as an event; a missing key gives back
   everything the client holds on the name (for a writer slot, a drop record)
@@ -874,6 +924,27 @@ it takes that stale leader, a split, a validation and a drop together.
 A request may wait for the probe in flight, its roll and its own probe: P's
 `--lease-validate-timeout-ms` (3 s) covers that.
 
+- **A word given for DIR_MUTATE**: `validate` answers by `admits`, so a P is
+  told a DIR_MUTATE holder's version is valid. A reopen broadcasts only when
+  `applied_rec > 0`, and DIR_MUTATE writes no record, so the first validation
+  on a partition that never applied one commits a `LEASE_BASE` before it
+  answers (`a_reopen_forgets_dir_mutate_holders_and_the_words_given_for_them`,
+  red without). A DIR_MUTATE that goes leaves no drop and no invalidation: a
+  later writer grant waits for those words to lapse (5 s and a margin). The
+  base is committed only when an item would be answered valid: with no record ever
+  applied, only a DIR_MUTATE can be valid, so a partition that issues no
+  lease still writes nothing.
+- **Known limits**: a parked recall holds its connection's in-flight slot for
+  up to 2 s, and its client asks again at once (16 slots a connection); a
+  write refused during a version-changing record in flight is a final
+  `CODE_FENCED` even when the record then fails (only the same client
+  upgrading its own DIR_MUTATE reaches it); a DIR_MUTATE entry that went idle
+  and is made again gets the applied record number, which can be the version
+  an earlier holder had, so that holder's late write is admitted beside the
+  new one: DIR_MUTATE writes are synchronous compare-writes, and only a
+  version change (a delegation, an EXCLUSIVE) fences them; `flushing` names
+  count only when the same heartbeat renews them (those passed authz).
+
 Gates: names are checked as keys by `authz_check` (and an acquire by Layer
 A); a poll needs a valid capability. Cost to the write path: one more op
 compare per record in Phase 1 and Phase 3; a partition that issues no lease
@@ -889,7 +960,17 @@ replay with a record in flight at the checkpoint, a merge, poll),
 `crates/manager/tests/system_ps_leases.rs` (conflicts and events; writer
 slots across a restart from the checkpoint and the log, the grace; a forced
 deposition; a split; no grant or writer release while frozen, a reader given
-back) and `system_ps_lease_expiry.rs`; `lease::peer::tests` (a probe answers only
+back) and `system_ps_lease_expiry.rs`; `system_ps_dir_leases.rs` (DIR_MUTATE
+writes on M and P fenced by a delegation granted after them, a recall
+answered on the release, a deposition after the grace and after the cap
+while flushing, pending keys and a cut range sending holders to settle, a
+reopen forgetting DIR_MUTATE holders and broadcasting the words given for
+them) and the directory-mode registry tests (the table cell by cell, the
+in-flight fence, a holder's own DIR_MUTATE dropped with a Hold and with a
+deposition and never kept beside its delegation, a new DIR_MUTATE waiting for
+words on an older version, flushing up to the cap, DIR_MUTATE expiry);
+`system_ps_dir_leases.rs` also covers a delegation settled first with no
+grant, a renewal keeping it, and a truncated pending answer read as partial; `lease::peer::tests` (a probe answers only
 requests that arrived before it), registry tests for validators, the gate and
 the broadcast, and `system_ps_lease_peers.rs` (an ack lets the next writer
 in; an instance that cannot be told holds it until its word lapses; a

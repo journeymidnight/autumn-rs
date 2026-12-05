@@ -11,39 +11,69 @@ use std::time::{Duration, Instant};
 
 use autumn_rpc::lease_rpc::{
     LeaseCheckpoint, LeaseRecord, EVENT_LEASE_REVOKED, EVENT_META_CHANGED, EVENT_WILL_REVOKE_IN, EVENT_WRITER_CLOSED,
-    MODE_EXCLUSIVE, MODE_READ, MODE_REPLACE, MODE_STABLE, MODE_WRITE,
+    MODE_DIR_DELEG, MODE_DIR_MUTATE, MODE_EXCLUSIVE, MODE_READ, MODE_REPLACE, MODE_STABLE, MODE_WRITE,
 };
 use futures::channel::oneshot;
 
 /// Events buffered per client before the inbox keeps only an overflow mark.
 pub(crate) const MAX_INBOX_EVENTS: usize = 1024;
 
-/// `CONFLICTS[requested][held]`, indexed by mode (0 unused). Another client's
-/// holding in `held` refuses a request in `requested`. A client never
-/// conflicts with itself. WRITE against WRITE may be preempted with `force`.
-pub(crate) const CONFLICTS: [[bool; 6]; 6] = {
-    let mut t = [[false; 6]; 6];
+/// What another client's holding does to a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Clash {
+    Compatible,
+    /// The request is refused.
+    Deny,
+    /// The holder is told to give it back (`EVENT_WILL_REVOKE_IN`) and is
+    /// deposed after the grace. Only for what a holder can give back without
+    /// its application seeing it: a delegated directory.
+    Recall,
+    /// Refused, unless the request forces: then recalled (WRITE against WRITE).
+    RecallIfForced,
+}
+
+const MODES: usize = MODE_DIR_DELEG as usize + 1;
+
+/// `CLASHES[requested][held]`, indexed by mode (0 unused). A client never
+/// clashes with itself.
+pub(crate) const CLASHES: [[Clash; MODES]; MODES] = {
+    use Clash::{Compatible as C, Deny as N, Recall as R};
+    let mut t = [[C; MODES]; MODES];
     let (r, w, s, p, x) = (MODE_READ as usize, MODE_WRITE as usize, MODE_STABLE as usize, MODE_REPLACE as usize, MODE_EXCLUSIVE as usize);
-    t[r][x] = true;
-    t[s][w] = true;
-    t[s][x] = true;
-    t[w][s] = true;
-    t[w][w] = true;
-    t[w][p] = true;
-    t[w][x] = true;
-    t[p][w] = true;
-    t[p][p] = true;
-    t[p][x] = true;
-    t[x] = [false, true, true, true, true, true];
+    let (m, d) = (MODE_DIR_MUTATE as usize, MODE_DIR_DELEG as usize);
+    t[r][x] = N;
+    t[s][w] = N;
+    t[s][x] = N;
+    t[w][s] = N;
+    t[w][w] = Clash::RecallIfForced;
+    t[w][p] = N;
+    t[w][x] = N;
+    t[p][w] = N;
+    t[p][p] = N;
+    t[p][x] = N;
+    t[x] = [C, N, N, N, N, N, N, R];
+    t[m][x] = N;
+    t[m][d] = R;
+    t[d][x] = N;
+    t[d][m] = N;
+    t[d][d] = N;
     t
 };
 
+fn clash(requested: u8, held: u8, force: bool) -> Clash {
+    match CLASHES[requested as usize][held as usize] {
+        Clash::RecallIfForced if force => Clash::Recall,
+        Clash::RecallIfForced => Clash::Deny,
+        c => c,
+    }
+}
+
 fn valid_mode(mode: u8) -> bool {
-    (MODE_READ..=MODE_EXCLUSIVE).contains(&mode)
+    (MODE_READ..=MODE_DIR_DELEG).contains(&mode)
 }
 
 fn writer_mode(mode: u8) -> bool {
-    matches!(mode, MODE_WRITE | MODE_REPLACE | MODE_EXCLUSIVE)
+    matches!(mode, MODE_WRITE | MODE_REPLACE | MODE_EXCLUSIVE | MODE_DIR_DELEG)
 }
 
 /// Names with a record in flight, and who waits for each. Shared with the
@@ -52,6 +82,10 @@ fn writer_mode(mode: u8) -> bool {
 #[derive(Default, Debug)]
 pub(crate) struct Turns {
     held: HashMap<Vec<u8>, Vec<oneshot::Sender<()>>>,
+    /// Names whose record in flight changes the version (a drop, a new
+    /// holder): no write under the name is admitted until it lands, so every
+    /// write admitted before it was decided lands before it.
+    fencing: HashSet<Vec<u8>>,
 }
 
 pub(crate) type SharedTurns = Rc<RefCell<Turns>>;
@@ -65,7 +99,10 @@ pub(crate) struct TurnGuard {
 
 impl Drop for TurnGuard {
     fn drop(&mut self) {
-        let waiters = self.turns.borrow_mut().held.remove(&self.name);
+        let mut turns = self.turns.borrow_mut();
+        turns.fencing.remove(&self.name);
+        let waiters = turns.held.remove(&self.name);
+        drop(turns);
         for w in waiters.into_iter().flatten() {
             let _ = w.send(());
         }
@@ -83,8 +120,11 @@ pub(crate) struct Writer {
     pub client: ClientKey,
     pub mode: u8,
     pub deadline: Instant,
-    /// A forced acquire told this writer it will be deposed at this time.
+    /// A recall told this writer it will be deposed at this time.
     pub pending_revoke_at: Option<Instant>,
+    /// When the recall began; a flushing holder's deadline moves on, up to
+    /// this plus the recall cap.
+    pub recall_since: Option<Instant>,
 }
 
 /// A data partition's instance: its partition and the owner epoch it opened
@@ -108,6 +148,8 @@ pub(crate) struct Entry {
     pub writer: Option<Writer>,
     pub readers: HashMap<ClientKey, Instant>,
     pub stable: HashMap<ClientKey, Instant>,
+    /// DIR_MUTATE holders.
+    pub mutators: HashMap<ClientKey, Instant>,
     /// Data partition instances that may still accept the writer's writes on
     /// this partition's word. A new writer waits until each acked an
     /// invalidation or its `until` passed.
@@ -116,33 +158,34 @@ pub(crate) struct Entry {
 
 impl Entry {
     fn new(version: u64) -> Self {
-        Entry { version, writer: None, readers: HashMap::new(), stable: HashMap::new(), validators: HashMap::new() }
+        Entry {
+            version,
+            writer: None,
+            readers: HashMap::new(),
+            stable: HashMap::new(),
+            mutators: HashMap::new(),
+            validators: HashMap::new(),
+        }
     }
 
     fn idle(&self) -> bool {
-        self.writer.is_none() && self.readers.is_empty() && self.stable.is_empty() && self.validators.is_empty()
-    }
-
-    /// Another client's holding that refuses `mode` for `me`.
-    fn conflict(&self, me: ClientKey, mode: u8) -> Option<&'static str> {
-        let row = &CONFLICTS[mode as usize];
-        if let Some(w) = self.writer.as_ref().filter(|w| w.client != me) {
-            if row[w.mode as usize] {
-                return Some(held_by(w.mode));
-            }
-        }
-        let other = |m: &HashMap<ClientKey, Instant>| m.keys().any(|k| *k != me);
-        if row[MODE_STABLE as usize] && other(&self.stable) {
-            return Some(held_by(MODE_STABLE));
-        }
-        if row[MODE_READ as usize] && other(&self.readers) {
-            return Some(held_by(MODE_READ));
-        }
-        None
+        self.writer.is_none()
+            && self.readers.is_empty()
+            && self.stable.is_empty()
+            && self.mutators.is_empty()
+            && self.validators.is_empty()
     }
 
     fn holds(&self, me: ClientKey) -> bool {
-        self.writer.as_ref().is_some_and(|w| w.client == me) || self.readers.contains_key(&me) || self.stable.contains_key(&me)
+        self.writer.as_ref().is_some_and(|w| w.client == me)
+            || self.readers.contains_key(&me)
+            || self.stable.contains_key(&me)
+            || self.mutators.contains_key(&me)
+    }
+
+    /// The in-memory holders, each with its mode.
+    fn holder_maps(&mut self) -> [(u8, &mut HashMap<ClientKey, Instant>); 3] {
+        [(MODE_READ, &mut self.readers), (MODE_STABLE, &mut self.stable), (MODE_DIR_MUTATE, &mut self.mutators)]
     }
 }
 
@@ -156,6 +199,8 @@ fn held_by(mode: u8) -> &'static str {
         MODE_STABLE => "another client's stable reader",
         MODE_REPLACE => "another client's replacing writer",
         MODE_EXCLUSIVE => "another client's exclusive holder",
+        MODE_DIR_MUTATE => "another client changing the directory",
+        MODE_DIR_DELEG => "another client's directory delegation",
         _ => "another client",
     }
 }
@@ -196,6 +241,8 @@ impl Pending {
 pub(crate) struct Grant {
     pub version: u64,
     pub writer_present: bool,
+    /// The client already held this mode: a renewal.
+    pub renewed: bool,
 }
 
 /// A record to commit, and the name's turn until it ends.
@@ -215,6 +262,9 @@ pub(crate) enum Acquired {
     Conflict(&'static str),
     /// Ask again after `eta`.
     RevokePending { eta: Duration },
+    /// The holder in the way is being recalled: ask again when `gate_wait`
+    /// fires (its drop applied) or after `eta`, when it may be deposed.
+    Recalling { eta: Duration },
     /// A new writer must wait for data partitions to forget the previous
     /// writer, or for the broadcast after an open: ask again when `gate_wait`
     /// fires, or answer `eta`.
@@ -312,6 +362,9 @@ pub(crate) struct Registry {
     pub inboxes: HashMap<ClientKey, Inbox>,
     pub ttl: Duration,
     pub revoke_grace: Duration,
+    /// How long a recalled DIR_DELEG holder that keeps flushing may hold its
+    /// deposition off, from the recall.
+    pub recall_cap: Duration,
     /// After an open: no WRITE / EXCLUSIVE on an existing key before this,
     /// so readers that held the name before can register again.
     pub grace_until: Instant,
@@ -323,7 +376,7 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(crate) fn new(ttl: Duration, revoke_grace: Duration, now: Instant) -> Self {
+    pub(crate) fn new(ttl: Duration, revoke_grace: Duration, recall_cap: Duration, now: Instant) -> Self {
         Registry {
             entries: HashMap::new(),
             seq: 0,
@@ -333,6 +386,7 @@ impl Registry {
             inboxes: HashMap::new(),
             ttl,
             revoke_grace,
+            recall_cap,
             grace_until: now,
             invalidations: Vec::new(),
             reopen: None,
@@ -356,10 +410,16 @@ impl Registry {
         self.turns.borrow().held.contains_key(name)
     }
 
-    /// Take `name`'s turn for `pending`.
-    fn record(&mut self, pending: Pending) -> Record {
+    /// Take `name`'s turn for `pending`. `fences`: it changes the version,
+    /// so writes under the name wait for it (`admits`).
+    fn record(&mut self, pending: Pending, fences: bool) -> Record {
         let name = pending.name().to_vec();
-        self.turns.borrow_mut().held.insert(name.clone(), Vec::new());
+        let mut turns = self.turns.borrow_mut();
+        turns.held.insert(name.clone(), Vec::new());
+        if fences {
+            turns.fencing.insert(name.clone());
+        }
+        drop(turns);
         Record { pending, turn: TurnGuard { turns: self.turns.clone(), name } }
     }
 
@@ -389,66 +449,79 @@ impl Registry {
         let entry = self.entries.entry(name.to_vec()).or_insert_with(|| Entry::new(applied));
         let mine = entry.writer.as_ref().filter(|w| w.client == client).map(|w| w.mode);
         let deposing = entry.writer.as_ref().is_some_and(|w| w.pending_revoke_at.is_some());
-        if !writer_mode(mode) {
-            if let Some(what) = entry.conflict(client, mode) {
-                return Acquired::Conflict(what);
-            }
-            // Its own STABLE would refuse the forced acquire deposing it.
-            if mode == MODE_STABLE && mine.is_some() && deposing {
-                return Acquired::Conflict(DEPOSING);
-            }
-            let holders = if mode == MODE_STABLE { &mut entry.stable } else { &mut entry.readers };
-            holders.insert(client, now + ttl);
-            let grant = Grant { version: entry.version, writer_present: entry.writer.is_some() };
-            self.inbox(client, now);
-            return Acquired::Granted(grant);
-        }
-        // The writer slot. Renewing it leaves a forced acquire's deposition
-        // pending: only a release or the grace ends it.
-        if mine == Some(mode) {
-            entry.writer.as_mut().expect("held").deadline = now + ttl;
-            return Acquired::Granted(Grant { version: entry.version, writer_present: true });
-        }
-        if mine.is_some() && deposing {
-            // A mode out of WRITE would put the slot out of the forced
-            // acquire's reach.
-            return Acquired::Conflict(DEPOSING);
-        }
-        // Readers from before the open may not have registered again yet.
-        if in_grace && (mode == MODE_EXCLUSIVE || mode == MODE_WRITE) {
+        // Readers from before the open may not have registered again yet;
+        // the holder still renews what it holds.
+        if in_grace && (mode == MODE_EXCLUSIVE || mode == MODE_WRITE) && mine != Some(mode) {
             return Acquired::RevokePending { eta: grace_left };
         }
-        let other = entry.writer.clone().filter(|w| w.client != client);
-        if let Some(w) = other {
-            let preemptible = force && mode == MODE_WRITE && w.mode == MODE_WRITE;
-            if !preemptible {
-                return Acquired::Conflict(held_by(w.mode));
-            }
-            // Whether the writer has stable readers cannot be told yet.
-            if now < self.grace_until {
-                return Acquired::RevokePending { eta: grace_left };
-            }
-            if let Some(what) = entry.conflict_without_writer(client, mode) {
-                return Acquired::Conflict(what);
-            }
-            match w.pending_revoke_at {
-                None => {
-                    entry.writer.as_mut().expect("held").pending_revoke_at = Some(now + self.revoke_grace);
-                    let grace = self.revoke_grace;
-                    let ev = Event { name: name.to_vec(), version: grace.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN };
-                    self.inbox(w.client, now).push(ev);
-                    return Acquired::RevokePending { eta: grace };
+        if let Some(w) = entry.writer.clone().filter(|w| w.client != client) {
+            match clash(mode, w.mode, force) {
+                Clash::Deny => return Acquired::Conflict(held_by(w.mode)),
+                Clash::Recall => {
+                    // Whether a forced WRITE's writer has stable readers
+                    // cannot be told yet.
+                    if w.mode == MODE_WRITE && now < self.grace_until {
+                        return Acquired::RevokePending { eta: grace_left };
+                    }
+                    if let Some(what) = entry.conflict_without_writer(client, mode) {
+                        return Acquired::Conflict(what);
+                    }
+                    return self.recall(name, &w, now);
                 }
-                Some(at) if at > now => return Acquired::RevokePending { eta: at - now },
-                Some(_) => {
-                    let rec = self.next_rec();
-                    let p = Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Revoked };
-                    return Acquired::Depose(self.record(p));
-                }
+                // There is one writer slot.
+                _ if writer_mode(mode) => return Acquired::Conflict(held_by(w.mode)),
+                _ => {}
             }
         }
         if let Some(what) = entry.conflict_without_writer(client, mode) {
             return Acquired::Conflict(what);
+        }
+        if !writer_mode(mode) {
+            // Its own STABLE would refuse the forced acquire deposing it.
+            if mode == MODE_STABLE && mine.is_some() && deposing {
+                return Acquired::Conflict(DEPOSING);
+            }
+            if mode == MODE_DIR_MUTATE {
+                // Its own delegation already admits its writes; a DIR_MUTATE
+                // beside it would refuse the EXCLUSIVE that recalls it.
+                // It holds more than it asks for: a renewal.
+                if mine == Some(MODE_DIR_DELEG) {
+                    return Acquired::Granted(Grant { version: entry.version, writer_present: true, renewed: true });
+                }
+                // A new holder only once no data partition can still accept
+                // writes on a word given for an earlier version: by this
+                // instance (its validators), or by an earlier one (the
+                // broadcast after an open).
+                if !entry.mutators.contains_key(&client) {
+                    entry.validators.retain(|_, v| v.until > now);
+                    let version = entry.version;
+                    if let Some(last) = entry.validators.values().filter(|v| v.version < version).map(|v| v.until).max() {
+                        return Acquired::AwaitGate { eta: (last - now).min(GATE_ETA_MAX) };
+                    }
+                    if let Some(r) = self.reopen.as_ref().filter(|r| r.until > now && !r.pending.is_empty()) {
+                        return Acquired::AwaitGate { eta: (r.until - now).min(GATE_ETA_MAX) };
+                    }
+                }
+            }
+            let holders = match mode {
+                MODE_STABLE => &mut entry.stable,
+                MODE_DIR_MUTATE => &mut entry.mutators,
+                _ => &mut entry.readers,
+            };
+            let renewed = holders.insert(client, now + ttl).is_some();
+            let grant = Grant { version: entry.version, writer_present: entry.writer.is_some(), renewed };
+            self.inbox(client, now);
+            return Acquired::Granted(grant);
+        }
+        // The writer slot. Renewing it leaves a recall pending: only a
+        // release or the grace ends it.
+        if mine == Some(mode) {
+            entry.writer.as_mut().expect("held").deadline = now + ttl;
+            return Acquired::Granted(Grant { version: entry.version, writer_present: true, renewed: true });
+        }
+        if mine.is_some() && deposing {
+            // Another mode would put the slot out of the recall's reach.
+            return Acquired::Conflict(DEPOSING);
         }
         // A new writer only once no data partition can still accept the
         // previous one's writes on an earlier word of this partition's.
@@ -469,7 +542,29 @@ impl Registry {
         };
         let rec = self.next_rec();
         let record = LeaseRecord { name: name.to_vec(), version, holder: (client.kind, client.uuid), mode };
-        Acquired::Record(self.record(Pending::Hold { rec, record }))
+        Acquired::Record(self.record(Pending::Hold { rec, record }, mine.is_none()))
+    }
+
+    /// `w`, another client's writer on `name`, is in the way of a request
+    /// that recalls it: tell it once, then depose it once its time is up.
+    fn recall(&mut self, name: &[u8], w: &Writer, now: Instant) -> Acquired {
+        match w.pending_revoke_at {
+            None => {
+                let grace = self.revoke_grace;
+                let held = self.entries.get_mut(name).and_then(|e| e.writer.as_mut()).expect("the writer recalled");
+                held.pending_revoke_at = Some(now + grace);
+                held.recall_since = Some(now);
+                let ev = Event { name: name.to_vec(), version: grace.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN };
+                self.inbox(w.client, now).push(ev);
+                Acquired::Recalling { eta: grace }
+            }
+            Some(at) if at > now => Acquired::Recalling { eta: at - now },
+            Some(_) => {
+                let rec = self.next_rec();
+                let p = Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Revoked };
+                Acquired::Depose(self.record(p, true))
+            }
+        }
     }
 
     /// `client` gives up every mode it holds on `name` (holding nothing is
@@ -480,11 +575,12 @@ impl Registry {
         }
         let applied = self.applied_rec;
         let Some(entry) = self.entries.get_mut(name) else { return Released::Done(applied) };
-        entry.readers.remove(&client);
-        entry.stable.remove(&client);
+        for (_, m) in entry.holder_maps() {
+            m.remove(&client);
+        }
         if entry.writer.as_ref().is_some_and(|w| w.client == client) {
             let rec = self.next_rec();
-            return Released::Record(self.record(Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Closed }));
+            return Released::Record(self.record(Pending::Drop { rec, name: name.to_vec(), why: DropWhy::Closed }, true));
         }
         let version = entry.version;
         if entry.idle() {
@@ -494,10 +590,21 @@ impl Registry {
     }
 
     /// Renew `client`'s holdings on `names`: (held, version) each.
-    pub(crate) fn heartbeat(&mut self, client: ClientKey, names: &[&[u8]], now: Instant) -> Vec<(bool, u64)> {
-        let ttl = self.ttl;
+    /// `flushing`: names `client` is being recalled from and still commits
+    /// to; each moves its DIR_DELEG recall's deadline to a grace from now,
+    /// up to `recall_cap` from the recall. A forced WRITE's is never moved.
+    pub(crate) fn heartbeat(&mut self, client: ClientKey, names: &[&[u8]], flushing: &[&[u8]], now: Instant) -> Vec<(bool, u64)> {
+        let (ttl, grace, cap) = (self.ttl, self.revoke_grace, self.recall_cap);
         if let Some(inbox) = self.inboxes.get_mut(&client) {
             inbox.last_seen = now;
+        }
+        for n in flushing {
+            let w = self.entries.get_mut(*n).and_then(|e| e.writer.as_mut()).filter(|w| w.client == client && w.mode == MODE_DIR_DELEG);
+            if let Some(w) = w {
+                if let (Some(at), Some(since)) = (w.pending_revoke_at, w.recall_since) {
+                    w.pending_revoke_at = Some(at.max((now + grace).min(since + cap)));
+                }
+            }
         }
         names
             .iter()
@@ -506,7 +613,7 @@ impl Registry {
                     if let Some(w) = e.writer.as_mut().filter(|w| w.client == client) {
                         w.deadline = now + ttl;
                     }
-                    for m in [&mut e.readers, &mut e.stable] {
+                    for (_, m) in e.holder_maps() {
                         if let Some(d) = m.get_mut(&client) {
                             *d = now + ttl;
                         }
@@ -533,7 +640,12 @@ impl Registry {
         if let Pending::Hold { record, .. } = p {
             self.inbox(ClientKey { kind: record.holder.0, uuid: record.holder.1 }, now);
         }
-        self.install(p, now)
+        let version = self.install(p, now);
+        // A request parked on a recall asks again.
+        if matches!(p, Pending::Drop { .. }) {
+            self.wake_gate();
+        }
+        version
     }
 
     fn install(&mut self, p: &Pending, now: Instant) -> u64 {
@@ -543,12 +655,20 @@ impl Registry {
                 let e = self.entries.entry(record.name.clone()).or_insert_with(|| Entry::new(record.version));
                 let client = ClientKey { kind: record.holder.0, uuid: record.holder.1 };
                 e.version = record.version;
-                e.writer = Some(Writer { client, mode: record.mode, deadline: now + ttl, pending_revoke_at: None });
+                e.writer = Some(Writer { client, mode: record.mode, deadline: now + ttl, pending_revoke_at: None, recall_since: None });
+                // Its own DIR_MUTATE goes: a deposed holder must not keep one
+                // that refuses the next EXCLUSIVE.
+                e.mutators.remove(&client);
                 e.version
             }
             Pending::Drop { rec, name, why } => {
                 let Some(e) = self.entries.get_mut(name) else { return *rec };
                 let deposed = e.writer.take();
+                if *why == DropWhy::Revoked {
+                    if let Some(w) = &deposed {
+                        e.mutators.remove(&w.client);
+                    }
+                }
                 e.version = *rec;
                 let invalidations: Vec<Invalidation> = e
                     .validators
@@ -586,8 +706,9 @@ impl Registry {
         let turns = self.turns.clone();
         let mut gate_moved = false;
         for (name, e) in self.entries.iter_mut() {
-            e.readers.retain(|_, d| *d > now);
-            e.stable.retain(|_, d| *d > now);
+            for (_, m) in e.holder_maps() {
+                m.retain(|_, d| *d > now);
+            }
             let before = e.validators.len();
             e.validators.retain(|_, v| v.until > now);
             gate_moved |= e.validators.len() != before;
@@ -597,7 +718,7 @@ impl Registry {
         }
         for name in expired {
             let rec = self.next_rec();
-            drops.push(self.record(Pending::Drop { rec, name, why: DropWhy::Revoked }));
+            drops.push(self.record(Pending::Drop { rec, name, why: DropWhy::Revoked }, true));
         }
         let turns = turns.borrow();
         self.entries.retain(|name, e| !e.idle() || turns.held.contains_key(name));
@@ -614,7 +735,14 @@ impl Registry {
             let holding: HashSet<ClientKey> = self
                 .entries
                 .values()
-                .flat_map(|e| e.writer.iter().map(|w| w.client).chain(e.readers.keys().copied()).chain(e.stable.keys().copied()))
+                .flat_map(|e| {
+                    e.writer
+                        .iter()
+                        .map(|w| w.client)
+                        .chain(e.readers.keys().copied())
+                        .chain(e.stable.keys().copied())
+                        .chain(e.mutators.keys().copied())
+                })
                 .collect();
             self.inboxes.retain(|c, inbox| holding.contains(c) || !idle(inbox));
         }
@@ -650,18 +778,34 @@ impl Registry {
         self.inboxes.get_mut(&client).map(Inbox::drain).unwrap_or_default()
     }
 
-    /// Whether `epoch` is the epoch of `name`'s writer slot (committed).
-    pub(crate) fn writer_is(&self, name: &[u8], epoch: u64) -> bool {
-        self.entries.get(name).is_some_and(|e| e.writer.is_some() && e.version == epoch)
+    /// Whether `client` holds `mode` on `name` (asking for it again renews it).
+    pub(crate) fn holds_mode(&self, name: &[u8], client: ClientKey, mode: u8) -> bool {
+        let Some(e) = self.entries.get(name) else { return false };
+        match mode {
+            MODE_READ => e.readers.contains_key(&client),
+            MODE_STABLE => e.stable.contains_key(&client),
+            // Its own delegation covers it.
+            MODE_DIR_MUTATE => e.mutators.contains_key(&client) || e.writer.as_ref().is_some_and(|w| w.client == client && w.mode == MODE_DIR_DELEG),
+            _ => e.writer.as_ref().is_some_and(|w| w.client == client && w.mode == mode),
+        }
     }
 
-    /// Partition instance `from` asks whether `epoch` is `name`'s writer's.
-    /// Answers (valid, the name's committed version); a valid answer is
-    /// recorded, so a later writer waits for `from` to forget it (`until`:
-    /// when `from` certainly has).
+    /// Whether a write under `name` at `epoch` is admitted: `epoch` is the
+    /// name's committed version, someone holds it to write (the writer slot
+    /// or a DIR_MUTATE), and no record that changes the version is in flight.
+    pub(crate) fn admits(&self, name: &[u8], epoch: u64) -> bool {
+        !self.turns.borrow().fencing.contains(name)
+            && self.entries.get(name).is_some_and(|e| e.version == epoch && (e.writer.is_some() || !e.mutators.is_empty()))
+    }
+
+    /// Partition instance `from` asks whether a write at `epoch` is
+    /// admitted under `name` (`admits`). Answers (valid, the name's
+    /// committed version); a valid answer is recorded, so a later writer
+    /// waits for `from` to forget it (`until`: when `from` certainly has).
     pub(crate) fn validate(&mut self, name: &[u8], epoch: u64, from: PeerInstance, now: Instant, until: Instant) -> (bool, u64) {
+        let admitted = self.admits(name, epoch);
         let Some(e) = self.entries.get_mut(name) else { return (false, self.applied_rec) };
-        if e.writer.is_none() || e.version != epoch {
+        if !admitted {
             return (false, e.version);
         }
         let v = e.validators.entry(from).or_insert(Validated { version: epoch, until, at: now });
@@ -822,17 +966,13 @@ impl Registry {
 }
 
 impl Entry {
-    /// `conflict` ignoring the writer slot (already judged by the caller).
+    /// Another client's in-memory holding that refuses `mode` for `me` (the
+    /// writer slot is judged by the caller). None of them is recalled.
     fn conflict_without_writer(&self, me: ClientKey, mode: u8) -> Option<&'static str> {
-        let row = &CONFLICTS[mode as usize];
-        let other = |m: &HashMap<ClientKey, Instant>| m.keys().any(|k| *k != me);
-        if row[MODE_STABLE as usize] && other(&self.stable) {
-            return Some(held_by(MODE_STABLE));
-        }
-        if row[MODE_READ as usize] && other(&self.readers) {
-            return Some(held_by(MODE_READ));
-        }
-        None
+        let held = [(MODE_STABLE, &self.stable), (MODE_READ, &self.readers), (MODE_DIR_MUTATE, &self.mutators)];
+        held.into_iter()
+            .find(|(m, holders)| clash(mode, *m, false) != Clash::Compatible && holders.keys().any(|k| *k != me))
+            .map(|(m, _)| held_by(m))
     }
 }
 
@@ -844,10 +984,11 @@ mod tests {
     const B: ClientKey = ClientKey { kind: 1, uuid: [0xb; 16] };
     const TTL: Duration = Duration::from_secs(30);
     const FORCE: Duration = Duration::from_secs(5);
+    const CAP: Duration = Duration::from_secs(20);
 
     fn reg() -> (Registry, Instant) {
         let now = Instant::now();
-        (Registry::new(TTL, FORCE, now), now)
+        (Registry::new(TTL, FORCE, CAP, now), now)
     }
 
     /// Grant a writer mode through its record, as the write loop would.
@@ -881,9 +1022,11 @@ mod tests {
         // EXCLUSIVE is refused by any other holder, a reader included.
         assert!(matches!(r.acquire(b"w", A, MODE_EXCLUSIVE, false, false, now), Acquired::Conflict(_)));
         assert!(matches!(r.acquire(b"w", A, 9, false, false, now), Acquired::InvalidMode));
-        for req in 1..=5usize {
-            for held in 1..=5usize {
-                assert_eq!(CONFLICTS[req][held], CONFLICTS[held][req], "{req} vs {held}");
+        // Whether two modes clash is symmetric; how (refused or recalled) need not be.
+        for req in 1..MODES {
+            for held in 1..MODES {
+                let c = |a: usize, b: usize| CLASHES[a][b] != Clash::Compatible;
+                assert_eq!(c(req, held), c(held, req), "{req} vs {held}");
             }
         }
     }
@@ -928,13 +1071,13 @@ mod tests {
     fn a_forced_acquire_deposes_the_writer_after_its_grace() {
         let (mut r, now) = reg();
         let v1 = grant(&mut r, b"n", A, MODE_WRITE, now);
-        let Acquired::RevokePending { eta } = r.acquire(b"n", B, MODE_WRITE, true, false, now) else { panic!() };
+        let Acquired::Recalling { eta } = r.acquire(b"n", B, MODE_WRITE, true, false, now) else { panic!() };
         assert_eq!(eta, FORCE);
         assert_eq!(r.drain(A), vec![Event { name: b"n".to_vec(), version: FORCE.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN }]);
         // Unforced, a writer is still a conflict; forced, the grace runs on.
         assert!(matches!(r.acquire(b"n", B, MODE_WRITE, false, false, now), Acquired::Conflict(_)));
         let later = now + FORCE / 2;
-        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, later), Acquired::RevokePending { .. }));
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, later), Acquired::Recalling { .. }));
         let after = now + FORCE;
         let Acquired::Depose(depose) = r.acquire(b"n", B, MODE_WRITE, true, false, after) else { panic!() };
         let v2 = r.apply(&depose.pending, after);
@@ -953,10 +1096,10 @@ mod tests {
     fn a_pending_deposition_is_not_undone_by_its_writer() {
         let (mut r, now) = reg();
         grant(&mut r, b"n", A, MODE_WRITE, now);
-        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, now), Acquired::RevokePending { .. }));
+        assert!(matches!(r.acquire(b"n", B, MODE_WRITE, true, false, now), Acquired::Recalling { .. }));
         let later = now + FORCE / 2;
         granted(r.acquire(b"n", A, MODE_WRITE, false, false, later));
-        r.heartbeat(A, &[b"n"], later);
+        r.heartbeat(A, &[b"n"], &[], later);
         assert!(matches!(r.acquire(b"n", A, MODE_EXCLUSIVE, false, false, later), Acquired::Conflict(_)));
         assert!(matches!(r.acquire(b"n", A, MODE_REPLACE, false, false, later), Acquired::Conflict(_)));
         // Its own STABLE would refuse the force.
@@ -1040,17 +1183,17 @@ mod tests {
             r.replay(&Replayed::Change(p.clone()), |_| true, now);
         }
         r.opened(now, Duration::ZERO);
-        let hb = r.heartbeat(A, &[b"kept", b"dropped"], now);
+        let hb = r.heartbeat(A, &[b"kept", b"dropped"], &[], now);
         assert_eq!(hb[0], (true, v_kept));
         // An idle name keeps no version; it reads the applied one, past its drop.
         assert!(!hb[1].0 && hb[1].1 >= release.rec(), "{hb:?}");
-        assert_eq!(r.heartbeat(B, &[b"later"], now), vec![(true, later.rec())]);
+        assert_eq!(r.heartbeat(B, &[b"later"], &[], now), vec![(true, later.rec())]);
         assert!(grant(&mut r, b"new", B, MODE_WRITE, now) > later.rec());
 
         // A split child keeps its own names.
         let (mut child, now) = reg();
         child.restore(&ckpt, |n| n.starts_with(b"k"), now);
-        assert_eq!(child.heartbeat(A, &[b"kept", b"dropped"], now).iter().map(|h| h.0).collect::<Vec<_>>(), vec![true, false]);
+        assert_eq!(child.heartbeat(A, &[b"kept", b"dropped"], &[], now).iter().map(|h| h.0).collect::<Vec<_>>(), vec![true, false]);
     }
 
     /// A writer restored at an open has a whole TTL from the open, however long
@@ -1120,7 +1263,7 @@ mod tests {
         let (mut r, _) = reg();
         r.restore(&ckpt, |_| true, now);
         r.replay(&Replayed::Change(rec.pending.clone()), |_| true, now);
-        assert_eq!(r.heartbeat(A, &[b"n"], now), vec![(true, rec.pending.rec())]);
+        assert_eq!(r.heartbeat(A, &[b"n"], &[], now), vec![(true, rec.pending.rec())]);
     }
 
     /// A merged open loads both sources' records: every slot, and numbers
@@ -1141,8 +1284,8 @@ mod tests {
         m.restore(&rc, |_| true, now);
         m.restore(&lc, |_| true, now);
         m.opened(now, Duration::ZERO);
-        assert_eq!(m.heartbeat(A, &[b"b"], now), vec![(true, vl)]);
-        assert!(m.heartbeat(B, &[b"q1", b"q2", b"q3"], now).iter().all(|h| h.0));
+        assert_eq!(m.heartbeat(A, &[b"b"], &[], now), vec![(true, vl)]);
+        assert!(m.heartbeat(B, &[b"q1", b"q2", b"q3"], &[], now).iter().all(|h| h.0));
         assert!(grant(&mut m, b"new", A, MODE_WRITE, now) > lc.seq.max(rc.seq));
     }
 
@@ -1234,6 +1377,214 @@ mod tests {
         r.tick(now + T);
         assert_eq!(opened.try_recv(), Ok(Some(())));
         assert!(matches!(r.acquire(b"new", B, MODE_WRITE, false, false, now + T), Acquired::Record(_)));
+    }
+
+    const M: u8 = MODE_DIR_MUTATE;
+    const D: u8 = MODE_DIR_DELEG;
+    const X: u8 = MODE_EXCLUSIVE;
+
+    /// The directory modes cell by cell: DIR_MUTATE shares with itself and
+    /// recalls a delegation; a delegation is refused by anyone changing the
+    /// directory; EXCLUSIVE is refused by DIR_MUTATE and recalls a
+    /// delegation; the file modes leave both alone.
+    #[test]
+    fn the_directory_modes_clash_as_the_table_says() {
+        let (mut r, now) = reg();
+        let c = ClientKey { kind: 1, uuid: [0xc; 16] };
+        // DIR_MUTATE: many holders, the version unchanged.
+        let ga = granted(r.acquire(b"d", A, M, false, false, now));
+        let gb = granted(r.acquire(b"d", B, M, false, false, now));
+        assert_eq!(ga.version, gb.version);
+        assert!(matches!(r.acquire(b"d", c, D, false, false, now), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"d", c, X, false, false, now), Acquired::Conflict(_)));
+        // Its own DIR_MUTATE does not refuse a holder, and goes with the grant.
+        granted(r.acquire(b"own", A, M, false, false, now));
+        grant(&mut r, b"own", A, D, now);
+        assert!(r.entries[&b"own"[..]].mutators.is_empty(), "its own DIR_MUTATE outlived the delegation's grant");
+        // A delegation: refused by a second, recalled by DIR_MUTATE and EXCLUSIVE.
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        assert!(matches!(r.acquire(b"d", B, D, false, false, now), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now), Acquired::Recalling { .. }));
+        assert!(matches!(r.acquire(b"d", c, X, false, false, now), Acquired::Recalling { .. }));
+        // File modes neither clash with nor recall it.
+        for m in [MODE_READ, MODE_STABLE] {
+            assert!(matches!(r.acquire(b"d", c, m, false, false, now), Acquired::Granted(_)), "mode {m}");
+        }
+        assert!(matches!(r.acquire(b"d", c, MODE_WRITE, false, false, now), Acquired::Conflict(_)), "one writer slot");
+    }
+
+    /// DIR_MUTATE is in memory: holders write at the name's version, a
+    /// delegation or EXCLUSIVE granted after them moves it, and with nobody
+    /// holding it to write no write is admitted.
+    #[test]
+    fn a_delegation_fences_the_writes_of_dir_mutate_holders() {
+        let (mut r, now) = reg();
+        let v = granted(r.acquire(b"d", A, M, false, false, now)).version;
+        assert!(r.admits(b"d", v));
+        assert!(!r.admits(b"d", v + 1));
+        let Released::Done(_) = r.release(b"d", A) else { panic!() };
+        assert!(!r.admits(b"d", v), "admitted with nobody holding the name");
+        let v = granted(r.acquire(b"d", A, M, false, false, now)).version;
+        r.release(b"d", A);
+        let vd = grant(&mut r, b"d", B, D, now);
+        assert!(vd > v);
+        assert!(!r.admits(b"d", v), "an old DIR_MUTATE write passes a delegation");
+        assert!(r.admits(b"d", vd));
+        // The same for a P asking M.
+        assert_eq!(r.validate(b"d", v, P, now, now + T).0, false);
+        assert_eq!(r.validate(b"d", vd, P, now, now + T), (true, vd));
+    }
+
+    /// A word given to P for a DIR_MUTATE holder holds the next delegation
+    /// back like a writer's.
+    #[test]
+    fn a_word_on_a_dir_mutate_write_gates_the_next_delegation() {
+        let (mut r, now) = reg();
+        let v = granted(r.acquire(b"d", A, M, false, false, now)).version;
+        assert_eq!(r.validate(b"d", v, P, now, now + T), (true, v));
+        r.release(b"d", A);
+        assert!(matches!(r.acquire(b"d", B, D, false, false, now), Acquired::AwaitGate { .. }));
+        assert!(matches!(r.acquire(b"d", B, D, false, false, now + T), Acquired::Record(_)));
+    }
+
+    /// While a record that changes the version is in flight no write under
+    /// the name is admitted; a mode change of the same holder is no such
+    /// record.
+    #[test]
+    fn writes_wait_for_a_record_that_changes_the_version() {
+        let (mut r, now) = reg();
+        let v = grant(&mut r, b"d", A, D, now);
+        let Released::Record(rel) = r.release(b"d", A) else { panic!() };
+        assert!(!r.admits(b"d", v), "admitted while its drop is in flight");
+        drop(rel);
+        assert!(r.admits(b"d", v), "the drop failed: the writer stands");
+        let Acquired::Record(change) = r.acquire(b"d", A, X, false, false, now) else { panic!() };
+        assert!(r.admits(b"d", v), "its own mode change refused the holder's writes");
+        r.apply(&change.pending, now);
+    }
+
+    /// A recalled holder releases: the request parked on it is woken and
+    /// granted. One that does not is deposed after the grace, losing its own
+    /// DIR_MUTATE with the slot.
+    #[test]
+    fn a_recalled_delegation_is_released_or_deposed() {
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        let Acquired::Recalling { eta } = r.acquire(b"d", B, M, false, false, now) else { panic!() };
+        assert_eq!(eta, FORCE);
+        assert_eq!(r.drain(A), vec![Event { name: b"d".to_vec(), version: FORCE.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN }]);
+        let mut woken = r.gate_wait();
+        let Released::Record(rel) = r.release(b"d", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        assert_eq!(woken.try_recv(), Ok(Some(())), "the parked request was not woken");
+        let v = granted(r.acquire(b"d", B, M, false, false, now)).version;
+        assert!(r.admits(b"d", v));
+
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        granted(r.acquire(b"d", A, M, false, false, now));
+        r.acquire(b"d", B, M, false, false, now);
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now + FORCE / 2), Acquired::Recalling { .. }));
+        let Acquired::Depose(d) = r.acquire(b"d", B, M, false, false, now + FORCE) else { panic!() };
+        r.apply(&d.pending, now + FORCE);
+        drop(d);
+        assert!(r.entries.get(&b"d"[..]).is_none_or(|e| e.mutators.is_empty()), "the deposed holder kept its DIR_MUTATE");
+        granted(r.acquire(b"d", B, M, false, false, now + FORCE));
+        assert!(matches!(r.acquire(b"d", B, X, false, false, now + FORCE), Acquired::Record(_)), "own DIR_MUTATE only");
+    }
+
+    /// A recalled delegation's holder that reports it is flushing pushes its
+    /// deposition on, a grace at a time, up to the cap from the recall; a
+    /// forced WRITE's writer cannot.
+    #[test]
+    fn a_flushing_holder_holds_its_deposition_off_up_to_the_cap() {
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        r.acquire(b"d", B, M, false, false, now);
+        let mut t = now;
+        while t < now + CAP {
+            t += FORCE / 2;
+            r.heartbeat(A, &[b"d"], &[b"d"], t);
+            let deposed = matches!(r.acquire(b"d", B, M, false, false, t), Acquired::Depose(_));
+            assert_eq!(deposed, t >= now + CAP, "at {:?}", t - now);
+            if deposed {
+                break;
+            }
+        }
+        // Not flushing: the grace holds.
+        let (mut r, now) = reg();
+        grant(&mut r, b"w", A, MODE_WRITE, now);
+        r.acquire(b"w", B, MODE_WRITE, true, false, now);
+        r.heartbeat(A, &[b"w"], &[b"w"], now + FORCE / 2);
+        assert!(matches!(r.acquire(b"w", B, MODE_WRITE, true, false, now + FORCE), Acquired::Depose(_)));
+    }
+
+    /// A delegation's holder asking DIR_MUTATE is answered without one: it
+    /// would refuse the EXCLUSIVE that recalls the delegation.
+    #[test]
+    fn a_delegation_holder_keeps_no_dir_mutate_that_refuses_its_recall() {
+        let (mut r, now) = reg();
+        let vd = grant(&mut r, b"d", A, D, now);
+        assert_eq!(granted(r.acquire(b"d", A, M, false, false, now)).version, vd);
+        assert!(matches!(r.acquire(b"d", B, X, false, false, now), Acquired::Recalling { .. }), "EXCLUSIVE refused by the holder's own DIR_MUTATE");
+    }
+
+    /// After a drop, a new DIR_MUTATE waits until no data partition can still
+    /// accept writes on a word given for the old version; one given for the
+    /// current version does not hold it back.
+    #[test]
+    fn dir_mutate_after_a_drop_waits_for_old_words() {
+        let (mut r, now) = reg();
+        let vd = grant(&mut r, b"d", A, D, now);
+        assert_eq!(r.validate(b"d", vd, P, now, now + T), (true, vd));
+        let Released::Record(rel) = r.release(b"d", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now), Acquired::AwaitGate { .. }));
+        let inv = r.take_invalidations().remove(0);
+        r.invalidated(&inv);
+        let v = granted(r.acquire(b"d", B, M, false, false, now)).version;
+        assert_eq!(r.validate(b"d", v, P, now, now + T), (true, v));
+        granted(r.acquire(b"d", A, M, false, false, now));
+    }
+
+    /// After an open with leases issued before, a new DIR_MUTATE holder waits
+    /// for the broadcast like a new writer: words an earlier instance gave
+    /// are not in this one's validators.
+    #[test]
+    fn after_an_open_a_new_dir_mutate_waits_for_the_broadcast() {
+        let (mut r, now) = reg();
+        r.broadcast_started([1].into(), now + T);
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now), Acquired::AwaitGate { .. }));
+        r.broadcast_acked(1);
+        granted(r.acquire(b"d", B, M, false, false, now));
+    }
+
+    /// A delegation's holder asking DIR_MUTATE renews nothing new: it is a
+    /// renewal (no pending read takes its delegation back).
+    #[test]
+    fn a_delegation_holder_asking_dir_mutate_is_renewing() {
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        assert!(r.holds_mode(b"d", A, M));
+        assert!(granted(r.acquire(b"d", A, M, false, false, now)).renewed);
+        assert!(!r.holds_mode(b"d", B, M));
+    }
+
+    /// DIR_MUTATE holders lapse with their TTL; a holder renews them.
+    #[test]
+    fn dir_mutate_holders_lapse_unless_renewed() {
+        let (mut r, now) = reg();
+        let v = granted(r.acquire(b"d", A, M, false, false, now)).version;
+        granted(r.acquire(b"d", B, M, false, false, now));
+        assert_eq!(r.heartbeat(B, &[b"d"], &[], now + TTL / 2), vec![(true, v)]);
+        r.tick(now + TTL);
+        assert!(r.admits(b"d", v), "the renewed holder lapsed");
+        assert_eq!(r.heartbeat(A, &[b"d"], &[], now + TTL), vec![(false, v)]);
+        r.tick(now + TTL / 2 + TTL);
+        assert!(!r.admits(b"d", v));
     }
 
     #[test]

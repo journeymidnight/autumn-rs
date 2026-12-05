@@ -9810,6 +9810,7 @@ async fn recover_partition(
     let mut leases = lease::registry::Registry::new(
         Duration::from_secs(params().lease_ttl_secs.get()),
         Duration::from_millis(params().lease_revoke_grace_ms.get()),
+        Duration::from_millis(params().lease_recall_cap_ms.get()),
         lease_now,
     );
     for r in &meta_records {
