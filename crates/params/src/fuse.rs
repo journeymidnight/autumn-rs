@@ -54,6 +54,10 @@ crate::params! {
         write_behind_bytes: u64 = 64 * MIB, [MIB, 4096 * MIB];
         /// Longest a closed file waits for others to join its batch.
         write_behind_delay_ms: u64 = 2, [0, 1000];
+        /// Delegate to this mount a directory it keeps changing: its names
+        /// are read once and LOOKUP / READDIR answered from them until
+        /// another client changes it.
+        dir_delegation: bool = false;
         /// How long a directory's attributes, read or written by this mount,
         /// are answered without a read (0 = always read). Another mount's change
         /// to a directory shows this much later at most.

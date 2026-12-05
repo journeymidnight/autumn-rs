@@ -714,6 +714,14 @@ deletes the inode it wrote, a rename puts the old name back. A directory's own
 chmod / chown / utimens (`meta::put_inode`) is not under its lease: a
 compare-and-set of the whole inode, anonymous.
 
+- **Delegated** (`autumn-fuse --dir-delegation`, fuse CLAUDE.md "目录委托"):
+  the mount's DIR_DELEG slot sits where the DIR_MUTATE slot would, and
+  `mutate` hands out its version; a write refused under it makes `forget`
+  drop it like a DIR_MUTATE slot, and the next `mutate` asks for DIR_MUTATE.
+  A refusal drops only the slot the refused write used (`forget_if`, by
+  epoch): a late write under an older DIR_MUTATE must not take a delegation
+  granted since out of `held_leases` while the partition still holds it.
+  `dir::all_children` reads a delegated directory's names once.
 - **Held**: a slot `mode = MODE_DIR_MUTATE` in `held_leases`, renewed by the
   heartbeat and dropped when not held (like a READ slot), and its last use in
   `dir_leases`. Before each heartbeat the task gives back a slot unused for

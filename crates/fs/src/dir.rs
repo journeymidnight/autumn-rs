@@ -296,6 +296,23 @@ pub struct DirChild {
     pub kind: u8,
 }
 
+/// Every child of `dir`, in name order, or `None` past `max` of them.
+pub async fn all_children(state: &mut FsState, dir: u64, max: usize) -> Result<Option<Vec<DirChild>>> {
+    let mut all = Vec::new();
+    let mut from: Vec<u8> = Vec::new();
+    loop {
+        let (page, resume) = list_children(state, dir, &from, DIR_PAGE).await?;
+        all.extend(page);
+        if all.len() > max {
+            return Ok(None);
+        }
+        match resume {
+            Some(next) => from = next,
+            None => return Ok(Some(all)),
+        }
+    }
+}
+
 /// Up to `limit` children of `dir` whose names are `>= from`, in name order,
 /// plus where to resume: the successor of the last name SCANNED, or `None`
 /// once the scan is exhausted. Resuming from the scan rather than from the

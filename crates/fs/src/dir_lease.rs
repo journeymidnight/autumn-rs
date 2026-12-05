@@ -101,7 +101,7 @@ async fn held_after_split_read(state: &mut FsState, dir: u64) -> Result<Option<u
 
 /// Settles `dir`'s intent records under its EXCLUSIVE (taken and given back
 /// here; `exclusive` settles what it finds).
-async fn settle(state: &mut FsState, dir: u64) -> Result<()> {
+pub async fn settle(state: &mut FsState, dir: u64) -> Result<()> {
     if exclusive(state, dir).await?.is_none() {
         return Err(anyhow!("ENOENT: directory {dir}"));
     }
@@ -122,11 +122,22 @@ fn held(state: &FsState, dir: u64) -> Option<InoLease> {
     Some(InoLease { ino: dir, lease_epoch: l.lease_epoch })
 }
 
-/// A write under `dir`'s DIR_MUTATE was refused: forget it, so the next
-/// `mutate` asks again.
+/// A write under `dir`'s lease at `epoch` was refused: forget that lease,
+/// so the next `mutate` asks again. A slot granted since (another shard
+/// asked again, or a delegation came) is left: the refusal was for the
+/// version before it.
+pub fn forget_if(state: &FsState, dir: u64, epoch: u64) {
+    let current = state.held_leases.borrow().get(&dir).map(|l| l.lease_epoch);
+    if current == Some(epoch) {
+        forget(state, dir);
+    }
+}
+
+/// Forget `dir`'s DIR_MUTATE or delegation slot.
 pub fn forget(state: &FsState, dir: u64) {
     let mut held = state.held_leases.borrow_mut();
-    if held.get(&dir).is_some_and(|l| l.mode == MODE_DIR_MUTATE) {
+    // A delegation refused too: the version moved past it.
+    if held.get(&dir).is_some_and(|l| matches!(l.mode, MODE_DIR_MUTATE | MODE_DIR_DELEG)) {
         held.remove(&dir);
     }
     state.dir_leases.borrow_mut().remove(&dir);
@@ -277,9 +288,12 @@ pub async fn compare_put(
         match state.client.compare_put(key, expected, value.clone(), WriteOptions::fenced(lease)).await {
             Err(AutumnError::Fenced(m)) if !retried => {
                 tracing::debug!(dir, message = %m, "directory lease refused; asking again");
-                forget(state, dir);
+                forget_if(state, dir, lease.lease_epoch);
             }
-            Err(AutumnError::Fenced(m)) => return Err(anyhow::Error::new(NotWritten(format!("directory {dir}: {m}")))),
+            Err(AutumnError::Fenced(m)) => {
+                forget_if(state, dir, lease.lease_epoch);
+                return Err(anyhow::Error::new(NotWritten(format!("directory {dir}: {m}"))));
+            }
             r => return r.map_err(crate::dir::kv_compare_put_error),
         }
     }
@@ -298,8 +312,14 @@ pub async fn compare_put_settled(state: &mut FsState, dir: u64, key: &[u8], expe
             Err(e) => return Err(not_written_from(e)),
         };
         match crate::dir::compare_put_settled(&state.client, key, expected, value, WriteOptions::fenced(lease), &mut unsure).await {
-            Err(e) if !retried && is_fenced(&e) => forget(state, dir),
-            Err(e) if is_fenced(&e) && !unsure => return Err(not_written_from(e)),
+            Err(e) if !retried && is_fenced(&e) => forget_if(state, dir, lease.lease_epoch),
+            Err(e) if is_fenced(&e) => {
+                forget_if(state, dir, lease.lease_epoch);
+                if !unsure {
+                    return Err(not_written_from(e));
+                }
+                return Err(e);
+            }
             r => return r,
         }
     }

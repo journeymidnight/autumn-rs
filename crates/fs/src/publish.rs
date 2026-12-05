@@ -432,7 +432,7 @@ pub(crate) async fn publish_inode(
             // Refused for the directory's lease: nothing written; the whole
             // order again.
             Err(e) if is_fenced(&e) => {
-                crate::dir_lease::forget(state, parent);
+                crate::dir_lease::forget_if(state, parent, d.lease_epoch);
                 end_swap(state, replacing, recorded, lease).await;
                 continue;
             }
@@ -615,7 +615,7 @@ pub async fn delete_name(
         let removed = match state.client.compare_put(&dk, Some(&current), None, WriteOptions::fenced(dl)).await {
             Ok(r) => r,
             Err(e) if is_fenced(&e) => {
-                crate::dir_lease::forget(state, parent);
+                crate::dir_lease::forget_if(state, parent, dl.lease_epoch);
                 end_swap(state, Some(d.child_inode), recorded, lease).await;
                 continue;
             }
@@ -816,7 +816,7 @@ pub async fn ensure_dirs(
             {
                 Ok(c) => c,
                 Err(e) if is_fenced(&e) => {
-                    crate::dir_lease::forget(state, dir);
+                    crate::dir_lease::forget_if(state, dir, d.lease_epoch);
                     if let Err(u) = state.kv_delete_fenced(&key::inode_key(ino), lease).await {
                         tracing::warn!(ino, error = %u, "removing an unnamed directory inode failed");
                     }

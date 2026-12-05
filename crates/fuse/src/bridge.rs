@@ -303,6 +303,26 @@ pub enum FsRequest {
         new_name: OsString,
         reply: Reply<()>,
     },
+    // ── Directory delegation (`deleg.rs`), on the directory's shard ──
+    /// Ask for `dir`'s delegation (`ready`: every shard ran what it had
+    /// when `dir` was marked; else it is not asked for, and backs off).
+    Delegate {
+        dir: u64,
+        ready: bool,
+    },
+    /// Give it back (`recalled`: another client wants it, or it was lost).
+    Undelegate {
+        dir: u64,
+        recalled: bool,
+    },
+    /// Give it back if unused.
+    DelegIdle {
+        dir: u64,
+    },
+    /// Answered once what was queued before it on its shard has run.
+    Barrier {
+        reply: Reply<()>,
+    },
 }
 
 /// What a `FsRequest::Sweep` reclaims.

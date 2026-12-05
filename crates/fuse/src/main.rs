@@ -249,7 +249,19 @@ fn main() -> Result<()> {
                 // via our dispatcher on the next read. Its outcomes land in
                 // `state.notify_inval_failed` (fail-closed): a
                 // failed ino is reloaded and re-notified on its next Open.
-                let invalidator = autumn_fuse::inval::invalidator(inval_tx);
+                let kernel = autumn_fuse::inval::invalidator(inval_tx);
+                // Every lease event also reaches the delegated directories
+                // (a recall, a revocation, a lease found lost): the shards,
+                // made below, fill the slot.
+                let delegations: std::rc::Rc<std::cell::OnceCell<std::rc::Rc<autumn_fuse::deleg::Delegations>>> =
+                    std::rc::Rc::default();
+                let to_deleg = delegations.clone();
+                let invalidator: autumn_fs::lease_tasks::InodeInvalidator = std::rc::Rc::new(move |ino| {
+                    kernel(ino);
+                    if let Some(d) = to_deleg.get() {
+                        d.lease_event(ino);
+                    }
+                });
                 compio::runtime::spawn(autumn_fuse::inval::record_results(
                     inval_results,
                     state.notify_inval_failed.clone(),
@@ -275,6 +287,9 @@ fn main() -> Result<()> {
                     read_pool,
                     sync_interval,
                 );
+                if delegations.set(shards.delegations()).is_err() {
+                    tracing::warn!("delegations already set");
+                }
                 loop {
                     match rx.next().await {
                         Some(FsRequest::Destroy) => {

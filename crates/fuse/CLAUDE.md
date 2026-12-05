@@ -22,6 +22,7 @@
 | `dispatch.rs` | compio 侧派发循环（lookup/mkdir 在此转 FileAttr；lease 三方法 `pub use` 自 `autumn_fs::lease_tasks`）|
 | `read_pool.rs` | 读 I/O 线程池（N 个独立 compio runtime + 各自的 ClusterClient；`ReadJob` 载 `fuser::ReplyData` 跨线程）|
 | `prefetch.rs` | 守护进程预读：派发线程上的顺序检测（`Detector`）+ 读线程共享的预取块缓存（`PrefetchCache`）|
+| `deleg.rs` | 目录委托（`--dir-delegation`）：被委托目录的名字集合、路由、申请 / 归还 / 召回 |
 | `inval.rs` | 内核缓存失效线程（`autumn-fuse-inval`：`inval_inode` 在这里发，结果回派发 runtime 记 sticky 集）|
 
 不变量：新的 core→fuser 转换一律进 `attr.rs`；文件系统逻辑一律进 `autumn-fs`，不在
@@ -231,6 +232,56 @@ fs 13 个分区时单进程 `cp -a` 600 个文件（交替三轮）：分片提�
 守卫：`crates/manager/tests/fuse_write_behind.rs`（close 回复时数据还没写、随后写出，消融不延迟 → 红；
 fsync 回复时已持久；Destroy 写出队列并执行 RELEASE，消融 Destroy 不先写出 → 租约冲突红；同批每个文件
 各自围栏，消融整批一个租约 → 另一文件被拒红）。
+
+## 目录委托（`deleg.rs`，`--dir-delegation`，默认关）
+
+设计见 fs 目录委托设计页第 5–7 节（PS 侧模式见 partition-server CLAUDE.md "Leases issued by this
+partition"）。现在实现的是读侧：本地应答名字查询，改名字仍同步写；本地写和后台批量提交、强制撤销对
+应用可见的部分是后续步骤。
+
+- **何时委托**：`Shards::send` 路由时数改名字的请求（CREATE / MKDIR / SYMLINK / UNLINK / RMDIR、同目录
+  RENAME），同一目录 1 s 内第 3 个就把它标成"申请中"。从这一刻起这个目录的按名字请求（LOOKUP、上面这些）
+  都路由到目录自己的分片（`ino_shard(dir)`）；READDIR 本来就按目录 ino 路由到那里。
+- **先等别的分片**：一个独立任务（不在分片上，否则两个分片同时申请会互等 `Barrier`，各卡到超时）向每个
+  分片发两轮 `Barrier`、等它们答完：标记之前路由到别处的请求，连同它们转给另一个分片的那一半（UNLINK /
+  RENAME 的归属分片部分，所以两轮），都已执行。然后才把 `Delegate` 排到目录的分片上。
+- **`Delegate`**：申请 DIR_DELEG（不等：被拒就退避；`SettleFirst` 先 `dir_lease::settle` 再问一次），
+  授予后槽位进 `held_leases`（心跳续期），`dir::all_children` 读出全部名字（超过 65536 个或读失败就还回去）。
+  申请中各分片完成的改动（转给归属分片的那一半、按 inode 路由的 LINK）只记名字；读完全部名字后再逐个按存储
+  读一遍这些名字，直到日志空了才装上集合（授予后只有本挂载写，读到的就是对的；记下的值会过时：授予前落地、
+  授予后才记下的改动，别的客户端可能已在其间改过它，按记下的值重放会让名字复活或消失）。申请期间被放弃（跨目录 RENAME 碰到它、改动结果不明）的，授予直接还回去。
+- **持有时**：LOOKUP 和 READDIR 从集合答（`LOCAL_ANSWERS` 计数），答之前先看槽位还是未撤销的 DIR_DELEG
+  （同一客户端拿 EXCLUSIVE 会悄悄换掉它：rmdir、覆盖目录的 rename、结算）；UNLINK、RENAME 的目录项读也从
+  集合取。改名字的请求仍走同步路径，写带委托的 version（`dir_lease::held` 认 DIR_DELEG 槽），成功后更新
+  集合，包括在 inode 归属分片上完成的那一半（`UnlinkOwned` / `RenameOwned`：表在各分片间共享，同一线程、
+  借用不跨 await，更新在回复内核之前）；确定没写（`dir_lease::not_written`）就不动；其他任何错误都丢掉集合
+  并归还——错误文本说不清是否已写（"not found" 一类的子串会把写后的失败映射成 ENOENT：悬空名字的 UNLINK 删了
+  名字才发现 inode 没了），代价是 rmdir 非空目录之类的失败也会归还（并退避，不会每改 3 次就重扫一遍）。
+  RENAME 成功后按存储读一次两个名字（只在目录被委托时；申请中只记名字），什么都不变的 rename 也就对了；代价是
+  被委托目录里每个 RENAME 多两次读。
+- **已知窗口**：上面"授予后只有本挂载写"的论证靠内核在改名字期间持有目录锁、集合在应答之前更新。应答超时
+  （`--reply-timeout-secs`）后内核放开锁，超时的请求仍在跑：它的读回或更新可能晚于本挂载之后的改动，留下旧值；
+  按 inode 路由的 LINK 也不经目录分片，名字在授予前落地、更新在集合装上之后才到，期间别的客户端又改过这个
+  名字（且已空闲归还）时会写回旧值。都要求本挂载对同一目录有两个改动同时在途，未处理。每次改名字后再看槽位，不是 DIR_DELEG 了（写被拒、
+  `dir_lease::forget` 删了它、重新申请成 DIR_MUTATE）就丢掉集合并退避。跨目录 RENAME 先归还两边的委托
+  （集合在别的分片上），并退避；RMDIR 一个被委托的子目录先放弃它。
+- **归还**：空闲 5 s（每次授予一个定时器，带代号，旧授予的定时器自己退出；空闲归还后退避清零）；租约事件
+  （召回 WILL_REVOKE_IN、撤销、心跳答未持有、长轮询丢失或失败）经包了一层的 invalidator 交给
+  `Delegations::lease_event`，向目录的分片发 `Undelegate`：丢集合、释放 DIR_DELEG（申请者在 PS 上挂着，
+  Drop 生效即被唤醒），之后 30 s 不再申请，再被召回加倍，最多 5 分钟。
+- **强制撤销窗口**：召回事件到达即排 `Undelegate`，之后的请求都排在它后面；只有长轮询把召回送晚了 5 s
+  宽限以上（被撤销后），集合才会在事件到达前继续答，最多答到事件或下一次心跳。
+- **代价**：被委托目录的所有名字请求在一个分片上串行，同一目录多个写者时比按名字分片慢（推断，未测；
+  本地写那一步才有收益，所以默认关）；没有预取 inode，LOOKUP 命中时属性仍读一次 inode；每次委托两轮
+  `Barrier` 加一次全量扫描。
+- 测试：`crates/manager/tests/fuse_dir_deleg.rs`（本地应答且集合随改动走，含在别的分片完成的 UNLINK；
+  别的客户端的创建 3 s 内召回成功、之后看得到它的名字；有意图记录先结算再委托；分区丢了委托后第一次
+  写丢集合；跨目录移出归还；两个分片同时委托不互等）。消融全红：不接召回、不本地答、不更新集合、不检查槽位、
+  不处理 SettleFirst、跨目录不归还、转发的 UNLINK 不更新、`Barrier` 在分片上等、任何错误都当没写
+  （`a_change_failing_after_its_write_drops_the_set`：悬空名字的 UNLINK）、RENAME 后不读回。另有
+  `a_change_before_the_grant_is_read_not_replayed`（`DELEGATE_TEST_HOLD` 停在申请之前，别的客户端删掉本挂载
+  申请中建的名字，不复活）。未覆盖：日志里的名字读回（窗口造不出来）、READDIR 超过一页的分页、`forget_if`、
+  强制撤销。
 
 ## 挂载侧的操作路径
 
@@ -663,7 +714,7 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 `--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
 到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性
 缓存，0 = 每次读，见「每个小文件的串行往返」）、`--write-behind`（关）及其 `-files` / `-bytes` /
-`-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、
+`-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、`--dir-delegation`（关，见「目录委托」）、
 `--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。

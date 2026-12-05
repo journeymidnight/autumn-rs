@@ -36,6 +36,8 @@ use crate::read_pool::ReadPool;
 pub struct Peers {
     me: u64,
     txs: Rc<Vec<UnboundedSender<FsRequest>>>,
+    /// The mount's delegated directories (`deleg.rs`).
+    pub deleg: Rc<crate::deleg::Delegations>,
 }
 
 impl Peers {
@@ -79,6 +81,9 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         Rename { new_parent, new_name, .. } => name_shard(*new_parent, new_name, shards),
         UnlinkOwned { entry, .. } => ino_shard(entry.ino, shards),
         RenameOwned { target, .. } => ino_shard(*target, shards),
+        Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } => ino_shard(*dir, shards),
+        // Sent to a chosen shard, never routed.
+        Barrier { .. } => 0,
         Forget { ino, .. }
         | GetAttr { ino, .. }
         | SetAttr { ino, .. }
@@ -100,6 +105,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
 pub struct Shards {
     txs: Rc<Vec<UnboundedSender<FsRequest>>>,
     done: Vec<compio::runtime::JoinHandle<()>>,
+    deleg: Rc<crate::deleg::Delegations>,
 }
 
 impl Shards {
@@ -109,6 +115,7 @@ impl Shards {
         let shards = shards.max(1);
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards).map(|_| unbounded()).unzip();
         let txs = Rc::new(txs);
+        let deleg = crate::deleg::Delegations::new(txs.clone());
         let done = rxs
             .into_iter()
             .enumerate()
@@ -124,15 +131,26 @@ impl Shards {
                     // Only S3 multipart makes these; the mount never does.
                     Reclaim::Upload(id) => tracing::warn!(id, "an upload reclaim on a mount; nothing here runs it"),
                 }));
-                let peers = Peers { me: me as u64, txs: txs.clone() };
+                let peers = Peers { me: me as u64, txs: txs.clone(), deleg: deleg.clone() };
                 compio::runtime::spawn(run(state, rx, pool.clone(), peers, sync_every))
             })
             .collect();
-        Self { txs, done }
+        Self { txs, done, deleg }
+    }
+
+    /// The mount's delegated directories: the lease tasks tell it of
+    /// recalls and losses (`Delegations::lease_event`).
+    pub fn delegations(&self) -> Rc<crate::deleg::Delegations> {
+        self.deleg.clone()
     }
 
     /// Route a request from the kernel. Destroy goes to every shard.
     pub fn send(&self, req: FsRequest) {
+        // A delegated directory's name requests go to its shard.
+        if let Some(dir) = self.deleg.route(&req) {
+            forward(&self.txs[ino_shard(dir, self.txs.len() as u64) as usize], req);
+            return;
+        }
         match route(&req, self.txs.len() as u64) {
             Some(k) => forward(&self.txs[k as usize], req),
             None => {

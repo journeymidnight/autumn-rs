@@ -14,7 +14,7 @@ use autumn_fs::read;
 use crate::prefetch;
 use crate::read_pool::{PrefetchJob, ReadJob, ReadPool};
 use crate::shard::{self, Peers};
-use autumn_fs::schema::InodeState;
+use autumn_fs::schema::{DirentValue, InodeState, DT_DIR, DT_LNK, DT_REG};
 use autumn_fs::state::{FsState, FuseLease};
 use autumn_fs::write;
 
@@ -319,6 +319,77 @@ pub async fn init_root(state: &mut FsState) -> Result<()> {
 /// `pool`, when present, is where a prepared read goes instead of this thread's
 /// runtime — see `read_pool`. `None` keeps every read on the dispatcher, which
 /// is what the lease tests and any non-mount driver want.
+/// How a change of a name ended.
+enum Changed {
+    /// Done: what the name holds now.
+    To(Option<DirentValue>),
+    /// Refused: nothing written.
+    Not,
+    /// Failed, perhaps after writing.
+    Unsure,
+}
+
+fn changed<T>(r: &Result<T>, to: impl FnOnce(&T) -> Option<DirentValue>) -> Changed {
+    match r {
+        Ok(v) => Changed::To(to(v)),
+        Err(e) if autumn_fs::dir_lease::not_written(e) => Changed::Not,
+        Err(_) => Changed::Unsure,
+    }
+}
+
+/// What `dir/name` holds as stored, after a change of it (`None` when
+/// `dir` is neither delegated nor asked for, or on a read error, which then
+/// drops the set).
+async fn stored_name(state: &mut FsState, peers: Option<&Peers>, dir: u64, name: &std::ffi::OsStr) -> Changed {
+    match peers {
+        // Asked for: only the name is logged, and read once the names are.
+        Some(p) if p.deleg.is_on(dir) && !p.deleg.held(dir) => Changed::To(None),
+        Some(p) if p.deleg.held(dir) => match dir::entry(state, dir, name).await {
+            Ok(e) => Changed::To(e.and_then(|e| autumn_fs::schema::decode_dirent(&e.raw).ok())),
+            Err(_) => Changed::Unsure,
+        },
+        _ => Changed::Not,
+    }
+}
+
+/// A name of `parent` this mount changed: a delegated directory's set
+/// follows, is dropped when the change may have landed unseen, and is
+/// dropped when the write went out under anything but the delegation
+/// (`deleg.rs`).
+fn note_name(state: &FsState, peers: Option<&Peers>, parent: u64, name: &std::ffi::OsStr, done: Changed) {
+    let Some(peers) = peers else { return };
+    match done {
+        Changed::To(value) => peers.deleg.changed(parent, name, value),
+        Changed::Not => {}
+        Changed::Unsure => peers.deleg.unsure(parent),
+    }
+    peers.deleg.check(state, parent);
+}
+
+/// A rename of this mount: both names as stored after it (a rename that
+/// changed nothing included), for a directory delegated or asked for.
+async fn note_renamed(
+    state: &mut FsState,
+    peers: Option<&Peers>,
+    old_parent: u64,
+    old_name: &std::ffi::OsStr,
+    new_parent: u64,
+    new_name: &std::ffi::OsStr,
+    result: &Result<()>,
+) {
+    for (dir, name) in [(old_parent, old_name), (new_parent, new_name)] {
+        let done = match changed(result, |_| None) {
+            Changed::To(_) => stored_name(state, peers, dir, name).await,
+            other => other,
+        };
+        note_name(state, peers, dir, name, done);
+    }
+}
+
+fn dirent(ino: u64, kind: u8) -> Option<DirentValue> {
+    Some(DirentValue { child_inode: ino, file_type: kind })
+}
+
 pub async fn handle_request(
     state: &mut FsState,
     req: FsRequest,
@@ -395,7 +466,11 @@ pub async fn handle_request_in(
             name,
             reply,
         } => {
-            match dir::child(state, parent, &name).await {
+            let found = match peers.and_then(|p| p.deleg.lookup(state, parent, &name)) {
+                Some(local) => Ok(local.map(|d| d.child_inode)),
+                None => dir::child(state, parent, &name).await,
+            };
+            match found {
                 Ok(Some(ino)) => match peers.and_then(|p| p.owner_of(ino)) {
                     Some(owner) => shard::forward(owner, FsRequest::LookupInode { ino, reply }),
                     None => {
@@ -513,23 +588,32 @@ pub async fn handle_request_in(
             mode,
             reply,
         } => {
-            let result = dir::mkdir(state, parent, &name, mode)
-                .await
-                .map(|(ino, meta)| inode_to_attr(ino, &meta));
-            let _ = reply.send(result);
+            let made = dir::mkdir(state, parent, &name, mode).await;
+            note_name(state, peers, parent, &name, changed(&made, |(ino, _)| dirent(*ino, DT_DIR)));
+            let _ = reply.send(made.map(|(ino, meta)| inode_to_attr(ino, &meta)));
         }
         FsRequest::Rmdir {
             parent,
             name,
             reply,
         } => {
+            // A removed directory delegated here is no longer answered for.
+            if let Some(Some(child)) = peers.and_then(|p| p.deleg.lookup(state, parent, &name)) {
+                if let Some(p) = peers {
+                    crate::deleg::undelegate(state, child.child_inode, false, &p.deleg).await;
+                }
+            }
             let result = dir::rmdir(state, parent, &name).await;
+            note_name(state, peers, parent, &name, changed(&result, |_| None));
             let _ = reply.send(result);
         }
         FsRequest::Readdir { ino, offset, reply } => {
             // One kernel reply buffer holds roughly a hundred entries; the
             // kernel asks again from the last offset for the rest.
-            let result = dir::readdir_bounded(state, ino, offset, READDIR_BATCH).await;
+            let result = match peers.and_then(|p| p.deleg.readdir(state, ino, offset, READDIR_BATCH)) {
+                Some(local) => Ok(local),
+                None => dir::readdir_bounded(state, ino, offset, READDIR_BATCH).await,
+            };
             let _ = reply.send(result);
         }
         FsRequest::Rename {
@@ -539,9 +623,22 @@ pub async fn handle_request_in(
             new_name,
             reply,
         } => {
+            // A move out of or into another directory gives up the
+            // delegations it touches: their sets live on other shards.
+            if let Some(p) = peers.filter(|_| old_parent != new_parent) {
+                for d in [old_parent, new_parent] {
+                    if p.deleg.is_on(d) {
+                        crate::deleg::undelegate(state, d, true, &p.deleg).await;
+                    }
+                }
+            }
             // A replaced file loses a link: that belongs to its owner.
             if let Some(peers) = peers {
-                match dir::child(state, new_parent, &new_name).await {
+                let target = match peers.deleg.lookup(state, new_parent, &new_name) {
+                    Some(local) => Ok(local.map(|d| d.child_inode)),
+                    None => dir::child(state, new_parent, &new_name).await,
+                };
+                match target {
                     Ok(Some(t)) => {
                         if let Some(owner) = peers.owner_of(t) {
                             let req = FsRequest::RenameOwned { target: t, old_parent, old_name, new_parent, new_name, reply };
@@ -557,6 +654,7 @@ pub async fn handle_request_in(
                 }
             }
             let result = dir::rename(state, old_parent, &old_name, new_parent, &new_name).await;
+            note_renamed(state, peers, old_parent, &old_name, new_parent, &new_name, &result).await;
             let _ = reply.send(result);
         }
         FsRequest::RenameOwned {
@@ -568,6 +666,7 @@ pub async fn handle_request_in(
             reply,
         } => {
             let result = dir::rename(state, old_parent, &old_name, new_parent, &new_name).await;
+            note_renamed(state, peers, old_parent, &old_name, new_parent, &new_name, &result).await;
             let _ = reply.send(result);
         }
         FsRequest::Create {
@@ -654,18 +753,19 @@ pub async fn handle_request_in(
                 Ok((attr, ino)) // fh = ino for simplicity
             }
             .await;
+            note_name(state, peers, parent, &name, changed(&result, |(_, ino)| dirent(*ino, DT_REG)));
             let _ = reply.send(result);
         }
         FsRequest::Link { ino, parent, name, reply } => {
             let result = dir::link(state, ino, parent, &name).await
                 .map(|meta| inode_to_attr(ino, &meta));
+            note_name(state, peers, parent, &name, changed(&result, |_| dirent(ino, DT_REG)));
             let _ = reply.send(result);
         }
         FsRequest::Symlink { parent, name, target, reply } => {
-            let result = dir::symlink(state, parent, &name, &target)
-                .await
-                .map(|(ino, meta)| inode_to_attr(ino, &meta));
-            let _ = reply.send(result);
+            let made = dir::symlink(state, parent, &name, &target).await;
+            note_name(state, peers, parent, &name, changed(&made, |(ino, _)| dirent(*ino, DT_LNK)));
+            let _ = reply.send(made.map(|(ino, meta)| inode_to_attr(ino, &meta)));
         }
         FsRequest::Readlink { ino, reply } => {
             let _ = reply.send(dir::readlink(state, ino).await);
@@ -678,12 +778,18 @@ pub async fn handle_request_in(
             // The link count, and the data if it was the last name, belong
             // to the inode's owner.
             if let Some(peers) = peers {
-                match dir::entry(state, parent, &name).await {
+                let entry = match peers.deleg.lookup(state, parent, &name) {
+                    Some(local) => Ok(local.map(|d| dir::Entry { ino: d.child_inode, raw: autumn_fs::schema::encode_dirent(&d) })),
+                    None => dir::entry(state, parent, &name).await,
+                };
+                match entry {
                     Ok(Some(e)) => {
                         if let Some(owner) = peers.owner_of(e.ino) {
                             shard::forward(owner, FsRequest::UnlinkOwned { parent, name, entry: e, reply });
                         } else {
-                            let _ = reply.send(dir::unlink_read(state, parent, &name, Some(e)).await);
+                            let result = dir::unlink_read(state, parent, &name, Some(e)).await;
+                            note_name(state, Some(peers), parent, &name, changed(&result, |_| None));
+                            let _ = reply.send(result);
                         }
                         return true;
                     }
@@ -704,10 +810,29 @@ pub async fn handle_request_in(
         }
         FsRequest::UnlinkOwned { parent, name, entry, reply } => {
             let result = dir::unlink_read(state, parent, &name, Some(entry)).await;
+            note_name(state, peers, parent, &name, changed(&result, |_| None));
             let _ = reply.send(result);
         }
         FsRequest::Sweep { ino, what } => {
             shard::sweep_one(state, ino, what).await;
+        }
+        FsRequest::Delegate { dir, ready } => {
+            if let Some(p) = peers {
+                crate::deleg::delegate(state, dir, ready, &p.deleg).await;
+            }
+        }
+        FsRequest::Undelegate { dir, recalled } => {
+            if let Some(p) = peers {
+                crate::deleg::undelegate(state, dir, recalled, &p.deleg).await;
+            }
+        }
+        FsRequest::DelegIdle { dir } => {
+            if let Some(p) = peers {
+                crate::deleg::idle(state, dir, &p.deleg).await;
+            }
+        }
+        FsRequest::Barrier { reply } => {
+            let _ = reply.send(Ok(()));
         }
         FsRequest::Open { ino, flags, reply } => {
             let result = async {

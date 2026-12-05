@@ -10,6 +10,7 @@
 
 pub mod attr;
 pub mod bridge;
+pub mod deleg;
 pub mod dispatch;
 pub mod inval;
 pub mod ops;
