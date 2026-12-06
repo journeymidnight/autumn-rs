@@ -1088,3 +1088,123 @@ fn a_mkdir_while_the_delegation_is_asked_for_is_made_on_the_name_s_shard() {
         assert_eq!(made.ino % 4, autumn_fuse::shard::name_shard(d, OsStr::new(&n), 4));
     });
 }
+
+// ── Forced revocation, seen by the application ──
+
+type Recorded = (Rc<std::cell::RefCell<Vec<u64>>>, Rc<std::cell::RefCell<Vec<(u64, std::ffi::OsString)>>>);
+
+/// Records what the delegations ask the kernel to drop.
+fn record_kernel(m: &Mount) -> Recorded {
+    let inodes: Rc<std::cell::RefCell<Vec<u64>>> = Rc::default();
+    let entries: Rc<std::cell::RefCell<Vec<(u64, std::ffi::OsString)>>> = Rc::default();
+    let (i, e) = (inodes.clone(), entries.clone());
+    m.shards.delegations().set_kernel(Rc::new(move |ino| i.borrow_mut().push(ino)), Rc::new(move |p, n| e.borrow_mut().push((p, n))));
+    (inodes, entries)
+}
+
+/// Changes answered locally and lost with the delegation (its batch
+/// refused) are reported as a writeback error is on Linux: the new file's
+/// fd answers EIO, the directory's next fsync answers EIO once, the kernel
+/// drops the names' entries and the directory's attributes, and a name
+/// unlinked here is back.
+#[test]
+fn changes_lost_with_the_delegation_are_reported() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(271).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let (inodes, entries) = record_kernel(&m);
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        write(&m, f, 0, b"lost".to_vec()).await;
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "a".into(), reply }).await.expect("unlink");
+        let lost_before = autumn_fuse::deleg::LOST_TOTAL.load(Relaxed);
+        ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
+        written(&m, d).await;
+        assert!(!m.shards.delegations().held(d));
+        let w = send(&m, |reply| FsRequest::Write { ino: f, offset: 4, data: b"x".to_vec(), reply }).await;
+        assert!(w.as_ref().is_err_and(|e| e.to_string().contains("EIO")), "{w:?}");
+        let g = send(&m, |reply| FsRequest::GetAttr { ino: f, reply }).await;
+        assert!(g.as_ref().is_err_and(|e| e.to_string().contains("EIO")), "{:?}", g.map(|a| a.ino));
+        let s1 = send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await;
+        assert!(s1.as_ref().is_err_and(|e| e.to_string().contains("EIO")), "{s1:?}");
+        send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await.expect("the second fsync");
+        assert_eq!(autumn_fuse::deleg::LOST_TOTAL.load(Relaxed) - lost_before, 2);
+        let dropped: Vec<String> = entries.borrow().iter().filter(|(p, _)| *p == d).map(|(_, n)| n.to_string_lossy().into_owned()).collect();
+        assert!(dropped.contains(&"f".to_string()) && dropped.contains(&"a".to_string()), "{dropped:?}");
+        assert!(inodes.borrow().contains(&d), "the directory's attributes not dropped");
+        assert!(inodes.borrow().contains(&f), "the lost file's pages and attributes not dropped");
+        assert!(named(&mut probe, d, "a").await.is_some(), "the lost unlink removed the name");
+        assert_eq!(named(&mut probe, d, "f").await, None);
+        close(&m, f).await;
+    });
+}
+
+/// A recalled holder writing a batch that takes longer than the grace says
+/// it is flushing, and the partition holds the deposition off: the batch
+/// lands whole, and the other client gets the directory after it.
+#[test]
+fn a_recalled_holder_flushing_a_slow_batch_is_not_deposed() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(272).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        close(&m, f).await;
+        // A removal after the hold: a deposed holder's batch fails there.
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "a".into(), reply }).await.expect("unlink");
+        let lost_before = autumn_fuse::deleg::LOST_TOTAL.load(Relaxed);
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: d });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let other = compio::runtime::spawn(async move {
+            let mut b = FsState::new(&mgr.to_string()).await.unwrap();
+            let r = dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.map(|_| ());
+            autumn_fs::dir_lease::give_back_all(&b).await;
+            (r, Instant::now())
+        });
+        // Past the 5 s grace.
+        compio::time::sleep(Duration::from_secs(8)).await;
+        let released = Instant::now();
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        let (r, done) = other.await.expect("join");
+        r.expect("the other client's create");
+        assert!(done >= released, "the holder was deposed while flushing: the other client went ahead after the grace");
+        // The batch finished and the delegation went back (the recall).
+        let until = Instant::now() + Duration::from_secs(10);
+        while m.shards.delegations().is_on(d) {
+            assert!(Instant::now() < until, "the delegation was not given back");
+            compio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(autumn_fuse::deleg::LOST_TOTAL.load(Relaxed), lost_before, "the batch was refused");
+        assert_eq!(named(&mut probe, d, "f").await, Some(f));
+        assert_eq!(named(&mut probe, d, "a").await, None, "the unlink did not land");
+        assert!(named(&mut probe, d, "theirs").await.is_some());
+    });
+}
+
+/// An fsync of the directory whose own batch is refused answers EIO for it,
+/// and the next fsync has nothing more to report.
+#[test]
+fn a_loss_reported_by_an_fsync_is_reported_once() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(273).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        close(&m, f).await;
+        ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
+        let s1 = send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await;
+        assert!(s1.as_ref().is_err_and(|e| e.to_string().contains("EIO")), "{s1:?}");
+        send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await.expect("the loss reported twice");
+    });
+}

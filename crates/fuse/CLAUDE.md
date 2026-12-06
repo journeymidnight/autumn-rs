@@ -238,7 +238,8 @@ fsync 回复时已持久；Destroy 写出队列并执行 RELEASE，消融 Destro
 
 设计见 fs 目录委托设计页第 5–7 节（PS 侧模式见 partition-server CLAUDE.md "Leases issued by this
 partition"）。名字查询本地答；文件的 CREATE / UNLINK / 同目录 RENAME 和 MKDIR 本地答、批量写出（`local.rs`）；
-SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；强制撤销对应用可见的部分是后续步骤。
+SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；丢了委托、改动没写出时按 Linux 写回错误的方式报给应用；
+够不到目录所在分区时停止本地应答是后续步骤。
 
 - **何时委托**：`Shards::send` 路由时数改名字的请求（CREATE / MKDIR / SYMLINK / UNLINK / RMDIR、同目录
   RENAME），同一目录 1 s 内第 3 个就把它标成"申请中"。从这一刻起这个目录的按名字请求（LOOKUP、上面这些）
@@ -322,9 +323,26 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；强�
   时槽位记为已撤销（同租约丢失：WRITE 被拒）。
   写批前读要降计数的 inode 也并发。
 - **丢委托**（`Delegations::drop_dir`：槽位不再是 DIR_DELEG、批失败、`unsure`、归还）一并丢掉这个目录的本地文件；
-  内核之后对它们的请求走存储路径，找不到。批失败时当场释放委托（之后走存储路径的那个请求重新申请租约，先结算
-  留下的记录；不释放的话它会在委托下立刻写，应用看到半个批），再退避；本地已答过的改动丢失，对应用的报错是
-  3c 的事。
+  批失败时当场释放委托（之后走存储路径的那个请求重新申请租约，先结算留下的记录；不释放的话它会在委托下立刻写，
+  应用看到半个批），再退避。
+- **丢了没写出的改动，应用看到什么**（`Delegations::lost`，`drop_dir` 里统一报；批失败时先把它取走的名字放回
+  `before`，`restore_batch`），同 Linux 的写回错误：这个目录里新建、没写出的文件，打开着的 fd 上的读、写、fsync、
+  stat 答 EIO，close 成功，直到内核 FORGET（`lost_files`，在 `local()` 入口按 ino 判，文件已不在本地表里，按归属分片
+  路由，所以每个分片都判）；目录的下一次 FSYNCDIR 答一次 EIO（`fsync_failed`；按目录不按 fd，Linux 的 errseq 是每个
+  fd 一次；由目录或新文件的 fsync 自己触发的批失败当次就报，不再记，之前没报的照样留给目录的 fsync；内核 FORGET
+  目录时清掉）；内核里这些名字的条目
+  （`notify_inval_entry`，经失效线程）、目录的属性和这些文件的页与属性（`inval_inode`）
+  作废，本地新建的名字消失、本地删掉或覆盖的名字回来；建了又删、净效果为空的名字不算丢失；error 日志（目录、名字数、
+  文件数），`LOST_TOTAL` 计数（守护进程没有指标端点）。报得保守：被撤销后下一个客户端的结算可能已经把这批补完（组里
+  已有名字写出、或整组能向前），持有者这边仍按丢失报——它不知道结算的结果，Linux 的写回错误同样是"可能丢了"；这样
+  补完的文件在本挂载上一直答 EIO，按名字新打开、stat 也是，直到内核 FORGET 它（还有 fd 开着就不来）。`syncfs` 报不了
+  （普通 /dev/fuse 不转发）。fsync 碰上 `fsync_failed` 时只报错，不先推出目录当下待写的批（Linux 是先写再报）。
+- **召回时说"正在刷"**：召回事件到达（`lease_event`）时目录还持有，就每 2 s 发一次带 `flushing` 的心跳（最多 10 次，
+  直到不再持有），分区据此把撤销推迟到最多召回后 20 s：一批写超过 5 s 宽限期（分区重开、split 冻结）也不会被撤销、
+  被拒。心跳任务不在目录的分片上：分片被别的请求占住（等租约到 RPC 超时）、`Undelegate` 排不上时照样发，申请者最多
+  等 20 s；只有整个 compio 线程卡死或进程已死才不发，5 s 后照常撤销。
+- **已知窗口**（同"两个改动同时在途"那类）：应答超时后内核放了目录锁，别的分片上的 `undelegate` 在本分片写批的 await
+  期间丢委托，此时 `before` 已被取走而本地文件还在，按丢失报了这些文件；批随后写成，它们在本挂载上答 EIO。
 - **已知代价**：本地 MKDIR 后父目录的 nlink 在本挂载上到批写出前是旧的（内核按 attr TTL 缓存那次 GETATTR）。
 - **已知代价**：委托目录里的 UNLINK 立即答，回收（`Sweep`）排到各文件的归属分片；紧接着的 RMDIR 要等这些分片跑完
   排着的回收（`held_back` 的 `Barrier`）。实测：先 `rm -r` 600 个文件、紧接着 `rm -r` 一棵 20 目录的树，树的删除从
@@ -353,11 +371,12 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；强�
   结算把名字补上，写完数据单位或只写了记录，名字被丢弃、没有 inode；LINK 到有本地新名字的目录得 EEXIST；本地
   删空的目录 RMDIR 成功（RMDIR 与目录不在一个分片上）、有未写出新文件的 ENOTEMPTY；本地新文件 truncate 到
   100 MiB 写进存储；FSYNCDIR 写批；写 fd 与读 fd 跨批，都关后别的客户端拿得到 WRITE；委托丢失后本地文件不再答；
-  打开着被删的新文件撑过召回、最后 close 回收；批卡在名字删除前（`BATCH_TEST_HOLD`）时 RMDIR 等它；批失败后
+  打开着被删的新文件撑过召回、最后 close 回收；批被拒时新文件的 fd 答 EIO、目录 fsync 报一次 EIO、内核条目与目录属性
+  作废、计数涨、本地删掉的名字回来；召回后批卡 8 s（过了宽限期）仍写完、别的客户端等到持有者归还才拿到；批卡在名字删除前（`BATCH_TEST_HOLD`）时 RMDIR 等它；批失败后
   的 SYMLINK 先结算记录；被委托目录里建的子目录按名字分到各分片。消融全红：CREATE 不本地、归还前不写批、批不
   降计数、开着的文件不接上、LINK 不扣下、RMDIR 不扣下、inode 先于数据单位、大 truncate 留在内存、丢委托留下本地
   文件、fd 不分角色、在途的批不算待写、打开着的本地文件被删不先写批、批失败不当场释放、MKDIR 不转、FSYNCDIR
-  不写批、存储路径的改动前不写批（本地新建 x 后 symlink x 得 EEXIST）、新文件号在目录分片上分配、本地文件不按目录分片
+  不写批、丢失的文件不答 EIO、丢失后 fsync 不报、不作废内核条目、批失败时不放回名字、召回时不发 flushing 心跳、存储路径的改动前不写批（本地新建 x 后 symlink x 得 EEXIST）、新文件号在目录分片上分配、本地文件不按目录分片
   路由（批写的时候来的写落进被移走的数据里，丢了）、排在目录分片上的请求不转给归属分片（写进了错的分片的缓冲）。
   本地 MKDIR 的测试：本地答（存储里还没有、lookup / getattr / readdir / 里面的 lookup 都本地答），批写出目录 inode、
   父目录链接数 +1、新目录被委托；`mkdir -p ta/tb` 再在 tb 里建文件，各层都写出、ta 的链接数 3；带新目录的批在写完
@@ -763,9 +782,11 @@ inode 的每一个缓存页（`invalidate_inode_pages2_range`）。预读中的�
 - **怎么才会有被锁的缓存页**：所有读都走页缓存（见「页缓存」一节），`cat`、`pread`、
   mmap 缺页的预读页都会被锁。脚本的读者用私有映射反复缺页并在每轮之间丢缓存，让同一时刻
   处于预读中的页尽量多。
-- **形状**：派发 runtime 只把 ino 塞进 std channel；专用线程调 `inval_inode`，在那里阻塞
+- **形状**：派发 runtime 只把 ino（或委托目录丢失改动时的 `(父目录, 名字)`，`Inval::Entry` → `inval_entry`，结果只记日志）
+  塞进 std channel；专用线程调 `inval_inode`，在那里阻塞
   无害（派发线程空着，能去应答持锁的那条读）；每个结果按序经 futures channel 回到派发
-  runtime，由 `record_results` 写 `notify_inval_failed`（失败置 sticky、成功清除）。
+  runtime，由 `record_results` 写 `notify_inval_failed`（失败置 sticky、成功清除；内核没有这个 inode 或名字时
+  fuser 的 `send_inval` 已答 Ok）。
 - **不许等失效落地再应答请求**：在 handler 里 await 结果，等于把派发循环挂住——跟阻塞
   write 把线程挂住是同一个死锁。所以 Open 臂对 sticky ino 的重试是**只入队**，结果
   以后再清 sticky；以前那句"retry succeeded on Open"的同步判断因此移到 `record_result`。

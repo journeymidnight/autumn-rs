@@ -120,7 +120,7 @@ impl Shards {
         let shards = shards.max(1);
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards).map(|_| unbounded()).unzip();
         let txs = Rc::new(txs);
-        let deleg = crate::deleg::Delegations::new(txs.clone());
+        let deleg = crate::deleg::Delegations::new(txs.clone(), base.client.clone(), base.client_id.clone());
         let done = rxs
             .into_iter()
             .enumerate()

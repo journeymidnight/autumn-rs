@@ -47,6 +47,7 @@ fn writes(flags: i32) -> bool {
 /// routed here while not written yet, run after the file's batch, goes on
 /// to the file's own shard.
 pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option<FsRequest> {
+    let req = answer_lost(&peers.deleg, req)?;
     // Queued here before what it names moved on (a directory made here and
     // written since, so delegated on its own shard).
     let req = match peers.deleg.served_on(&req) {
@@ -177,7 +178,12 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
             Some(req)
         }
         FsyncDir { ino, reply } if d.held(ino) => {
-            reply.send(write_batch(state, d, ino).await);
+            let r = write_batch(state, d, ino).await;
+            // Reported now; not again at the next fsync.
+            if r.is_err() {
+                d.fsync_failed.borrow_mut().remove(&ino);
+            }
+            reply.send(r);
             None
         }
         req => match file_ino(&req) {
@@ -185,6 +191,56 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
             _ => Some(req),
         },
     }
+}
+
+/// A request naming what a lost delegation took (`Delegations::lost`): a
+/// file made here and never written answers EIO until the kernel forgets
+/// it (its close succeeds; its flush, as any other call, reports it); the
+/// directory's next fsync answers EIO once.
+fn answer_lost(d: &Rc<Delegations>, req: FsRequest) -> Option<FsRequest> {
+    use FsRequest::*;
+    let eio = |what: u64| anyhow!("EIO: {what} was lost with its directory's delegation");
+    // A directory the kernel forgot reports nothing more.
+    if let Forget { ino, .. } = &req {
+        d.fsync_failed.borrow_mut().remove(ino);
+    }
+    if let FsyncDir { ino, reply } = req {
+        if d.fsync_failed.borrow_mut().remove(&ino) {
+            reply.send(Err(anyhow!("EIO: changes in directory {ino} were lost with its delegation")));
+            return None;
+        }
+        return Some(FsyncDir { ino, reply });
+    }
+    let Some(ino) = file_ino(&req).filter(|ino| d.lost_files.borrow().contains(ino)) else { return Some(req) };
+    match req {
+        Forget { .. } => {
+            d.lost_files.borrow_mut().remove(&ino);
+        }
+        Release { reply, .. } => {
+            reply.send(Ok(()));
+        }
+        Read { fuse_reply, .. } => fuse_reply.error(libc::EIO),
+        GetAttr { reply, .. } | SetAttr { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        Open { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        Write { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        Flush { reply, .. } | Fsync { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        Link { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        LookupInode { reply, .. } => {
+            reply.send(Err(eio(ino)));
+        }
+        req => return Some(req),
+    }
+    None
 }
 
 fn d_shard(peers: &Peers, dir: u64) -> u64 {
@@ -464,7 +520,13 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
             None
         }
         Fsync { reply, .. } => {
-            reply.send(write_batch(state, d, dir).await);
+            // A loss the directory's fsync has not reported yet stays for it.
+            let earlier = d.fsync_failed.borrow().contains(&dir);
+            let r = write_batch(state, d, dir).await;
+            if r.is_err() && !earlier {
+                d.fsync_failed.borrow_mut().remove(&dir);
+            }
+            reply.send(r);
             None
         }
         // A link of it: written first, then the stored way.
@@ -571,6 +633,7 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
     d.batch_done(dir);
     if let Err(e) = written {
         tracing::error!(dir, error = %format_args!("{e:#}"), "a delegated directory's batch failed; its names are given up");
+        d.restore_batch(dir, &b.names);
         for (ino, g) in open.iter().map(|(ino, _)| *ino).zip(&grants).chain(dir_grants.iter().map(|(ino, g)| (*ino, g))) {
             if let Ok(ino_lease::AcquireResult::Granted(_)) = g {
                 if let Err(e) = ino_lease::release(&client, &holder, ino).await {

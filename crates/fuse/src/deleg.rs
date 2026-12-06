@@ -114,10 +114,31 @@ pub struct Delegations {
     /// New directories whose delegation was recalled before they were
     /// written (`lease_event`).
     pub(crate) recalled_new: RefCell<std::collections::HashSet<u64>>,
+    /// Files made here and lost with their directory's delegation: their
+    /// fds answer EIO until the kernel forgets them.
+    pub(crate) lost_files: RefCell<std::collections::HashSet<u64>>,
+    /// Directories that lost changes: their next fsync answers EIO.
+    pub(crate) fsync_failed: RefCell<std::collections::HashSet<u64>>,
+    /// The kernel's caches, dropped for what a lost delegation answered.
+    kernel: RefCell<Option<(autumn_fs::lease_tasks::InodeInvalidator, crate::inval::EntryInvalidator)>>,
+    /// For the heartbeat that holds a recall off while a batch is written.
+    client: Rc<autumn_client::ClusterClient>,
+    holder: Rc<autumn_client::lease::LeaseHolder>,
+    /// Recalled directories whose "flushing" heartbeats are being sent.
+    flushing: RefCell<std::collections::HashSet<u64>>,
 }
 
+/// Name changes answered locally and lost with their delegation (tests;
+/// the daemon has no metrics endpoint, the error log carries each loss).
+pub static LOST_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// "Flushing" heartbeats of a recalled directory: every 2 s, at most 10
+/// (the partition holds a deposition off up to 20 s from the recall).
+const FLUSHING_EVERY: Duration = Duration::from_secs(2);
+const FLUSHING_ROUNDS: u32 = 10;
+
 impl Delegations {
-    pub fn new(txs: Rc<Vec<UnboundedSender<FsRequest>>>) -> Rc<Self> {
+    pub fn new(txs: Rc<Vec<UnboundedSender<FsRequest>>>, client: Rc<autumn_client::ClusterClient>, holder: Rc<autumn_client::lease::LeaseHolder>) -> Rc<Self> {
         Rc::new(Self {
             txs,
             dirs: RefCell::default(),
@@ -127,7 +148,19 @@ impl Delegations {
             local: RefCell::default(),
             commit_asked: RefCell::default(),
             recalled_new: RefCell::default(),
+            lost_files: RefCell::default(),
+            fsync_failed: RefCell::default(),
+            kernel: RefCell::default(),
+            client,
+            holder,
+            flushing: RefCell::default(),
         })
+    }
+
+    /// The mount's kernel cache invalidators (none in tests that drive the
+    /// shards without a kernel).
+    pub fn set_kernel(&self, inode: autumn_fs::lease_tasks::InodeInvalidator, entry: crate::inval::EntryInvalidator) {
+        *self.kernel.borrow_mut() = Some((inode, entry));
     }
 
     pub(crate) fn shards(&self) -> u64 {
@@ -334,6 +367,15 @@ impl Delegations {
     /// (lost; the kernel's later requests for them go the stored way and
     /// find nothing). Whether it was asked for or held.
     pub(crate) fn drop_dir(&self, dir: u64) -> bool {
+        // Names whose value moved (one made and removed again lost nothing).
+        let lost_names: Vec<Vec<u8>> = match self.dirs.borrow().get(&dir) {
+            Some(Dir::Held(h)) => h.before.iter().filter(|(n, b)| h.names.get(*n) != b.as_ref()).map(|(n, _)| n.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let lost_files: Vec<u64> = self.local.borrow().iter().filter(|(_, f)| f.dir == dir).map(|(ino, _)| *ino).collect();
+        if !lost_names.is_empty() || !lost_files.is_empty() {
+            self.lost(dir, lost_names, &lost_files);
+        }
         let was = self.dirs.borrow_mut().remove(&dir).is_some();
         self.commit_asked.borrow_mut().remove(&dir);
         let mut local = self.local.borrow_mut();
@@ -350,6 +392,41 @@ impl Delegations {
             tracing::warn!(dir, files = before - local.len(), "files of a directory no longer delegated were never written");
         }
         was
+    }
+
+    /// Changes of `dir` answered here and never written (the delegation
+    /// taken away, a batch refused), seen as a writeback error is on Linux:
+    /// the new files' fds answer EIO, the directory's next fsync answers
+    /// EIO once, and the kernel's entries of the names and the directory's
+    /// attributes are dropped, so a name made here goes and one removed or
+    /// replaced here comes back.
+    fn lost(&self, dir: u64, names: Vec<Vec<u8>>, files: &[u64]) {
+        tracing::error!(dir, names = names.len(), files = files.len(), "a delegated directory's changes were lost with its delegation");
+        LOST_TOTAL.fetch_add(names.len() as u64, Relaxed);
+        self.lost_files.borrow_mut().extend(files.iter().copied());
+        self.fsync_failed.borrow_mut().insert(dir);
+        if let Some((inode, entry)) = self.kernel.borrow().as_ref() {
+            for name in names {
+                // SAFETY: names are stored as the OS-encoded bytes they were made from.
+                entry(dir, unsafe { OsString::from_encoded_bytes_unchecked(name) });
+            }
+            inode(dir);
+            // Their pages and attributes too, or a read or a stat is
+            // answered from the kernel's cache.
+            for ino in files {
+                inode(*ino);
+            }
+        }
+    }
+
+    /// Names a batch took and failed to write, waiting again (with their
+    /// values before), so the loss that follows reports them.
+    pub(crate) fn restore_batch(&self, dir: u64, names: &[(Vec<u8>, Option<DirentValue>, Option<DirentValue>)]) {
+        if let Some(Dir::Held(h)) = self.dirs.borrow_mut().get_mut(&dir) {
+            for (name, before, _) in names {
+                h.before.entry(name.clone()).or_insert(*before);
+            }
+        }
     }
 
     /// Held, checked against its slot first.
@@ -476,6 +553,33 @@ impl Delegations {
         inside.iter().copied().find(|p| local.contains_key(p))
     }
 
+    /// While `dir` is held after a recall: "flushing" heartbeats, which hold
+    /// the partition's deposition off (up to its cap) so a batch that takes
+    /// longer than the grace is written and not refused. A dead or stuck
+    /// holder sends none and is deposed after the grace.
+    fn flush_heartbeats(self: &Rc<Self>, dir: u64) {
+        if !self.held(dir) || !self.flushing.borrow_mut().insert(dir) {
+            return;
+        }
+        let deleg = self.clone();
+        compio::runtime::spawn(async move {
+            let name = ino_lease::name(dir);
+            for _ in 0..FLUSHING_ROUNDS {
+                if !deleg.held(dir) {
+                    break;
+                }
+                for r in deleg.client.lease_heartbeat_flushing(&deleg.holder, std::slice::from_ref(&name), &[true]).await {
+                    if let Err(e) = r {
+                        tracing::debug!(dir, error = %e, "flushing heartbeat");
+                    }
+                }
+                compio::time::sleep(FLUSHING_EVERY).await;
+            }
+            deleg.flushing.borrow_mut().remove(&dir);
+        })
+        .detach();
+    }
+
     /// A directory made here was written and delegated to this mount
     /// (`local.rs`, its slot already in `held_leases`): empty.
     pub(crate) fn born(self: &Rc<Self>, dir: u64) {
@@ -523,8 +627,9 @@ impl Delegations {
 
     /// A lease event named `ino` (a recall, a revocation, the lease found
     /// lost): a directory delegated here is given up on its shard.
-    pub fn lease_event(&self, ino: u64) {
+    pub fn lease_event(self: &Rc<Self>, ino: u64) {
         if self.dirs.borrow().contains_key(&ino) {
+            self.flush_heartbeats(ino);
             crate::shard::forward(self.shard_of(ino), FsRequest::Undelegate { dir: ino, recalled: true });
         } else if self.local.borrow().get(&ino).is_some_and(|f| f.meta.mode & autumn_fs::meta::S_IFMT == autumn_fs::meta::S_IFDIR) {
             // A directory made here whose delegation was granted and its

@@ -1536,7 +1536,13 @@ or at an fsync of the file or the directory. Another client changing the
 directory recalls it (the batch is written first). Like write-behind, a
 created file not yet written is lost if the daemon or its host dies; a batch
 refused (the delegation taken away) loses its changes and the daemon logs
-`a delegated directory's batch failed`. Measured on one host (600 x 260 KB,
+`a delegated directory's batch failed`, then `a delegated directory's
+changes were lost with its delegation` with the counts. The application sees
+it as a writeback error: open fds of the files made there answer EIO, and the
+directory's next `fsync` answers EIO once (a client that settles the record
+later may still have completed them). A recalled holder still writing says so
+in its heartbeat, so a slow batch is not deposed until 20 s after the recall.
+Measured on one host (600 x 260 KB,
 loopback TCP, 3 ENs): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
 3086-3298, 8 writers in a directory each ~580 -> 706-806; a tree of 20
 directories x 31 small files: `cp -a` ~970 -> 1700-2160, `rm -r` ~1250 ->

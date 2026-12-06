@@ -45,6 +45,16 @@ use crate::dispatch::InodeInvalidator;
 /// One notify's outcome, reported back to the dispatch runtime.
 pub type InvalResult = (u64, io::Result<()>);
 
+/// What the thread is asked to drop: an inode (attributes and pages), or a
+/// name's entry under a directory (`notify_inval_entry`).
+pub enum Inval {
+    Inode(u64),
+    Entry(u64, std::ffi::OsString),
+}
+
+/// Drops a kernel entry `(parent, name)`, queued like an inode.
+pub type EntryInvalidator = Rc<dyn Fn(u64, std::ffi::OsString)>;
+
 /// Shuts the invalidation thread for process exit. The thread holds the lock
 /// across each notify, so taking it waits out the one in flight.
 #[derive(Clone)]
@@ -65,24 +75,46 @@ impl InvalGate {
 ///
 /// The thread ends when every sender is gone, the outcome stream is dropped or
 /// the gate is closed. Nobody joins it.
-pub fn spawn<F>(
-    mut notify: F,
-) -> io::Result<(mpsc::Sender<u64>, UnboundedReceiver<InvalResult>, InvalGate)>
+pub fn spawn<F>(notify: F) -> io::Result<(mpsc::Sender<Inval>, UnboundedReceiver<InvalResult>, InvalGate)>
 where
     F: FnMut(u64) -> io::Result<()> + Send + 'static,
 {
-    let (ino_tx, ino_rx) = mpsc::channel::<u64>();
+    spawn_with_entries(notify, |_, _| Ok(()))
+}
+
+/// `spawn`, entries too (`notify_entry`, the mount's `inval_entry`); an
+/// entry's outcome is only logged.
+pub fn spawn_with_entries<F, G>(
+    mut notify: F,
+    mut notify_entry: G,
+) -> io::Result<(mpsc::Sender<Inval>, UnboundedReceiver<InvalResult>, InvalGate)>
+where
+    F: FnMut(u64) -> io::Result<()> + Send + 'static,
+    G: FnMut(u64, &std::ffi::OsStr) -> io::Result<()> + Send + 'static,
+{
+    let (ino_tx, ino_rx) = mpsc::channel::<Inval>();
     let (result_tx, result_rx) = unbounded::<InvalResult>();
     let gate = InvalGate(Arc::new(Mutex::new(false)));
     let closed = gate.0.clone();
     std::thread::Builder::new()
         .name("autumn-fuse-inval".to_string())
         .spawn(move || {
-            for ino in ino_rx {
+            for msg in ino_rx {
                 let closed = closed.lock().unwrap_or_else(PoisonError::into_inner);
                 if *closed {
                     break;
                 }
+                let ino = match msg {
+                    Inval::Inode(ino) => ino,
+                    Inval::Entry(parent, name) => {
+                        // fuser answers a name or inode the kernel does not
+                        // hold (ENOENT) Ok.
+                        if let Err(e) = notify_entry(parent, &name) {
+                            tracing::warn!(parent, name = ?name, error = %e, "notify_inval_entry failed");
+                        }
+                        continue;
+                    }
+                };
                 let result = notify(ino);
                 drop(closed);
                 if result_tx.unbounded_send((ino, result)).is_err() {
@@ -95,10 +127,19 @@ where
 
 /// The `InodeInvalidator` the lease tasks and the Open arm call: queue the ino
 /// and return.
-pub fn invalidator(ino_tx: mpsc::Sender<u64>) -> InodeInvalidator {
+pub fn invalidator(ino_tx: mpsc::Sender<Inval>) -> InodeInvalidator {
     Rc::new(move |ino: u64| {
-        if ino_tx.send(ino).is_err() {
+        if ino_tx.send(Inval::Inode(ino)).is_err() {
             tracing::warn!(ino, "invalidation thread is gone; kernel cache not dropped");
+        }
+    })
+}
+
+/// The `EntryInvalidator` the delegated directories call (`deleg.rs`).
+pub fn entry_invalidator(tx: mpsc::Sender<Inval>) -> EntryInvalidator {
+    Rc::new(move |parent: u64, name: std::ffi::OsString| {
+        if tx.send(Inval::Entry(parent, name)).is_err() {
+            tracing::warn!(parent, "invalidation thread is gone; kernel entry not dropped");
         }
     })
 }

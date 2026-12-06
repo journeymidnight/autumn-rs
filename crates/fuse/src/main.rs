@@ -135,11 +135,14 @@ fn main() -> Result<()> {
     tracing::info!(mountpoint = %mountpoint.display(), "mounting filesystem");
     let mut session = fuser::Session::new(fs, &mountpoint, &options)?;
     let notifier = session.notifier();
+    let entry_notifier = notifier.clone();
     // Never on the compio thread: the notify blocks on pages whose reads
     // only that thread can answer (see `inval.rs`).
-    let (inval_tx, inval_results, inval_gate) =
-        autumn_fuse::inval::spawn(move |ino| notifier.inval_inode(ino, 0, 0))
-            .context("spawn invalidation thread")?;
+    let (inval_tx, inval_results, inval_gate) = autumn_fuse::inval::spawn_with_entries(
+        move |ino| notifier.inval_inode(ino, 0, 0),
+        move |parent, name| entry_notifier.inval_entry(parent, name),
+    )
+    .context("spawn invalidation thread")?;
     // Never sent on: the sender drops when the compio thread ends, however it ends.
     let (compio_done_tx, compio_done_rx) = std::sync::mpsc::channel::<()>();
 
@@ -249,7 +252,9 @@ fn main() -> Result<()> {
                 // via our dispatcher on the next read. Its outcomes land in
                 // `state.notify_inval_failed` (fail-closed): a
                 // failed ino is reloaded and re-notified on its next Open.
+                let entry_kernel = autumn_fuse::inval::entry_invalidator(inval_tx.clone());
                 let kernel = autumn_fuse::inval::invalidator(inval_tx);
+                let deleg_kernel = kernel.clone();
                 // Every lease event also reaches the delegated directories
                 // (a recall, a revocation, a lease found lost): the shards,
                 // made below, fill the slot.
@@ -287,6 +292,8 @@ fn main() -> Result<()> {
                     read_pool,
                     sync_interval,
                 );
+                // A delegation lost with changes drops what the kernel was told.
+                shards.delegations().set_kernel(deleg_kernel, entry_kernel);
                 if delegations.set(shards.delegations()).is_err() {
                     tracing::warn!("delegations already set");
                 }
