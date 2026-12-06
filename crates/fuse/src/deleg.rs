@@ -530,6 +530,25 @@ impl Delegations {
         self.held(dir).then(|| ino_shard(dir, n))
     }
 
+    /// The held directory a request is answered for here: a name of it, its
+    /// listing or fsync, a file or directory made in it (or a request inside
+    /// one made there).
+    pub(crate) fn governing_held(&self, req: &FsRequest) -> Option<u64> {
+        use FsRequest::*;
+        let dir = match req {
+            Readdir { ino, .. } | FsyncDir { ino, .. } => Some(*ino),
+            _ => name_parent(req),
+        };
+        if let Some(dir) = dir.filter(|d| self.held(*d)) {
+            return Some(dir);
+        }
+        // In the order `served_on` takes them, so the wait is on the shard
+        // the request is served on.
+        let local = self.local.borrow();
+        let made = self.local_parent_in(req, &local).or_else(|| crate::local::file_ino(req))?;
+        local.get(&made).map(|f| f.dir).filter(|d| self.held(*d))
+    }
+
     /// The directory made here and not written yet that `req` works inside.
     pub(crate) fn local_parent(&self, req: &FsRequest) -> Option<u64> {
         let local = self.local.borrow();
@@ -772,6 +791,7 @@ async fn take(state: &mut FsState, dir: u64) -> Result<Option<BTreeMap<Vec<u8>, 
 async fn ask(state: &mut FsState, dir: u64) -> Result<bool> {
     let want = Want { with_value: true, pending_suffix: vec![key::INTENT_SUFFIX], ..Want::new(ino_lease::name(dir), MODE_DIR_DELEG) };
     for settled in [false, true] {
+        let asked = Instant::now();
         let answer = state.client.lease_acquire_waiting(&state.client_id, std::slice::from_ref(&want), Duration::ZERO).await.pop().expect("one answer");
         match answer.map_err(|e| anyhow!("delegation of {dir}: {e}"))? {
             Grant::Granted { version, .. } => {
@@ -781,6 +801,7 @@ async fn ask(state: &mut FsState, dir: u64) -> Result<bool> {
                     dir,
                     FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_DELEG, lease_epoch: version, revoked: false },
                 );
+                state.note_seen(dir, asked);
                 return Ok(true);
             }
             Grant::SettleFirst(_) if !settled => dir_lease::settle(state, dir).await?,

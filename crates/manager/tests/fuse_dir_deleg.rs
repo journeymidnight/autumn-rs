@@ -1208,3 +1208,90 @@ fn a_loss_reported_by_an_fsync_is_reported_once() {
         send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await.expect("the loss reported twice");
     });
 }
+
+// ── A delegated directory whose partition does not answer ──
+
+/// Waits up to `secs` for a reply on `rx`.
+async fn reply_within<T>(rx: &std::sync::mpsc::Receiver<T>, secs: f64) -> Option<T> {
+    let until = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        if let Ok(v) = rx.try_recv() {
+            return Some(v);
+        }
+        if Instant::now() > until {
+            return None;
+        }
+        compio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A delegated directory whose heartbeats go unanswered past the grace is
+/// not answered from memory (another client may have it now): a lookup
+/// waits, and is answered once a heartbeat shows the delegation held.
+#[test]
+fn requests_wait_while_the_partition_does_not_answer_heartbeats() {
+    use autumn_fs::lease_tasks::HEARTBEAT_TEST_FAIL;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(274).await;
+        autumn_fs::params().lease_heartbeat_secs.set(1);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let a = lookup(&m, d, "a").await.expect("a");
+        HEARTBEAT_TEST_FAIL.store(d, Relaxed);
+        // Past a heartbeat period and the grace.
+        compio::time::sleep(Duration::from_secs(7)).await;
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Lookup { parent: d, name: "a".into(), reply });
+        assert!(reply_within(&rx, 1.5).await.is_none(), "answered from a set whose delegation is not shown held");
+        HEARTBEAT_TEST_FAIL.store(0, Relaxed);
+        let (_, ino) = reply_within(&rx, 5.0).await.expect("no answer once a heartbeat got through").expect("lookup");
+        assert_eq!(ino, a);
+        assert!(m.shards.delegations().held(d), "still the holder: the delegation goes on");
+    });
+}
+
+/// Past the reply timeout with no heartbeat answered, the delegation is
+/// given up and the request goes the stored way.
+#[test]
+fn a_delegation_not_shown_held_within_the_reply_timeout_is_given_up() {
+    use autumn_fs::lease_tasks::HEARTBEAT_TEST_FAIL;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(275).await;
+        autumn_fs::params().lease_heartbeat_secs.set(1);
+        autumn_fuse::params().reply_timeout_secs.set(3);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let a = lookup(&m, d, "a").await.expect("a");
+        HEARTBEAT_TEST_FAIL.store(d, Relaxed);
+        compio::time::sleep(Duration::from_secs(7)).await;
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Lookup { parent: d, name: "a".into(), reply });
+        let (_, ino) = reply_within(&rx, 8.0).await.expect("not answered after the give-up").expect("lookup");
+        assert_eq!(ino, a);
+        assert!(!m.shards.delegations().held(d), "the delegation was kept");
+        HEARTBEAT_TEST_FAIL.store(0, Relaxed);
+    });
+}
+
+/// A slow session heartbeat (another partition slow or unreachable) does
+/// not hold a delegated directory up: its own partition is asked alone,
+/// and the request is answered at once.
+#[test]
+fn a_slow_heartbeat_elsewhere_does_not_hold_a_delegation_up() {
+    use autumn_fs::lease_tasks::HEARTBEAT_TEST_SLOW_MS;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(276).await;
+        autumn_fs::params().lease_heartbeat_secs.set(1);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        let a = lookup(&m, d, "a").await.expect("a");
+        HEARTBEAT_TEST_SLOW_MS.store(20_000, Relaxed);
+        compio::time::sleep(Duration::from_secs(7)).await;
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Lookup { parent: d, name: "a".into(), reply });
+        let (_, ino) = reply_within(&rx, 3.0).await.expect("held up by the session's slow heartbeat").expect("lookup");
+        assert_eq!(ino, a);
+        assert!(m.shards.delegations().held(d));
+        HEARTBEAT_TEST_SLOW_MS.store(0, Relaxed);
+    });
+}

@@ -136,6 +136,10 @@ pub struct FsState {
     /// When each directory's DIR_MUTATE in `held_leases` was granted (after
     /// the answer came back).
     pub dir_granted: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
+    /// When each held lease was last shown held (a heartbeat answered held;
+    /// a delegated directory's grant and batches note it too). Shared by a
+    /// mount's shards.
+    pub lease_seen: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     /// The S3 session shown held: when the last write admitted under its
     /// lease was sent (`publish::name_lease`).
     pub lease_confirmed: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
@@ -314,6 +318,15 @@ impl DirAttrs {
     }
 }
 
+/// `FsState::note_seen` on the shared table itself (the lease tasks).
+pub fn note_seen(seen: &RefCell<HashMap<u64, std::time::Instant>>, ino: u64, at: std::time::Instant) {
+    let mut seen = seen.borrow_mut();
+    let e = seen.entry(ino).or_insert(at);
+    if *e < at {
+        *e = at;
+    }
+}
+
 /// The shard of `shards` that owns inode `ino` (`FsState::shard`).
 pub fn ino_shard(ino: u64, shards: u64) -> u64 {
     ino % shards.max(1)
@@ -408,6 +421,7 @@ impl FsState {
             dir_leases: Rc::new(RefCell::new(HashMap::new())),
             dir_pins: Rc::new(RefCell::new(HashMap::new())),
             dir_granted: Rc::new(RefCell::new(HashMap::new())),
+            lease_seen: Rc::new(RefCell::new(HashMap::new())),
             lease_confirmed: Rc::new(RefCell::new(HashMap::new())),
             notify_inval_failed: Rc::new(RefCell::new(HashSet::new())),
             kernel_invalidator: RefCell::new(None),
@@ -440,6 +454,7 @@ impl FsState {
             dir_leases: self.dir_leases.clone(),
             dir_pins: self.dir_pins.clone(),
             dir_granted: self.dir_granted.clone(),
+            lease_seen: self.lease_seen.clone(),
             lease_confirmed: self.lease_confirmed.clone(),
             notify_inval_failed: self.notify_inval_failed.clone(),
             kernel_invalidator: RefCell::new(self.kernel_invalidator.borrow().clone()),
@@ -515,6 +530,12 @@ impl FsState {
             .put(k, v, WriteOptions::default())
             .await
             .map_err(|e| anyhow!("KV put: {e}"))
+    }
+
+    /// `ino`'s lease shown held as of `at` (an earlier note never replaces a
+    /// later one).
+    pub fn note_seen(&self, ino: u64, at: std::time::Instant) {
+        note_seen(&self.lease_seen, ino, at);
     }
 
     /// `n` fds of `ino` opened on this mount.

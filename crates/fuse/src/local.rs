@@ -57,6 +57,10 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
         }
         _ => req,
     };
+    // On the directory's own shard, so a wait holds up that shard alone.
+    if let Some(dir) = peers.deleg.governing_held(&req) {
+        until_shown_held(state, &peers.deleg, dir).await;
+    }
     let req = Box::pin(local_here(state, req, peers)).await?;
     // Served on another shard now (a directory delegated or written since
     // this request was routed here).
@@ -192,6 +196,66 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
         },
     }
 }
+
+/// The partition holding a delegated directory took a lease's grace past
+/// its last heartbeat (`--lease-heartbeat-secs`) to answer: it may have
+/// deposed this holder (a recall this mount never heard), so nothing is
+/// answered from the set until a heartbeat shows the delegation held again.
+/// Requests for the directory wait here, on its shard; past
+/// `--reply-timeout-secs` (the kernel has answered them EIO already) the
+/// delegation is given up and its changes reported lost.
+async fn until_shown_held(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
+    let stale_after = Duration::from_secs(autumn_fs::params().lease_heartbeat_secs.get()) + REVOKE_GRACE;
+    let fresh = |state: &FsState| state.lease_seen.borrow().get(&dir).is_some_and(|t| t.elapsed() < stale_after);
+    if fresh(state) {
+        return;
+    }
+    // From when it went stale, not from this request: the requests behind
+    // it (other stale directories of the shard too) were answered EIO by
+    // the kernel by then.
+    let reply_timeout = Duration::from_secs(crate::params().reply_timeout_secs.get());
+    let until = state.lease_seen.borrow().get(&dir).map_or(Instant::now() + reply_timeout, |t| *t + stale_after + reply_timeout);
+    let mut warned = false;
+    // The slot is checked each round: a lost poll or a heartbeat answered
+    // not held drops it meanwhile.
+    while d.holds(state, dir) && !fresh(state) {
+        // Asked of the directory's own partition alone: the session's
+        // heartbeat waits for every partition, and one slow or unreachable
+        // elsewhere must not hold this delegation up.
+        let epoch = state.held_leases.borrow().get(&dir).map(|l| l.lease_epoch);
+        let sent = Instant::now();
+        let answer = compio::time::timeout(PROBE_TIMEOUT, autumn_fs::lease_tasks::heartbeat_one(&state.client, &state.client_id, dir)).await;
+        match answer {
+            Ok(Ok((true, version))) if Some(version) == epoch => {
+                state.note_seen(dir, sent);
+                return;
+            }
+            // Not this grant any more.
+            Ok(Ok(_)) => {
+                tracing::warn!(dir, "a delegated directory's delegation is not held at its partition; given up");
+                d.unsure(dir);
+                return;
+            }
+            _ => {}
+        }
+        if Instant::now() >= until {
+            tracing::error!(dir, "a delegated directory's partition did not answer within the reply timeout; the delegation is given up");
+            d.unsure(dir);
+            return;
+        }
+        if !warned {
+            tracing::warn!(dir, "a delegated directory's partition is not answering heartbeats; its requests wait");
+            warned = true;
+        }
+        compio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// One heartbeat of a delegated directory whose session heartbeat is late.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The partitions' default grace before a recalled holder is deposed.
+const REVOKE_GRACE: Duration = Duration::from_secs(5);
 
 /// A request naming what a lost delegation took (`Delegations::lost`): a
 /// file made here and never written answers EIO until the kernel forgets
@@ -609,6 +673,7 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
     // A new directory is delegated to this mount from its batch, asked for
     // before its name is written: no one else can have changed it then, so
     // it starts with an empty set.
+    let dirs_asked = Instant::now();
     let dir_grants: std::collections::HashMap<u64, Result<ino_lease::AcquireResult>> = match new_dirs.is_empty() {
         true => Default::default(),
         false => {
@@ -648,6 +713,8 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
         return Err(anyhow!("EIO: batch of directory {dir}: {e:#}"));
     }
     if !b.names.is_empty() || !b.files.is_empty() {
+        // Written under the delegation: the partition still holds it.
+        state.note_seen(dir, t);
         tracing::debug!(dir, files = b.files.len(), names = b.names.len(), took = ?t.elapsed(), "delegated batch written");
         BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -665,6 +732,7 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
                 Some(Ok(ino_lease::AcquireResult::Granted(info))) if !recalled => {
                     let slot = FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_DELEG, lease_epoch: info.version, revoked: false };
                     state.held_leases.borrow_mut().insert(f.ino, slot);
+                    state.note_seen(f.ino, dirs_asked);
                     d.born(f.ino);
                 }
                 // Another client wants it already: given back.

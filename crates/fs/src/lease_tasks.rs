@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use autumn_rpc::lease_rpc::{EVENT_LEASE_REVOKED, EVENT_META_CHANGED, MODE_WRITE};
+use autumn_rpc::lease_rpc::{EVENT_LEASE_REVOKED, EVENT_META_CHANGED, MODE_DIR_DELEG, MODE_WRITE};
 
 use crate::state::{FsState, FuseLease};
 
@@ -168,8 +168,31 @@ struct Tasks {
     dir_leases: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     dir_pins: Rc<RefCell<HashMap<u64, u32>>>,
     granted: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
+    seen: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     stale: Rc<RefCell<HashSet<u64>>>,
     invalidator: Option<InodeInvalidator>,
+}
+
+/// Test only: heartbeats of this ino fail (0: none), as if its partition
+/// could not be reached.
+#[doc(hidden)]
+pub static HEARTBEAT_TEST_FAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Test only: the session's heartbeat takes this long more (ms), as if one
+/// of its partitions were slow.
+#[doc(hidden)]
+pub static HEARTBEAT_TEST_SLOW_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn failed_by_test(ino: u64) -> bool {
+    HEARTBEAT_TEST_FAIL.load(std::sync::atomic::Ordering::Relaxed) == ino
+}
+
+/// One lease's heartbeat alone, to its own partition (the session's
+/// heartbeat waits for every partition it holds leases in): (held, version).
+pub async fn heartbeat_one(client: &autumn_client::ClusterClient, holder: &crate::ino_lease::LeaseHolder, ino: u64) -> Result<(bool, u64), autumn_client::AutumnError> {
+    if failed_by_test(ino) {
+        return Err(autumn_client::AutumnError::ConnectionError("heartbeat failed by the test".into()));
+    }
+    client.lease_heartbeat(holder, &[crate::ino_lease::name(ino)]).await.pop().expect("one answer")
 }
 
 impl Tasks {
@@ -197,15 +220,41 @@ impl Tasks {
             return;
         }
         let names: Vec<Vec<u8>> = inos.iter().map(|&ino| crate::ino_lease::name(ino)).collect();
+        // Leases this session no longer holds are not shown held any more.
+        self.seen.borrow_mut().retain(|ino, _| self.held.borrow().contains_key(ino));
+        let slow = HEARTBEAT_TEST_SLOW_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if slow > 0 {
+            compio::time::sleep(Duration::from_millis(slow)).await;
+        }
+        // Held as of when it was asked (the answer may come much later).
+        let sent = std::time::Instant::now();
         for (ino, answer) in inos.into_iter().zip(self.client.lease_heartbeat(&self.holder, &names).await) {
+            let answer = match failed_by_test(ino) {
+                true => Err(autumn_client::AutumnError::ConnectionError("heartbeat failed by the test".into())),
+                false => answer,
+            };
             match answer {
                 // A write slot's epoch comes only from its grant: a held
                 // writer's version never moves, and a writer deposed while
                 // also a reader is renewed with the NEW writer's version.
+                // Likewise a delegation's, which is shown held only at the
+                // version it was granted.
+                // Held, but not the delegation this session was granted.
+                Ok((true, version))
+                    if self.held.borrow().get(&ino).is_some_and(|s| s.mode == MODE_DIR_DELEG && s.lease_epoch != version) =>
+                {
+                    lease_not_held(&self.held, &self.stale, self.invalidator.as_ref(), ino)
+                }
                 Ok((true, version)) => {
                     if let Some(slot) = self.held.borrow_mut().get_mut(&ino) {
-                        if slot.mode != MODE_WRITE {
-                            slot.lease_epoch = version;
+                        match slot.mode {
+                            MODE_WRITE | MODE_DIR_DELEG => {
+                                crate::state::note_seen(&self.seen, ino, sent);
+                            }
+                            _ => {
+                                slot.lease_epoch = version;
+                                crate::state::note_seen(&self.seen, ino, sent);
+                            }
                         }
                     }
                 }
@@ -287,6 +336,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
         dir_leases: state.dir_leases.clone(),
         dir_pins: state.dir_pins.clone(),
         granted: state.dir_granted.clone(),
+        seen: state.lease_seen.clone(),
         stale: state.meta_invalidated.clone(),
         invalidator,
     };

@@ -37,7 +37,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `batch.rs` | a delegated directory's batch (fuse `--dir-delegation`): intent record, new files and directories (every data unit, then the inodes), names, lowered counts and the directory's own count for its new subdirectories, all under the delegation's lease |
 | `settle.rs` | settling a directory's intent records (a delegation's batch cut off) under its EXCLUSIVE |
 | `dir_lease.rs` | directory leases: DIR_MUTATE for every name change (cached, renewed, given back idle), EXCLUSIVE to remove a directory, writes under them asked again once when refused |
-| `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction) |
+| `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction); notes when each lease was last answered held, as of when the heartbeat was sent (`FsState::lease_seen`, read by fuse's delegated directories; a DIR_DELEG only at its granted version, and its epoch is never changed by a heartbeat); `heartbeat_one` asks one lease's partition alone |
 | `state.rs` | `FsState` (ClusterClient, inode batch cursor, lease bookkeeping, `direct_read`, `reclaim_later` reclaim handoff) |
 | `convert_v7.rs` | schema 5 → 7, run by `autumn-convert fs-v7` |
 

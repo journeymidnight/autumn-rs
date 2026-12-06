@@ -1542,6 +1542,11 @@ it as a writeback error: open fds of the files made there answer EIO, and the
 directory's next `fsync` answers EIO once (a client that settles the record
 later may still have completed them). A recalled holder still writing says so
 in its heartbeat, so a slow batch is not deposed until 20 s after the recall.
+When the directory's partition stops answering the mount's heartbeats for a
+heartbeat period plus 5 s, the daemon asks that partition alone; while it
+does not answer, requests for the directory wait (the daemon logs `a delegated
+directory's partition is not answering heartbeats`), and after
+`--reply-timeout-secs` the delegation is given up.
 Measured on one host (600 x 260 KB,
 loopback TCP, 3 ENs): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
 3086-3298, 8 writers in a directory each ~580 -> 706-806; a tree of 20
