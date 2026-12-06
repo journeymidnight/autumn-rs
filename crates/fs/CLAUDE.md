@@ -34,7 +34,7 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery |
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
 | `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease` |
-| `batch.rs` | a delegated directory's batch (fuse `--dir-delegation`): intent record, new files (every data unit, then the inodes), names and lowered counts, all under the delegation's lease |
+| `batch.rs` | a delegated directory's batch (fuse `--dir-delegation`): intent record, new files and directories (every data unit, then the inodes), names, lowered counts and the directory's own count for its new subdirectories, all under the delegation's lease |
 | `settle.rs` | settling a directory's intent records (a delegation's batch cut off) under its EXCLUSIVE |
 | `dir_lease.rs` | directory leases: DIR_MUTATE for every name change (cached, renewed, given back idle), EXCLUSIVE to remove a directory, writes under them asked again once when refused |
 | `lease_tasks.rs` | per-session lease background tasks (heartbeat + one invalidation poll per partition + revoked eviction) |
@@ -833,8 +833,9 @@ any of its keys, `schema::IntentRecord` at `key::intent_key(dir, batch)`
 and deletes it after its last: the names it touches with their values before
 and after (net effect), the inodes it creates, and the link counts it moves
 (every existing inode whose number of names it changes; the directory's own
-too when a batch moves its count, which the fuse batch never does) with their
-count and ctime before. A batch's names that write go
+too when a batch moves its count: the fuse batch raises it for the new
+subdirectories it names, after the names, and refuses one that removes a
+subdirectory) with their count and ctime before. A batch's names that write go
 before those that remove, or in one atomic request: the settler takes a
 group with any name at its new value as committed and finishes it.
 A record left behind (the holder crashed or was deposed) is settled before the

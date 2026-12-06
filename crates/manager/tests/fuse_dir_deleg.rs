@@ -157,6 +157,8 @@ async fn delegated_dir(m: &Mount, name: &str) -> u64 {
         create(m, d, f).await;
     }
     until_held(m, d).await;
+    // Its three files stored (made locally once the root is delegated too).
+    written(m, d).await;
     d
 }
 
@@ -263,9 +265,9 @@ fn a_delegation_lost_under_a_write_is_dropped() {
         let m = mount(mgr).await;
         let d = delegated_dir(&m, "d").await;
         ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
-        // A change written the stored way (a create is answered locally and
-        // finds out only when its batch is refused).
-        mkdir(&m, d, "after").await;
+        // A change written the stored way (a create or a mkdir is answered
+        // locally and finds out only when its batch is refused).
+        send(&m, |reply| FsRequest::Symlink { parent: d, name: "after".into(), target: b"t".to_vec(), reply }).await.expect("symlink");
         let mut b = FsState::new(&mgr.to_string()).await.unwrap();
         dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.unwrap();
         assert!(lookup(&m, d, "theirs").await.is_some(), "answered from a set the delegation no longer covers");
@@ -858,10 +860,10 @@ fn a_rename_over_a_subdirectory_waits_for_its_batch_in_flight() {
     });
 }
 
-/// A mkdir in a delegated directory writes the batch first: a name made
-/// there and not written yet is taken.
+/// A change made the stored way in a delegated directory (a symlink)
+/// writes the batch first: a name made there and not written yet is taken.
 #[test]
-fn a_mkdir_sees_the_names_not_written_yet() {
+fn a_stored_change_sees_the_names_not_written_yet() {
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (mgr, _dirs) = boot(264).await;
         autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
@@ -870,7 +872,7 @@ fn a_mkdir_sees_the_names_not_written_yet() {
         let d = delegated_dir(&m, "d").await;
         let x = open_file(&m, d, "x").await;
         close(&m, x).await;
-        let r = send(&m, |reply| FsRequest::Mkdir { parent: d, name: "x".into(), mode: 0o755, reply }).await;
+        let r = send(&m, |reply| FsRequest::Symlink { parent: d, name: "x".into(), target: b"t".to_vec(), reply }).await;
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("EEXIST")), "{:?}", r.map(|a| a.ino));
         assert_eq!(named(&mut probe, d, "x").await, Some(x));
     });
@@ -938,5 +940,151 @@ fn a_write_during_the_batch_lands_after_it() {
         let mut want = vec![b'a'; 100];
         want.extend(vec![b'b'; 100]);
         assert_eq!(first_unit(&mut probe, f).await, want);
+    });
+}
+
+// ── Local MKDIR ──
+
+async fn mkdir_req(m: &Mount, parent: u64, name: &str) -> anyhow::Result<u64> {
+    send(m, |reply| FsRequest::Mkdir { parent, name: name.into(), mode: 0o755, reply }).await.map(|a| a.ino)
+}
+
+/// A mkdir in a delegated directory is answered locally: the new directory
+/// is looked up, stat'ed and listed (empty) before anything is stored; its
+/// batch writes it with the parent's count, and it is delegated from then.
+#[test]
+fn a_mkdir_is_answered_locally_and_written_with_the_batch() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(267).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let nlink_before = stored_inode(&mut probe, d).await.expect("d").nlink;
+        let sub = mkdir_req(&m, d, "sub").await.expect("mkdir");
+        assert_eq!(named(&mut probe, d, "sub").await, None, "stored before its batch");
+        assert_eq!(lookup(&m, d, "sub").await, Some(sub));
+        let attr = send(&m, |reply| FsRequest::GetAttr { ino: sub, reply }).await.expect("getattr");
+        assert_eq!(attr.nlink, 2, "not a new directory's attributes");
+        assert_eq!(listed(&m, sub).await, Vec::<String>::new());
+        assert_eq!(lookup(&m, sub, "x").await, None);
+        written(&m, d).await;
+        assert_eq!(named(&mut probe, d, "sub").await, Some(sub));
+        let sm = stored_inode(&mut probe, sub).await.expect("the new directory's inode");
+        assert_eq!(sm.mode & meta::S_IFMT, meta::S_IFDIR);
+        assert_eq!(stored_inode(&mut probe, d).await.expect("d").nlink, nlink_before + 1, "the parent's count");
+        assert!(p_empty(&mut probe, d).await);
+        assert!(m.shards.delegations().held(sub), "the new directory is not delegated");
+    });
+}
+
+/// The first change inside a directory made here writes the batch naming
+/// it, then goes on: a tree made in one go (`mkdir -p a/b`, a file in b)
+/// ends up stored whole.
+#[test]
+fn the_first_change_in_a_new_directory_writes_its_parent_first() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(268).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let a = mkdir_req(&m, d, "ta").await.expect("mkdir ta");
+        let b = mkdir_req(&m, a, "tb").await.expect("mkdir ta/tb");
+        assert_eq!(named(&mut probe, d, "ta").await, Some(a), "ta's batch not written before the change inside it");
+        let f = open_file(&m, b, "f").await;
+        write(&m, f, 0, b"deep".to_vec()).await;
+        close(&m, f).await;
+        assert_eq!(named(&mut probe, a, "tb").await, Some(b));
+        for dir in [d, a, b] {
+            send(&m, |reply| FsRequest::FsyncDir { ino: dir, reply }).await.expect("fsyncdir");
+        }
+        assert_eq!(named(&mut probe, b, "f").await, Some(f));
+        assert_eq!(first_unit(&mut probe, f).await, b"deep");
+        assert_eq!(stored_inode(&mut probe, a).await.expect("a").nlink, 3);
+    });
+}
+
+/// A batch with a new directory cut off: after its inodes the settler
+/// names it and counts it in the parent; after its record alone neither.
+#[test]
+fn a_batch_with_a_new_directory_cut_off_settles_the_parent_s_count() {
+    use autumn_fs::batch::BATCH_TEST_STOP;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(269).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut b = FsState::new(&mgr.to_string()).await.unwrap();
+        for (stop, kept) in [(2u8, true), (1, false)] {
+            let d = delegated_dir(&m, &format!("d{stop}")).await;
+            let nlink_before = stored_inode(&mut b, d).await.expect("d").nlink;
+            let sub = mkdir_req(&m, d, "sub").await.expect("mkdir");
+            BATCH_TEST_STOP.store(stop, Relaxed);
+            written(&m, d).await;
+            BATCH_TEST_STOP.store(0, Relaxed);
+            dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.expect("the other client's create");
+            assert!(p_empty(&mut b, d).await, "the record was not settled");
+            assert_eq!(named(&mut b, d, "sub").await.is_some(), kept, "stop {stop}");
+            assert_eq!(stored_inode(&mut b, sub).await.is_some(), kept, "stop {stop}: the new directory's inode");
+            assert_eq!(stored_inode(&mut b, d).await.expect("d").nlink, nlink_before + kept as u32, "stop {stop}: the parent's count");
+            autumn_fs::dir_lease::give_back_all(&b).await;
+        }
+    });
+}
+
+/// A mkdir in a directory asked for but not held yet goes to the name's
+/// shard and is made there (not sent back to the directory's shard because
+/// the directory is in the table): answered while another shard holds the
+/// delegation's barrier up.
+#[test]
+fn a_mkdir_while_the_delegation_is_asked_for_is_made_on_the_name_s_shard() {
+    use autumn_fuse::shard::test_stall;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(270).await;
+        let m = mount(mgr).await;
+        let d = mkdir(&m, ROOT_INO, "d").await;
+        // A file on a shard other than d's, to stall.
+        let mut stall = 0;
+        for i in 0..32 {
+            let ino = create(&m, ROOT_INO, &format!("x{i}")).await;
+            if ino % 4 != d % 4 {
+                stall = ino;
+                break;
+            }
+        }
+        assert!(stall != 0);
+        test_stall::STALL_INO.store(stall, Relaxed);
+        let (ra, rx_stalled) = bridge::reply_channel();
+        m.shards.send(FsRequest::GetAttr { ino: stall, reply: ra });
+        // Three changes (names away from the stalled shard): asked for; the
+        // barrier waits on the stalled shard.
+        let names: Vec<String> = (0..64).map(|i| format!("f{i}")).filter(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != stall % 4).take(3).collect();
+        for n in &names {
+            send(&m, |reply| FsRequest::Create { parent: d, name: n.clone().into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create");
+        }
+        assert!(m.shards.delegations().is_on(d) && !m.shards.delegations().held(d), "not asked for");
+        let n = (0..64)
+            .map(|i| format!("s{i}"))
+            .find(|n| {
+                let s = autumn_fuse::shard::name_shard(d, OsStr::new(n), 4);
+                s != d % 4 && s != stall % 4
+            })
+            .unwrap();
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Mkdir { parent: d, name: n.clone().into(), mode: 0o755, reply });
+        let until = Instant::now() + Duration::from_secs(5);
+        let made = loop {
+            if let Ok(r) = rx.try_recv() {
+                break Some(r);
+            }
+            if Instant::now() > until {
+                break None;
+            }
+            compio::time::sleep(Duration::from_millis(10)).await;
+        };
+        test_stall::STALL_INO.store(0, Relaxed);
+        wait(rx_stalled).await.expect("the stalled getattr");
+        let made = made.expect("the mkdir was not answered while the delegation was asked for").expect("mkdir");
+        assert_eq!(made.ino % 4, autumn_fuse::shard::name_shard(d, OsStr::new(&n), 4));
     });
 }

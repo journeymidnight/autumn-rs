@@ -1538,7 +1538,10 @@ created file not yet written is lost if the daemon or its host dies; a batch
 refused (the delegation taken away) loses its changes and the daemon logs
 `a delegated directory's batch failed`. Measured on one host (600 x 260 KB,
 loopback TCP, 3 ENs): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
-3086-3298, 8 writers in a directory each ~580 -> 706-806.
+3086-3298, 8 writers in a directory each ~580 -> 706-806; a tree of 20
+directories x 31 small files: `cp -a` ~970 -> 1700-2160, `rm -r` ~1250 ->
+2900-3000. Directories made in a delegated directory are answered at once
+too; the first change inside a new one waits for its parent's batch.
 
 By hand, with two mounts of one cluster (`A` with `--dir-delegation true`,
 `B` without):

@@ -111,6 +111,9 @@ pub struct Delegations {
     pub(crate) local: RefCell<HashMap<u64, Local>>,
     /// A commit is already asked for, by directory.
     pub(crate) commit_asked: RefCell<std::collections::HashSet<u64>>,
+    /// New directories whose delegation was recalled before they were
+    /// written (`lease_event`).
+    pub(crate) recalled_new: RefCell<std::collections::HashSet<u64>>,
 }
 
 impl Delegations {
@@ -123,6 +126,7 @@ impl Delegations {
             gens: Default::default(),
             local: RefCell::default(),
             commit_asked: RefCell::default(),
+            recalled_new: RefCell::default(),
         })
     }
 
@@ -334,7 +338,14 @@ impl Delegations {
         self.commit_asked.borrow_mut().remove(&dir);
         let mut local = self.local.borrow_mut();
         let before = local.len();
-        local.retain(|_, f| f.dir != dir);
+        let mut recalled = self.recalled_new.borrow_mut();
+        local.retain(|ino, f| {
+            let keep = f.dir != dir;
+            if !keep {
+                recalled.remove(ino);
+            }
+            keep
+        });
         if local.len() < before {
             tracing::warn!(dir, files = before - local.len(), "files of a directory no longer delegated were never written");
         }
@@ -404,16 +415,75 @@ impl Delegations {
     /// Sends a request from the kernel to its shard.
     pub fn deliver(&self, req: FsRequest) {
         let n = self.txs.len() as u64;
-        // A file not written yet is served on its directory's shard.
-        let local_dir = match self.local.borrow().is_empty() {
-            true => None,
-            false => crate::local::file_ino(&req).and_then(|ino| self.local.borrow().get(&ino).map(|f| f.dir)),
-        };
-        let k = match local_dir.or_else(|| self.route(&req)) {
-            Some(dir) => ino_shard(dir, n),
-            None => crate::shard::route(&req, n).expect("a routed request"),
+        let k = match self.served_on(&req) {
+            Some(k) => k,
+            None => match self.route(&req) {
+                Some(dir) => ino_shard(dir, n),
+                None => crate::shard::route(&req, n).expect("a routed request"),
+            },
         };
         crate::shard::forward(&self.txs[k as usize], req);
+    }
+
+    /// The shard that serves a request about a delegated directory or about
+    /// something not written yet: a file or directory made here is served on
+    /// its directory's shard (so is a request inside a directory made here),
+    /// a name of a held directory on that directory's. `None`: routed by
+    /// `route` (a directory asked for) or as without delegation.
+    pub fn served_on(&self, req: &FsRequest) -> Option<u64> {
+        if self.dirs.borrow().is_empty() && self.local.borrow().is_empty() {
+            return None;
+        }
+        let n = self.txs.len() as u64;
+        let local = self.local.borrow();
+        let made_in = |ino: u64| local.get(&ino).map(|f| ino_shard(f.dir, n));
+        // Inside a directory made here before a file made here: a link of a
+        // new file into a new directory writes the directory's parent's
+        // batch first, on that parent's shard, and comes back for its own.
+        if let Some(at) = self.local_parent_in(req, &local).and_then(made_in) {
+            return Some(at);
+        }
+        if let Some(at) = crate::local::file_ino(req).and_then(made_in) {
+            return Some(at);
+        }
+        // A directory asked for is routed by `route` (its changes logged
+        // in order, the shards' earlier requests waited for); a mkdir it
+        // sends on to the name's shard must stay there.
+        let dir = name_parent(req)?;
+        self.held(dir).then(|| ino_shard(dir, n))
+    }
+
+    /// The directory made here and not written yet that `req` works inside.
+    pub(crate) fn local_parent(&self, req: &FsRequest) -> Option<u64> {
+        let local = self.local.borrow();
+        self.local_parent_in(req, &local)
+    }
+
+    fn local_parent_in(&self, req: &FsRequest, local: &HashMap<u64, Local>) -> Option<u64> {
+        if local.is_empty() {
+            return None;
+        }
+        use FsRequest::*;
+        let inside: &[u64] = match req {
+            Rename { old_parent, new_parent, .. } => &[*old_parent, *new_parent],
+            Readdir { ino, .. } | FsyncDir { ino, .. } => std::slice::from_ref(ino),
+            Link { parent, .. } => std::slice::from_ref(parent),
+            _ => match name_parent(req) {
+                Some(_) => return name_parent(req).filter(|p| local.contains_key(p)),
+                None => return None,
+            },
+        };
+        inside.iter().copied().find(|p| local.contains_key(p))
+    }
+
+    /// A directory made here was written and delegated to this mount
+    /// (`local.rs`, its slot already in `held_leases`): empty.
+    pub(crate) fn born(self: &Rc<Self>, dir: u64) {
+        let gen = self.gens.get() + 1;
+        self.gens.set(gen);
+        let held = Held { names: BTreeMap::new(), used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0, writing: false };
+        self.dirs.borrow_mut().insert(dir, Dir::Held(held));
+        idle_ticker(dir, gen, self.clone());
     }
 
     /// Held directories whose shard is `me`.
@@ -456,6 +526,10 @@ impl Delegations {
     pub fn lease_event(&self, ino: u64) {
         if self.dirs.borrow().contains_key(&ino) {
             crate::shard::forward(self.shard_of(ino), FsRequest::Undelegate { dir: ino, recalled: true });
+        } else if self.local.borrow().get(&ino).is_some_and(|f| f.meta.mode & autumn_fs::meta::S_IFMT == autumn_fs::meta::S_IFDIR) {
+            // A directory made here whose delegation was granted and its
+            // batch is still being written: given back instead of taken.
+            self.recalled_new.borrow_mut().insert(ino);
         }
     }
 
@@ -482,6 +556,19 @@ impl Delegations {
         if b.len() > 4096 {
             b.retain(|_, (until, _)| now < *until);
         }
+    }
+}
+
+/// The directory a name request from the kernel names a child of (a move
+/// across directories has none).
+fn name_parent(req: &FsRequest) -> Option<u64> {
+    use FsRequest::*;
+    match req {
+        Lookup { parent, .. } | Create { parent, .. } | Mkdir { parent, .. } | Symlink { parent, .. } | Unlink { parent, .. } | Rmdir { parent, .. } => {
+            Some(*parent)
+        }
+        Rename { old_parent, new_parent, .. } if old_parent == new_parent => Some(*new_parent),
+        _ => None,
     }
 }
 
@@ -632,7 +719,7 @@ pub(crate) async fn give_back(state: &mut FsState, dir: u64) {
 /// `FsRequest::Undelegate`: stop answering for `dir` and give it back (a
 /// set already dropped, `unsure`, still gives back its slot). `recalled`
 /// backs off: another client wants it, it was lost, or a move touched it.
-pub async fn undelegate(state: &mut FsState, dir: u64, recalled: bool, deleg: &Delegations) {
+pub async fn undelegate(state: &mut FsState, dir: u64, recalled: bool, deleg: &Rc<Delegations>) {
     // What waits is written first (a recall gives the holder time for it),
     // on the directory's shard only: a give-up on another shard (a removal or
     // a move of it) comes after `held_back` wrote it.
@@ -653,7 +740,7 @@ pub async fn undelegate(state: &mut FsState, dir: u64, recalled: bool, deleg: &D
 
 /// `FsRequest::DelegIdle`: given back once unused for `IDLE`; its backoff
 /// starts over.
-pub async fn idle(state: &mut FsState, dir: u64, deleg: &Delegations) {
+pub async fn idle(state: &mut FsState, dir: u64, deleg: &Rc<Delegations>) {
     let unused = matches!(deleg.dirs.borrow().get(&dir), Some(Dir::Held(h)) if h.used.elapsed() >= IDLE);
     if unused {
         undelegate(state, dir, false, deleg).await;

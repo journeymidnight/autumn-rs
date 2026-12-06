@@ -1,16 +1,18 @@
-//! Local name changes in a delegated directory (`deleg.rs`): CREATE, UNLINK
-//! and a rename within the directory are answered at once; a file made
-//! there lives here (attributes and data) until its batch is written
-//! (`autumn_fs::batch`), `--deleg-batch-delay-ms` after the first change or
-//! once 64 files or 64 MiB wait, and before anything that needs the
-//! directory as stored: a name change this layer does not make (mkdir,
-//! symlink, rmdir, link, a move across directories or of directories),
+//! Local name changes in a delegated directory (`deleg.rs`): CREATE, MKDIR,
+//! UNLINK and a rename within the directory are answered at once; a file or
+//! directory made there lives here (attributes and data) until its batch is
+//! written (`autumn_fs::batch`), `--deleg-batch-delay-ms` after the first
+//! change or once 64 files or 64 MiB wait, and before anything that needs
+//! the directory as stored: a name change this layer does not make
+//! (symlink, rmdir, link, a move across directories or of directories), a
+//! change inside a directory made here,
 //! fsync of a new file or of the directory, the delegation given back,
 //! shutdown. A batch is written only on its directory's shard; a request
 //! on another shard that needs it is held back until it is written
 //! (`Delegations::held_back`). A file still open when its batch is written
 //! goes on as any other file, under the lease asked for beside the batch.
 
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
@@ -45,7 +47,25 @@ fn writes(flags: i32) -> bool {
 /// routed here while not written yet, run after the file's batch, goes on
 /// to the file's own shard.
 pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option<FsRequest> {
+    // Queued here before what it names moved on (a directory made here and
+    // written since, so delegated on its own shard).
+    let req = match peers.deleg.served_on(&req) {
+        Some(at) if at != peers.me => {
+            crate::shard::forward(&peers.txs[at as usize], req);
+            return None;
+        }
+        _ => req,
+    };
     let req = Box::pin(local_here(state, req, peers)).await?;
+    // Served on another shard now (a directory delegated or written since
+    // this request was routed here).
+    if let Some(at) = peers.deleg.served_on(&req) {
+        if at == peers.me {
+            return Some(req);
+        }
+        crate::shard::forward(&peers.txs[at as usize], req);
+        return None;
+    }
     match file_ino(&req) {
         Some(ino) if !peers.deleg.local.borrow().contains_key(&ino) => match peers.owner_of(ino) {
             Some(owner) => {
@@ -61,6 +81,12 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
 async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option<FsRequest> {
     let d = &peers.deleg;
     use FsRequest::*;
+    // In a directory made here and not written yet: empty, so a lookup and
+    // a listing are answered here; anything else writes the batch naming
+    // it first and goes on as routed then.
+    if let Some(sub) = d.local_parent(&req) {
+        return in_new_dir(state, d, sub, req).await;
+    }
     match req {
         Create { parent, name, mode, flags, reply } if d.holds(state, parent) => {
             // Owned by the shard its name hashes to, as without delegation;
@@ -117,13 +143,26 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
             batch_first(state, d, old_parent).await;
             Some(req)
         }
-        // A new directory's inode belongs to the shard its name hashes to, as
-        // without delegation: delegated in turn, its names live on that
-        // shard, and every subdirectory made in one delegated directory (or
-        // one asked for, whose names are routed here too) would otherwise
-        // share its shard.
+        // A new directory: like a file, its inode belongs to the shard its
+        // name hashes to; delegated in turn, its names live there, and every
+        // subdirectory of one delegated directory would otherwise share its
+        // shard.
+        Mkdir { parent, name, mode, reply } if d.holds(state, parent) => {
+            let owner = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
+            match make_dir(state, d, parent, &name, mode, owner).await {
+                Ok(Some((ino, m))) => {
+                    reply.send(Ok(inode_to_attr(ino, &m)));
+                }
+                Ok(None) => return Some(Mkdir { parent, name, mode, reply }),
+                Err(e) => {
+                    reply.send(Err(e));
+                }
+            }
+            after_change(state, d, parent).await;
+            None
+        }
+        // Asked for, not held: made the stored way, on the name's shard.
         Mkdir { parent, name, mode, reply } if d.is_on(parent) && peers.me == d_shard(peers, parent) => {
-            batch_first(state, d, parent).await;
             let to = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
             let req = Mkdir { parent, name, mode, reply };
             if to == peers.me {
@@ -155,7 +194,7 @@ fn d_shard(peers: &Peers, dir: u64) -> u64 {
 /// A file not written yet that `dir/name` holds and that is open here is
 /// written first: removed, it stays an inode until its last close (as any
 /// file unlinked while open). False when `dir` is no longer held after.
-async fn written_if_open(state: &mut FsState, d: &Delegations, dir: u64, name: &std::ffi::OsStr) -> bool {
+async fn written_if_open(state: &mut FsState, d: &Rc<Delegations>, dir: u64, name: &std::ffi::OsStr) -> bool {
     let open = d.held_name(dir, name).is_some_and(|v| d.local.borrow().get(&v.child_inode).is_some_and(|f| f.writers + f.readers > 0));
     if !open {
         return true;
@@ -184,8 +223,54 @@ pub(crate) fn file_ino(req: &FsRequest) -> Option<u64> {
     }
 }
 
+/// A request inside `sub`, a directory made here and not written yet.
+async fn in_new_dir(state: &mut FsState, d: &Rc<Delegations>, sub: u64, req: FsRequest) -> Option<FsRequest> {
+    use FsRequest::*;
+    let parent = d.local.borrow()[&sub].dir;
+    match req {
+        Lookup { reply, .. } => {
+            crate::deleg::LOCAL_ANSWERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            reply.send(Err(anyhow!("ENOENT")));
+        }
+        Readdir { offset, reply, .. } => {
+            let mut out = Vec::new();
+            if offset <= 0 {
+                out.push(autumn_fs::schema::ReaddirEntry { ino: sub, offset: 1, kind: DT_DIR, name: ".".into() });
+            }
+            if offset <= 1 {
+                out.push(autumn_fs::schema::ReaddirEntry { ino: parent, offset: 2, kind: DT_DIR, name: "..".into() });
+            }
+            reply.send(Ok(out));
+        }
+        FsyncDir { reply, .. } => {
+            reply.send(write_batch(state, d, parent).await);
+        }
+        req => {
+            batch_first(state, d, parent).await;
+            d.deliver(req);
+        }
+    }
+    None
+}
+
+/// `None`: the delegation went meanwhile; the mkdir goes the stored way.
+async fn make_dir(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
+    if d.held_name(parent, name).is_some() {
+        return Err(anyhow!("EEXIST"));
+    }
+    let ino = meta::alloc_inode_for(state, owner).await?;
+    let m = meta::new_dir_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    if !d.change_local(parent, name.as_encoded_bytes(), Some(DirentValue { child_inode: ino, file_type: DT_DIR })) {
+        return Ok(None);
+    }
+    d.local.borrow_mut().insert(ino, Local { dir: parent, meta: m.clone(), data: Vec::new(), writers: 0, readers: 0 });
+    d.account(parent, 1, 0);
+    *state.lookup_count.entry(ino).or_insert(0) += 1;
+    Ok(Some((ino, m)))
+}
+
 /// `None`: the delegation went meanwhile; the create goes the stored way.
-async fn create(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
+async fn create(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
     if d.held_name(parent, name).is_some() {
         return Err(anyhow!("EEXIST"));
     }
@@ -203,7 +288,7 @@ async fn create(state: &mut FsState, d: &Delegations, parent: u64, name: &std::f
     Ok(Some((ino, m)))
 }
 
-fn unlink(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::OsStr) -> Result<()> {
+fn unlink(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr) -> Result<()> {
     let Some(v) = d.held_name(parent, name) else { return Err(anyhow!("ENOENT")) };
     if v.file_type == DT_DIR {
         return Err(anyhow!("EISDIR"));
@@ -216,7 +301,7 @@ fn unlink(state: &mut FsState, d: &Delegations, parent: u64, name: &std::ffi::Os
 /// A file not written yet (and not open: `written_if_open`) lost its name:
 /// it is never written. Its lookups, counted here, go too: the kernel's
 /// FORGET of it is routed to its owner once it is not local.
-fn forsake(state: &mut FsState, d: &Delegations, ino: u64) {
+fn forsake(state: &mut FsState, d: &Rc<Delegations>, ino: u64) {
     if let Some(f) = d.local.borrow_mut().remove(&ino) {
         d.account(f.dir, -1, -(f.data.len() as isize));
         state.lookup_count.remove(&ino);
@@ -232,7 +317,7 @@ enum Moved {
     After(u64),
 }
 
-fn rename(state: &mut FsState, d: &Delegations, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsStr) -> Moved {
+fn rename(state: &mut FsState, d: &Rc<Delegations>, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsStr) -> Moved {
     let Some(src) = d.held_name(dir, old) else { return Moved::Here(Err(anyhow!("ENOENT"))) };
     let dst = d.held_name(dir, new);
     // A batch of it being written needs nothing here: a rename over a name
@@ -258,7 +343,7 @@ fn rename(state: &mut FsState, d: &Delegations, dir: u64, old: &std::ffi::OsStr,
 }
 
 /// A request naming a file not written yet.
-async fn on_file(state: &mut FsState, d: &Delegations, ino: u64, req: FsRequest) -> Option<FsRequest> {
+async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequest) -> Option<FsRequest> {
     use FsRequest::*;
     let dir = d.local.borrow()[&ino].dir;
     match req {
@@ -393,7 +478,7 @@ async fn on_file(state: &mut FsState, d: &Delegations, ino: u64, req: FsRequest)
 
 /// After a local change of `dir`: written now when full, else asked for
 /// `--deleg-batch-delay-ms` later.
-async fn after_change(state: &mut FsState, d: &Delegations, dir: u64) {
+async fn after_change(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
     let (files, bytes) = d.waiting(dir);
     if d.pending(dir) >= MAX_FILES || files >= MAX_FILES || bytes >= MAX_BYTES {
         batch_first(state, d, dir).await;
@@ -412,7 +497,7 @@ async fn after_change(state: &mut FsState, d: &Delegations, dir: u64) {
 /// `dir`'s batch written before a step that needs it. A failure is logged
 /// only: the delegation was given back, and the step goes the stored way,
 /// whose lease settles the record left first.
-async fn batch_first(state: &mut FsState, d: &Delegations, dir: u64) {
+async fn batch_first(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
     if let Err(e) = write_batch(state, d, dir).await {
         tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
     }
@@ -422,7 +507,7 @@ async fn batch_first(state: &mut FsState, d: &Delegations, dir: u64) {
 /// and every path above that needs it). A batch that fails gives the
 /// delegation up: the record it left is settled by the directory's next
 /// holder.
-pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Result<()> {
+pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
     d.commit_asked.borrow_mut().remove(&dir);
     if d.pending(dir) == 0 {
         return Ok(());
@@ -438,13 +523,16 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
     // Files open here, with the lease each asks for beside the batch: no one
     // else can ask for an inode not named yet.
     let mut open = Vec::new();
+    let mut new_dirs = Vec::new();
     for (ino, f) in d.local.borrow_mut().iter_mut().filter(|(ino, f)| f.dir == dir && named.contains(ino)) {
         let mut m = f.meta.clone();
         if let Some(s) = m.stripe.as_mut() {
             let unit = s.unit_bytes as u64;
             s.reach = s.reach.max(m.size.div_ceil(unit) * unit);
         }
-        if f.writers + f.readers > 0 {
+        if is_dir(&m) {
+            new_dirs.push(*ino);
+        } else if f.writers + f.readers > 0 {
             open.push((*ino, if f.writers > 0 { MODE_WRITE } else { MODE_READ }));
         }
         files.push(batch::NewFile { ino: *ino, meta: m, data: bytes::Bytes::from(std::mem::take(&mut f.data)) });
@@ -456,6 +544,20 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
     let batch_no = (version << 20) | (counter & 0xF_FFFF);
     let t = Instant::now();
     let (client, holder) = (state.client.clone(), state.client_id.clone());
+    // A new directory is delegated to this mount from its batch, asked for
+    // before its name is written: no one else can have changed it then, so
+    // it starts with an empty set.
+    let dir_grants: std::collections::HashMap<u64, Result<ino_lease::AcquireResult>> = match new_dirs.is_empty() {
+        true => Default::default(),
+        false => {
+            let asked = futures::future::join_all(new_dirs.iter().map(|&ino| {
+                let (client, holder) = (client.clone(), holder.clone());
+                async move { (ino, ino_lease::acquire(&client, &holder, ino, MODE_DIR_DELEG).await) }
+            }))
+            .await;
+            asked.into_iter().collect()
+        }
+    };
     let asks = futures::future::join_all(open.iter().map(|&(ino, mode)| {
         let (client, holder) = (client.clone(), holder.clone());
         async move { ino_lease::acquire(&client, &holder, ino, mode).await }
@@ -469,7 +571,7 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
     d.batch_done(dir);
     if let Err(e) = written {
         tracing::error!(dir, error = %format_args!("{e:#}"), "a delegated directory's batch failed; its names are given up");
-        for (&(ino, _), g) in open.iter().zip(&grants) {
+        for (ino, g) in open.iter().map(|(ino, _)| *ino).zip(&grants).chain(dir_grants.iter().map(|(ino, g)| (*ino, g))) {
             if let Ok(ino_lease::AcquireResult::Granted(_)) = g {
                 if let Err(e) = ino_lease::release(&client, &holder, ino).await {
                     tracing::warn!(ino, error = %e, "a lease asked for beside a failed batch not given back; it lapses");
@@ -494,6 +596,23 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
     let me = state.shard_of.map_or(0, |(_, me)| me);
     for f in b.files {
         let Some(l) = d.local.borrow_mut().remove(&f.ino) else { continue };
+        if is_dir(&f.meta) {
+            let recalled = d.recalled_new.borrow_mut().remove(&f.ino);
+            match dir_grants.get(&f.ino) {
+                Some(Ok(ino_lease::AcquireResult::Granted(info))) if !recalled => {
+                    let slot = FuseLease { writer_refs: 0, reader_refs: 0, mode: MODE_DIR_DELEG, lease_epoch: info.version, revoked: false };
+                    state.held_leases.borrow_mut().insert(f.ino, slot);
+                    d.born(f.ino);
+                }
+                // Another client wants it already: given back.
+                Some(Ok(ino_lease::AcquireResult::Granted(_))) => {
+                    if let Err(e) = ino_lease::release(&client, &holder, f.ino).await {
+                        tracing::warn!(dir = f.ino, error = %e, "a new directory's recalled delegation not given back; it lapses");
+                    }
+                }
+                other => tracing::debug!(dir = f.ino, answer = ?other.map(|g| g.as_ref().map(|_| ())), "a new directory not delegated"),
+            }
+        }
         let open = grants.remove(&f.ino).map(|(mode, g)| stored_and_open(state, f.ino, f.meta, &l, mode, g));
         let owner = autumn_fs::state::ino_shard(f.ino, d.shards());
         if owner == me {
@@ -508,6 +627,10 @@ pub async fn write_batch(state: &mut FsState, d: &Delegations, dir: u64) -> Resu
         }
     }
     Ok(())
+}
+
+fn is_dir(m: &InodeMeta) -> bool {
+    m.mode & meta::S_IFMT == meta::S_IFDIR
 }
 
 /// The mount's state of an open file handed over (`FsRequest::Adopt`).

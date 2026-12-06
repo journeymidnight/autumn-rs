@@ -64,6 +64,11 @@ fn names_of(ino: u64, v: &Option<DirentValue>) -> i64 {
     v.is_some_and(|d| d.child_inode == ino) as i64
 }
 
+/// How many links a name's value gives its directory (a subdirectory's `..`).
+fn dir_links(v: &Option<DirentValue>) -> i64 {
+    v.is_some_and(|d| d.file_type == crate::schema::DT_DIR) as i64
+}
+
 /// Writes batch `batch_no` of `dir` under `d`, `dir`'s delegation.
 pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b: &Batch) -> Result<()> {
     let made: HashSet<u64> = b.files.iter().map(|f| f.ino).collect();
@@ -83,6 +88,15 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     if moved.values().any(|delta| *delta > 0) {
         return Err(anyhow!("a batch of directory {dir} adds a name to an existing inode"));
     }
+    // The directory's own count moves with the subdirectories it gains
+    // (the settler counts them the same way, after the names).
+    let dir_delta: i64 = b.names.iter().map(|(_, before, after)| dir_links(after) - dir_links(before)).sum();
+    if dir_delta < 0 {
+        return Err(anyhow!("a batch of directory {dir} removes a subdirectory"));
+    }
+    if dir_delta != 0 {
+        moved.insert(dir, dir_delta);
+    }
     let mut links = Vec::new();
     let inode_keys: Vec<Vec<u8>> = moved.keys().map(|ino| key::inode_key(*ino)).collect();
     let read = futures::future::join_all(inode_keys.iter().map(|k| state.client.get(k))).await;
@@ -93,7 +107,7 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     }
     let record = IntentRecord {
         names: b.names.iter().map(|(name, before, after)| IntentName { name: name.clone(), before: *before, after: *after }).collect(),
-        new_inodes: b.files.iter().map(|f| IntentInode { ino: f.ino, is_dir: false }).collect(),
+        new_inodes: b.files.iter().map(|f| IntentInode { ino: f.ino, is_dir: f.meta.mode & crate::meta::S_IFMT == crate::meta::S_IFDIR }).collect(),
         links,
     };
     let lease = ino_lease::write_lease(d.ino, d.lease_epoch);
@@ -107,10 +121,13 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     let mut units: Vec<(Vec<u8>, bytes::Bytes)> = Vec::new();
     let mut inodes: Vec<(Vec<u8>, bytes::Bytes)> = Vec::new();
     for f in &b.files {
-        let stripe = f.meta.stripe.as_ref().ok_or_else(|| anyhow!("new file {} without a stripe", f.ino))?;
-        let unit = stripe.unit_bytes as usize;
-        for off in (0..f.data.len()).step_by(unit) {
-            units.push((stripe.key(f.ino, off as u64), f.data.slice(off..(off + unit).min(f.data.len()))));
+        // A new directory, or an empty file: an inode alone.
+        if !f.data.is_empty() {
+            let stripe = f.meta.stripe.as_ref().ok_or_else(|| anyhow!("new file {} without a stripe", f.ino))?;
+            let unit = stripe.unit_bytes as usize;
+            for off in (0..f.data.len()).step_by(unit) {
+                units.push((stripe.key(f.ino, off as u64), f.data.slice(off..(off + unit).min(f.data.len()))));
+            }
         }
         inodes.push((key::inode_key(f.ino), bytes::Bytes::from(schema::encode_inode_meta(&f.meta))));
     }
@@ -140,7 +157,7 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     // The counts concurrently (each its own compare-and-set), then the
     // tombstones of those at zero, then their reclaim.
     let client = state.client.clone();
-    let lowered = futures::future::join_all(moved.iter().map(|(ino, delta)| lower_links(&client, *ino, (-delta) as u32, d))).await;
+    let lowered = futures::future::join_all(moved.iter().map(|(ino, delta)| move_links(&client, *ino, *delta, d))).await;
     let mut zero = Vec::new();
     for (r, ino) in lowered.into_iter().zip(moved.keys()) {
         if r? {
@@ -156,6 +173,12 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
             state.unlinked_open.borrow_mut().insert(ino);
         } else {
             crate::extent::reclaim_now_or_later(state, ino).await;
+        }
+    }
+    // Its count moved behind the attribute cache's back.
+    if dir_delta != 0 {
+        if let Some(a) = &state.dir_attrs {
+            a.borrow_mut().forget(dir);
         }
     }
     crate::dir::touch_dir_mtime(state, dir, None).await;
@@ -178,15 +201,15 @@ async fn put_all(state: &FsState, items: &[(Vec<u8>, bytes::Bytes)], lease: &aut
     Ok(())
 }
 
-/// `ino` loses `by` names: its count lowered by a compare-and-set under the
-/// delegation (a holder deposed since lowers nothing); whether it reached
-/// zero.
-async fn lower_links(client: &autumn_client::ClusterClient, ino: u64, by: u32, d: InoLease) -> Result<bool> {
+/// `ino`'s count moved by `delta` (the directory's own up, its names' down)
+/// by a compare-and-set under the delegation (a holder deposed since moves
+/// nothing); whether it reached zero.
+async fn move_links(client: &autumn_client::ClusterClient, ino: u64, delta: i64, d: InoLease) -> Result<bool> {
     let k = key::inode_key(ino);
     for _ in 0..16 {
         let Some(old) = client.get(&k).await.map_err(|e| anyhow!("KV get: {e}"))? else { return Ok(false) };
         let mut m = schema::decode_inode_meta(&old).map_err(|e| anyhow!("inode {ino}: {e}"))?;
-        m.nlink = m.nlink.saturating_sub(by);
+        m.nlink = (m.nlink as i64 + delta).max(0) as u32;
         (m.ctime_secs, m.ctime_nsecs) = crate::meta::link_ctime(&m);
         let new = bytes::Bytes::from(schema::encode_inode_meta(&m));
         let swapped = client.compare_put(&k, Some(&old), Some(new), WriteOptions::fenced(d)).await.map_err(crate::dir::kv_compare_put_error)?;
