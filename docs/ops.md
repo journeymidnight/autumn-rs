@@ -1559,6 +1559,24 @@ change in turn is delegated to none of them for
 `--lease-deleg-contended-ms` after a recall, which is why one mount's
 delegation of a shared directory stops coming back.
 
+**Unpacking into a mount: write in big blocks.** A program that writes in
+small chunks pays one FUSE request per chunk, and `tar -x` writes 10 KiB
+blocks by default: 27 requests for a 260 KB file, about 31 syscalls per file
+with the mode, owner and mtime it restores. Pass a big block size instead —
+measured on one host (600 x 260 KB, loopback TCP, 3 ENs, delegation on):
+
+```bash
+tar -b 2048 -xf archive.tar -C /mnt/autumn/dir   # 1 MiB writes
+#   tar -x      (10 KiB writes):  609-818 files/s
+#   tar -b 2048 (1 MiB writes):  1339-1671 files/s
+```
+
+`unzip` has no such flag; unpack through a pipe (`bsdtar`, or unzip to a
+local directory and `cp` it in, which writes whole files). The kernel's
+writeback cache would merge the small writes for every program, and the
+mount deliberately does NOT negotiate it: it breaks what another mount
+sees (`crates/fuse/CLAUDE.md`, "内核协商").
+
 By hand, with two mounts of one cluster (`A` with `--dir-delegation true`,
 `B` without):
 

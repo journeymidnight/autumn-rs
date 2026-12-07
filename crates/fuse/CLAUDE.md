@@ -372,7 +372,12 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；丢�
   是 cp 与守护进程轮流。单个请求的处理：本地 WRITE ~90 µs（新缓冲清零再拷，页逐个缺页），其余 3–20 µs。本地写因此直接
   接过 fuser 在会话线程上从请求拷出的 `Vec`（空文件从 0 写）或追加不清零（`extend_from_slice`），compio 线程（同一 600 个
   文件）160–180 → 120–130 ms，`cp -a` 1315–1421 → 1445/1522 files/s。按这条链，单个 `cp` 进程 3000 files/s 意味着每文件 ≤0.33 ms，
-  而本机 /dev/shm 都要 0.2 ms：剩下要省只能减少每文件的 FUSE 请求数或线程切换，不在委托里。
+  而本机 /dev/shm 都要 0.2 ms。**"减少每文件的请求数"已被证伪**：同一挂载上把挂载侧系统调用从 11.1/文件（`cp -a`，1321
+  files/s）降到 4.9/文件（python 的 open/write/close 循环）反而更慢（1219），`cp -r --no-preserve=all` 10.1/文件 1415 落在
+  噪声里。`cp` 每个文件只写一次 260 KB，已经是大写入，请求条数不是它的瓶颈。真正按请求数吃亏的是**按小块写的程序**：
+  `tar -x` 默认 10 KiB 一块，一个 260 KB 文件 27 次 WRITE，共 ~31 次系统调用/文件（另含 fchown / fchmod / utimensat 各一次，
+  解压确实要 setattr）。实测（同集群、委托开）：`tar -x` 默认 609–818 files/s，`tar -b 2048`（1 MiB 写）1339–1671，去掉三个
+  属性调用只在小写入时值 +28%、大写入时落进噪声。合并小写只能靠内核的写回缓存，而它不可用（见"内核协商"）。
   测试 `local_writes_of_every_shape_keep_their_bytes`（接过缓冲、追加、中间覆盖、越过末尾留洞、在有内容的文件开头写；消融
   "追加也直接接过"、"从 0 写总是接过" 都红）。
 - **丢委托**（`Delegations::drop_dir`：槽位不再是 DIR_DELEG、批失败、`unsure`、归还）一并丢掉这个目录的本地文件；
@@ -537,6 +542,14 @@ p=1 在 700~940 之间来回，跨配置看不出趋势（是噪声，不是回�
 **返回成功**却做了单向 rename，目标那份内容直接没了。现在 `flags != 0` 一律 EINVAL；
 守卫在 `scripts/fuse_chaos.sh` 的 T3。（`RENAME_NOREPLACE` 到不了我们这儿，VFS 先返回
 EEXIST，但同样被拒。）
+
+**`FUSE_WRITEBACK_CACHE` 不协商（实测过，别再试）**：开它内核会把小写攒进页缓存、按 `max_write` 回写，`tar -x` 默认形状
+因此快 50–75%（609–818 → 1067–1195 files/s）。但三条都不划算：① `cp -a` 慢约 15%（中位 1313 → 1109，四对交替，关的那组还更
+稳），它本来一次写 260 KB，写回只多一次页缓存拷贝；② **免费的 `tar -b 2048` 比开写回还快**（1339–1671）；③ **它打破跨挂载
+一致性**：`scripts/fuse_page_cache.sh` 的 TAIL 与 CLOSED 变红——别的挂载追写后，本挂载开着的 fd 看不到新 EOF，连重新打开
+`stat` 都还是 0（关掉即全绿，同一二进制对照）。根因在内核侧、服务端改不了：写回模式下 `fuse_change_attributes` 对普通文件
+从不采用服务端报的 size，只有本地写和 truncate 能改 i_size，所以我们无法把真实大小交给内核。解压加速的办法写在
+docs/ops.md（大块写）。
 
 **`FUSE_CACHE_SYMLINKS`**：`symlink` / `readlink` 实现在 `ops.rs`，核心在 `autumn_fs::dir`
 （见 fs CLAUDE.md「Symbolic links」）。链接的目标建好后不变，所以 INIT 协商了这个能力，内核把
