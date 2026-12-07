@@ -290,7 +290,8 @@ refused `AccessDenied` (403): a browser adds it to a cross-site form post,
 which needs no preflight, and no S3 client sends it. Reads stay open, and not
 only to whoever reaches the port: a page whose name resolves to the gateway
 (DNS rebinding) is same-origin with it and reads every object through the
-operator's browser (no Host check; open, user to decide)
+operator's browser. No Host check by decision (user 2026-12-07): the gateway
+is for the internal network
 (`s3_gateway_http::a_change_sent_by_another_site_s_page_is_refused`, red
 without it: the form post deleted the object).
 
