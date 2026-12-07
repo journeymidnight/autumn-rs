@@ -5496,7 +5496,7 @@ impl ClusterClient {
     /// successful earlier partitions are KEPT across refresh+retry; only
     /// the partition that returned epoch-stale gets re-resolved and
     /// re-scanned from `cursor` (= the failing partition's expected
-    /// start). At most `MAX_RANGE_REFRESHES` refresh cycles per call to
+    /// start). At most `MAX_PS_REFRESHES` refresh cycles per call to
     /// bound work under pathological topology churn.
     pub async fn range(
         &self,
@@ -5630,6 +5630,7 @@ impl ClusterClient {
         let mut has_more = false;
         let mut refreshes_used: u32 = 0;
         let mut iterations: u32 = 0;
+        let mut no_addr_refresh_err: Option<String> = None;
 
         loop {
             if remaining == 0 {
@@ -5644,6 +5645,13 @@ impl ClusterClient {
                     break;
                 }
             }
+            // Keys under `prefix` are one contiguous range: a cursor above the
+            // prefix that does not start with it is past all of them. Judged
+            // by the cursor, not by the start of the region routed to, which
+            // a stale cache or a merge can place below the prefix.
+            if !prefix.is_empty() && cursor.as_slice() > prefix && !cursor.starts_with(prefix) {
+                break;
+            }
             iterations += 1;
             if iterations > MAX_RANGE_ITERATIONS {
                 return Err(AutumnError::ConnectionError(
@@ -5651,8 +5659,10 @@ impl ClusterClient {
                 ));
             }
 
-            // Resolve cursor → partition under a tight borrow scope.
-            let (part_id, ps_addr, region_start_key, region_epoch) = {
+            // Resolve cursor → partition under a tight borrow scope. A region
+            // with no address (its server not registered when routing was
+            // fetched) is a routing miss: refresh like a failed call.
+            let resolved = {
                 let regions = self.regions.borrow();
                 let part_addrs = self.part_addrs.borrow();
                 let ps_details = self.ps_details.borrow();
@@ -5667,43 +5677,32 @@ impl ClusterClient {
                     break;
                 }
                 let (_, region) = &regions[idx];
-                let ps_addr = match part_addrs.get(&region.part_id) {
-                    Some(a) => a.clone(),
-                    None => match ps_details.get(&region.ps_id) {
-                        Some(d) => d.address.clone(),
-                        None => {
-                            return Err(AutumnError::RoutingError(format!(
-                                "no address for partition {} (ps_id {})",
-                                region.part_id, region.ps_id
-                            )));
-                        }
-                    },
-                };
-                let region_start_key = region
-                    .rg
-                    .as_ref()
-                    .map(|r| r.start_key.clone())
-                    .unwrap_or_default();
-                (
-                    region.part_id,
-                    ps_addr,
-                    region_start_key,
-                    region.region_epoch,
-                )
+                let ps_addr = part_addrs
+                    .get(&region.part_id)
+                    .or_else(|| ps_details.get(&region.ps_id).map(|d| &d.address))
+                    .cloned();
+                (region.part_id, region.ps_id, ps_addr, region.region_epoch)
             };
+            let (part_id, ps_id, ps_addr, region_epoch) = resolved;
 
-            // Prefix-exit: only after we've made forward progress.
-            // The first iteration might legitimately land on a
-            // partition whose `start_key` is lexically past `prefix`
-            // when the user passed an explicit `start` outside the
-            // prefix range.
-            if iterations > 1
-                && !prefix.is_empty()
-                && !region_start_key.is_empty()
-                && !region_start_key.starts_with(prefix)
-            {
-                break;
-            }
+            let Some(ps_addr) = ps_addr else {
+                if refreshes_used >= MAX_PS_REFRESHES || (refreshes_used > 0 && self.wire_refused.borrow().is_some()) {
+                    if let Some(why) = self.wire_refused.borrow().clone() {
+                        return Err(AutumnError::WireVersionRefused(why));
+                    }
+                    return Err(AutumnError::RoutingError(format!(
+                        "no address for partition {part_id} (ps_id {ps_id}) after {refreshes_used} refreshes{}",
+                        no_addr_refresh_err.map(|e| format!(", last refresh: {e}")).unwrap_or_default()
+                    )));
+                }
+                refreshes_used += 1;
+                let sleep = refresh_backoff(refreshes_used);
+                if !sleep.is_zero() {
+                    compio::time::sleep(sleep).await;
+                }
+                no_addr_refresh_err = self.refresh_regions().await.err().map(|e| format!("{e:#}"));
+                continue;
+            };
 
             let resp_bytes = match self
                 .ps_call(

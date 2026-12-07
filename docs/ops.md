@@ -1895,6 +1895,19 @@ dd if=<file on mount> of=/dev/null bs=8M   count=1 iflag=direct   # OK
 An `O_DIRECT` reader bypasses the page cache and gets no readahead: each read
 is one round trip, so it needs large reads or concurrency to be fast.
 
+### `tombstone sweep failed ... no address for partition N (ps_id M)`
+
+A mount that refreshed its routing while every partition server was down and
+the manager had just restarted (a stop-the-world upgrade) cached regions with
+no address. A range scan refreshes routing on that miss, so the warning stops
+by the next sweep (≤ 30 s) after the partition server is back; if it goes on,
+the partition has no live server (`autumn-op info`). A daemon from v0.4.0 or
+earlier does not refresh there and keeps the warning until it restarts. Check:
+
+```bash
+cargo test -p autumn-manager --test client_range_no_address   # ~40 s, needs etcd
+```
+
 ### `--direct-read` — bypass the PS for large reads
 
 With `--direct-read` (on by default) whole-extent reads (≥ 64 KiB) read

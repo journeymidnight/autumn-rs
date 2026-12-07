@@ -709,6 +709,23 @@ partition is not yet registered (transient post-split state):
 dropping one partition's response would return a half-empty `Ok(RangeResult)`
 indistinguishable from a true empty result.
 
+A region with no address at all (neither `part_addrs` nor its `ps_id` in
+`ps_details`) is a routing miss in `range` too: it backs off and refreshes
+under the same `MAX_PS_REFRESHES` budget as a failed call (a wire refusal
+ends it only after one refresh). Routing legitimately
+has that shape after every PS was evicted (the regions stay on the last psid)
+and the next leader replayed etcd (`part_addrs` are memory only); a client that
+refreshed then, and only scans afterwards (a mount's tombstone sweep), returned
+the routing error forever.
+
+The scan ends at the prefix by the CURSOR: keys under a prefix are one
+contiguous range, so a cursor above the prefix that does not start with it is
+past all of them. The start key of the region routed to cannot decide it:
+the first partition (for fs, starting at `fs/`) lies below the prefix, and a
+stale cache or a merge can route any later pass to a region starting there.
+Test: `crates/manager/tests/client_range_no_address.rs` (the partition starts at
+`fs/`; red without the refresh, and `Ok(0)` with the region-start exit).
+
 ### `region_epoch` + resume cursor
 
 The SDK stamps a `region_epoch: u64` (cached from the routing record's
@@ -739,7 +756,7 @@ SDK plumbing:
 next iteration's `start_key`. A split mid-scan auto-resolves on the next `resolve_key`
 against the (possibly refreshed) cache. On epoch-stale error, results from
 already-successful partitions are KEPT; only the failing partition is re-resolved +
-re-scanned. Bounds: `MAX_RANGE_REFRESHES` (3) refresh cycles, `MAX_RANGE_ITERATIONS`
+re-scanned. Bounds: `MAX_PS_REFRESHES` refresh cycles per call, `MAX_RANGE_ITERATIONS`
 (10_000) iteration cap against pathological churn.
 
 **Tests / benches stamp `region_epoch: 0`** — the wire-level "skip check" sentinel;
@@ -756,7 +773,7 @@ branch on error KIND instead of string-matching.
 - **`call_ps_for_part`** (admin ops: split/compact/gc/flush) short-circuits
   `PreconditionFailed | InvalidArgument | ValueTooLarge` — these are DETERMINISTIC (e.g.
   "overlapping keys", "needs ≥ 2 keys") and refreshing routing can't fix them, so it
-  returns immediately instead of burning `MAX_PS_REFRESHES` (10, ~9 s). Admin ops are
+  returns immediately instead of burning `MAX_PS_REFRESHES` (10, ~13 s). Admin ops are
   region_epoch-EXEMPT, so a FailedPrecondition here is never the stale-epoch case.
   Transient errors (NotFound from a not-yet-registered post-split partition /
   ConnectionError / routing miss) still refresh + retry.
@@ -780,8 +797,7 @@ the others are read where used.
 
 - `BULK_MIN_BYTES = 64 KiB` — bulk engage threshold (both directions/transports);
   a protocol choice shared with the PS, not a flag.
-- `MAX_PS_REFRESHES = 10` — routing-refresh retry budget (~9 s), base 100 ms / cap 2000 ms.
-- `MAX_RANGE_REFRESHES = 3` — range refresh cycles per call.
+- `MAX_PS_REFRESHES = 10` — routing-refresh retry budget (~13 s), base 100 ms / cap 2000 ms.
 - `MAX_RANGE_ITERATIONS = 10_000` — range iteration cap.
 
 ## Dependencies
