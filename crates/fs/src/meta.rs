@@ -81,6 +81,46 @@ pub(crate) fn link_ctime_after((secs, nsecs): (i64, u32)) -> (i64, u32) {
 /// The content generation of a newly created file.
 pub const FIRST_GENERATION: u64 = 1;
 
+/// Who a new inode belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Creator {
+    /// This process (the S3 gateway, `autumn.Fs`, `autumnfs`).
+    Process,
+    /// The caller of a mount's request.
+    Caller { uid: u32, gid: u32 },
+}
+
+/// The owner, group and permission bits of a new inode made in `parent`
+/// (Linux's `inode_init_owner`): a caller owns it; in a set-group-ID
+/// directory it takes the directory's group, a new directory keeps the bit,
+/// and a group-executable file made by a non-member (not root) loses it.
+/// The request carries no supplementary groups, so a member only through
+/// one loses it too. Only a caller reads `parent`, from the directory cache.
+pub async fn new_owner(state: &mut FsState, parent: u64, by: Creator, mode: u32, is_dir: bool) -> Result<(u32, u32, u32)> {
+    let (uid, gid) = match by {
+        Creator::Process => return Ok((unsafe { libc::getuid() }, unsafe { libc::getgid() }, mode)),
+        Creator::Caller { uid, gid } => (uid, gid),
+    };
+    let p = get_inode(state, parent).await?;
+    Ok(owner_in(&p, uid, gid, mode, is_dir))
+}
+
+fn owner_in(parent: &InodeMeta, uid: u32, gid: u32, mode: u32, is_dir: bool) -> (u32, u32, u32) {
+    let setgid = libc::S_ISGID as u32;
+    if parent.mode & setgid == 0 {
+        return (uid, gid, mode);
+    }
+    let group = parent.gid;
+    let mode = if is_dir {
+        mode | setgid
+    } else if mode & (setgid | libc::S_IXGRP as u32) == setgid | libc::S_IXGRP as u32 && group != gid && uid != 0 {
+        mode & !setgid
+    } else {
+        mode
+    };
+    (uid, group, mode)
+}
+
 /// Create a new regular file inode.
 pub fn new_file_meta(mode: u32, uid: u32, gid: u32) -> InodeMeta {
     let (secs, nsecs) = now_ts();
@@ -807,5 +847,29 @@ mod link_ctime_tests {
         assert!(a > (1000, 999_999_999) && b > (1000, 999_999_999));
         assert_ne!(a, b);
         assert_eq!(link_ctime_at(&m, (2000, 5)), (2000, 5));
+    }
+}
+
+#[cfg(test)]
+mod owner_tests {
+    use super::*;
+
+    fn dir(mode: u32, gid: u32) -> InodeMeta {
+        new_dir_meta(mode, 0, gid)
+    }
+
+    #[test]
+    fn a_caller_owns_what_it_makes() {
+        assert_eq!(owner_in(&dir(0o777, 0), 1000, 100, 0o644, false), (1000, 100, 0o644));
+    }
+
+    #[test]
+    fn a_set_group_id_directory_hands_down_its_group() {
+        let d = dir(0o2777, 50);
+        assert_eq!(owner_in(&d, 1000, 100, 0o755, true), (1000, 50, 0o2755), "a directory keeps the bit");
+        assert_eq!(owner_in(&d, 1000, 100, 0o2755, false), (1000, 50, 0o755), "a non-member's executable file loses it");
+        assert_eq!(owner_in(&d, 1000, 100, 0o2644, false), (1000, 50, 0o2644), "not group-executable: kept (mandatory locking)");
+        assert_eq!(owner_in(&d, 1000, 50, 0o2755, false), (1000, 50, 0o2755), "a member keeps it");
+        assert_eq!(owner_in(&d, 0, 100, 0o2755, false), (0, 50, 0o2755), "root keeps it");
     }
 }

@@ -81,7 +81,7 @@ async fn wait<T>(rx: std::sync::mpsc::Receiver<T>) -> Option<T> {
 
 async fn create(shards: &Shards, name: &str) -> u64 {
     let (reply, rx) = bridge::reply_channel();
-    shards.send(FsRequest::Create { parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply });
+    shards.send(FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply });
     wait(rx).await.expect("create reply").expect("create").1
 }
 

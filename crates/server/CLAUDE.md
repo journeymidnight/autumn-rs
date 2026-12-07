@@ -153,6 +153,14 @@ No new dependency, wire format, or data-path work is added by this integration.
   every autumn-op call). The secret authorizes the **upstream manager**, not HTTP
   callers. HTTP remains
   unauthenticated; do not expose it through an Ingress without adding auth.
+- A page in the operator's browser cannot drive it (`guard.rs`, a layer over
+  every route): the Host must be an IP literal, `localhost` or an
+  `--allowed-hosts` name (DNS rebinding sends the attacker's name), and a POST
+  must be `application/json` (a cross-site form needs no preflight only as
+  `text/plain`, form or multipart) with an `Origin`, if any, equal to
+  `http(s)://{Host}`. Refused: 403. Tests: `guard::tests`; `api_contract.py`
+  posts a `text/plain` change with a foreign `Origin` and sends a foreign Host
+  (red with the layer's check removed: the rebalance ran).
 - Policy write bodies are typed; invalid booleans, integers, switch names and
   option-like policy names fail before spawning the CLI. HTML event arguments
   encode both JS strings and HTML delimiters/entities.
@@ -277,7 +285,14 @@ Create/UploadPart/Complete/AbortMultipartUpload. Everything else answers a
 parseable S3 `NotImplemented` (UploadPartCopy, ListParts, ListMultipartUploads,
 versioning, ACLs). Object metadata (`Content-Type`, `x-amz-meta-*`) is not
 stored. Requests are served whatever their `Authorization` header says,
-including none.
+including none. A request other than GET / HEAD that carries `Origin` is
+refused `AccessDenied` (403): a browser adds it to a cross-site form post,
+which needs no preflight, and no S3 client sends it. Reads stay open, and not
+only to whoever reaches the port: a page whose name resolves to the gateway
+(DNS rebinding) is same-origin with it and reads every object through the
+operator's browser (no Host check; open, user to decide)
+(`s3_gateway_http::a_change_sent_by_another_site_s_page_is_refused`, red
+without it: the form post deleted the object).
 
 - **Writes are `autumn-fs`, not a second implementation** (`write.rs`). A PUT
   or Copy is a `publish::NewFile` published with one fenced compare-and-write

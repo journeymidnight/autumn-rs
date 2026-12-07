@@ -119,6 +119,11 @@ are unchanged unless they set them):
   a chmod another mount makes meanwhile is undone at the close, as before.)
 - `dir::create_at(state, parent, name, mode, ino)`: `create` with a caller-
   allocated inode, so the caller can take its lease while the inode is written.
+- `dir::{create_at,mkdir,symlink}_by(.., by: meta::Creator)`: the mount passes
+  `Creator::Caller { uid, gid }` from the request; `meta::new_owner` applies
+  Linux's set-group-ID rules (reading the parent through `get_inode`, so the
+  directory cache). The plain forms are `Creator::Process` (the gateway,
+  `autumn.Fs`, `autumnfs`), which reads nothing.
 - `FsState::stored_inodes`: the bytes this session last wrote or read of an
   inode (4096 entries, none over 1 KiB), the first compare-and-set baseline of
   `put_inode` (no read first). A guess: a change made elsewhere fails it and the

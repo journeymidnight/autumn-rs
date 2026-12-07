@@ -11,6 +11,9 @@ crate::params! {
         listen: String = "0.0.0.0".into();
         /// Listen port.
         port: u16 = 8799;
+        /// Host names it answers to besides IP addresses and localhost,
+        /// comma-separated (an Ingress name). Any other Host is refused.
+        allowed_hosts: String = String::new();
         /// The autumn-op binary every action runs.
         autumn_op: String = "autumn-op".into();
         /// Cluster secret, handed to autumn-op.

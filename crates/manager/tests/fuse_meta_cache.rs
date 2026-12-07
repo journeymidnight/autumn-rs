@@ -66,11 +66,11 @@ async fn call<T: Send + 'static>(state: &mut FsState, make: impl FnOnce(bridge::
 }
 
 async fn mkdir(state: &mut FsState, name: &str) -> u64 {
-    call(state, |reply| FsRequest::Mkdir { parent: ROOT_INO, name: name.into(), mode: 0o755, reply }).await.expect("mkdir").ino
+    call(state, |reply| FsRequest::Mkdir { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: name.into(), mode: 0o755, reply }).await.expect("mkdir").ino
 }
 
 async fn create_in(state: &mut FsState, parent: u64, name: &str) -> u64 {
-    let ino = call(state, |reply| FsRequest::Create { parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
+    let ino = call(state, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
         .await
         .expect("create")
         .1;

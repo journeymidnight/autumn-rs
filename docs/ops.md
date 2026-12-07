@@ -1224,7 +1224,7 @@ cargo build -p autumn-server --bin autumn-dashboard --bin autumn-op
 autumn-dashboard \
   --manager 127.0.0.1:9001 \
   --cluster-secret-file /etc/autumn/cluster.secret \
-  --port 8799                        # → http://<host>:8799/
+  --port 8799                        # → http://<IP>:8799/ (a host name only with --allowed-hosts)
 
 # k8s (deploy/k8s/dashboard.yaml: its own Deployment + internal ClusterIP):
 kubectl -n autumn port-forward svc/autumn-dashboard 8799:8799   # → http://localhost:8799/
@@ -1371,6 +1371,22 @@ dashboard holds; the secret protects the manager RPC, not the dashboard caller. 
 LoadBalancer in front of the ClusterIP Service exposes every path, so do not
 assume private access. Preserve network controls or bind `--listen 127.0.0.1`
 and tunnel. HTTP authentication is an existing non-goal retained in this move.
+
+A web page in the operator's browser cannot drive it: the dashboard answers
+only a Host that is an IP address, `localhost` or a name given with
+`--allowed-hosts a.example,b.example` (an Ingress name must be listed, or every
+request through it is 403), and a change only as `application/json` whose
+`Origin`, when sent, is the dashboard itself. A reverse proxy in front must
+pass the browser's Host through (ingress-nginx does; plain nginx `proxy_pass`
+needs `proxy_set_header Host $http_host;`, which keeps a non-default port),
+otherwise every change is 403.
+`--allowed-hosts` takes names without a port. Check:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: text/plain' \
+  -H 'Origin: http://evil.example' --data '{"action":"rebalance"}' http://127.0.0.1:8799/api/action  # 403
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: evil.example' http://127.0.0.1:8799/api/overview  # 403
+```
 
 **Policy feedback:** rejected writes show the manager's reason and retain the
 editor input; failed status queries display `unknown`. Each policy's **Start**
@@ -1748,6 +1764,21 @@ soon as the daemon's fd closes, SIGKILL included. **Do not run a build without
 that fix under `Bidirectional`.** AutoUnmount makes fuser add `allow_other`, so a
 daemon running as non-root needs `user_allow_other` in `/etc/fuse.conf` (as root,
 as in the shipped images, it does not).
+
+Other users reach the mount only with `--allow-other`. What they create is
+theirs (the request's uid and gid; in a set-group-ID directory its group, a
+new directory keeping the bit, a group-executable file made by a non-member
+losing it), and the kernel checks access against it (`default_permissions`).
+Files other users created before this release belong to the daemon's user
+(root in the shipped images); give them back with `chown -R`.
+Check, as root on a host with a mount started `--allow-other`:
+
+```bash
+mkdir -m 777 /mnt/autumn/open
+setpriv --reuid=65534 --regid=65534 --clear-groups -- sh -c 'echo hi > /mnt/autumn/open/f && echo more >> /mnt/autumn/open/f'
+stat -c '%u:%g' /mnt/autumn/open/f        # 65534:65534
+cargo test -p autumn-manager --features fuse-tests --test fuse_owner
+```
 
 The single-container form above avoids this escape entirely: nothing propagates,
 so nothing can outlive the pod. That is the second reason to prefer it.

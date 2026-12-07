@@ -278,3 +278,32 @@ fn the_gateway_refuses_a_tree_of_another_schema() {
     assert!(!status.success(), "{err}");
     assert!(err.contains("!= supported"), "{err}");
 }
+
+/// A page on another site can post a form (`text/plain`, no preflight) to a
+/// gateway the operator's browser reaches; the browser adds `Origin`, and no
+/// S3 client sends one. Such a change is refused; the same request without
+/// `Origin` is the control and goes through.
+#[test]
+fn a_change_sent_by_another_site_s_page_is_refused() {
+    let (_gw, addr, _mgr, _dirs) = gateway(272);
+    let mut c = TcpStream::connect(addr).unwrap();
+    let put = "PUT /b/k HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n";
+    assert_eq!(keep_alive(&mut c, put, b"x").0, 200);
+    let xml = b"<Delete><Object><Key>k</Key></Object></Delete>";
+    let post = |origin: &str| {
+        format!(
+            "POST /b?delete HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\n{origin}Content-Length: {}\r\n\r\n",
+            xml.len()
+        )
+    };
+    let (code, body) = keep_alive(&mut c, &post("Origin: http://evil.example\r\n"), xml);
+    assert_eq!(code, 403, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(http(addr, "GET", "/b/k").0, 200, "the object went");
+    for (method, path) in [("PUT", "/b/k2"), ("POST", "/b/k3?uploads"), ("DELETE", "/b/k")] {
+        let head = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nOrigin: http://evil.example\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(keep_alive(&mut c, &head, b"").0, 403, "{method} {path}");
+    }
+    assert_eq!(http(addr, "GET", "/b/k").0, 200);
+    assert_eq!(keep_alive(&mut c, &post(""), xml).0, 200);
+    assert_eq!(http(addr, "GET", "/b/k").0, 404, "the control did not delete");
+}

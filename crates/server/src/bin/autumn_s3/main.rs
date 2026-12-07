@@ -605,6 +605,17 @@ fn router(fs: Fs) -> Router {
         .route("/{bucket}/{*key}", object_route)
         .fallback(|| async { S3Error::not_implemented("this operation").into_response() })
         .method_not_allowed_fallback(|| async { S3Error::not_implemented("this method").into_response() })
+        // The gateway checks no signature, so a page on another site must not
+        // change anything through the operator's browser: a browser adds
+        // `Origin` to a cross-site form post (which needs no preflight), and
+        // no S3 client sends one.
+        .layer(axum::middleware::from_fn(|req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let reads = req.method() == axum::http::Method::GET || req.method() == axum::http::Method::HEAD;
+            if !reads && req.headers().contains_key(axum::http::header::ORIGIN) {
+                return S3Error::access_denied("a request from a browser page may not change objects").into_response();
+            }
+            next.run(req).await
+        }))
 }
 
 fn main() -> Result<()> {

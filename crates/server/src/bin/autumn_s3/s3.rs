@@ -254,6 +254,10 @@ impl S3Error {
         }
     }
 
+    pub fn access_denied(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "AccessDenied", message, String::new())
+    }
+
     pub fn not_implemented(what: &str) -> Self {
         Self {
             status: StatusCode::NOT_IMPLEMENTED,

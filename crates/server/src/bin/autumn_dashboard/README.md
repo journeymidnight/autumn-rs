@@ -167,7 +167,10 @@ The dashboard HTTP port has **no per-request authentication or TLS**. Anyone
 who can reach it can read cluster state and submit mutations with the cluster
 secret the dashboard holds. An Ingress or LoadBalancer in front of the ClusterIP Service exposes
 every path, so ClusterIP alone does not make it private. Use network access controls or a loopback
-bind and tunnel. HTTP authentication is not provided. `autumn-op auto-policy start` is one request: the
+bind and tunnel. HTTP authentication is not provided. A page in the
+operator's browser cannot drive it: a Host other than an IP address,
+`localhost` or an `--allowed-hosts` name is refused, and so is a change not sent
+as `application/json` from the dashboard's own Origin (`guard.rs`). `autumn-op auto-policy start` is one request: the
 name and the Armed mode are persisted together, or neither is.
 
 ## Maintenance-ops panel

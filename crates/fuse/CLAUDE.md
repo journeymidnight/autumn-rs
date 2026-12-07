@@ -764,6 +764,18 @@ generation（`get_inode` 在失效标记后会重读；本挂载写会抬 genera
 失败、`Admitted` 丢弃释放、`unissue`、两层 generation、预算、短尾块、空闲清理）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
 两层 generation 检查一起消融时变红）。
 
+### 新 inode 的属主（`meta::Creator`）
+
+CREATE / MKDIR / SYMLINK 带请求者的 uid、gid（`ops.rs::caller` → `FsRequest` 的 `by`），存储路径用
+`dir::{create_at,mkdir,symlink}_by`，委托目录的本地路径（`local.rs` 的 `create` / `make_dir`）同样调
+`meta::new_owner`。以前一律取守护进程的 uid（root）：`--allow-other` 时普通用户建的文件归 root，挂载有
+`default_permissions`，内核按存储的属主判权限，用户连自己刚建的文件都写不了、touch 不了；root 拥有的
+新文件还保留请求的 setuid/setgid 位。设置组 ID 的目录按 Linux `inode_init_owner`：子项取目录的组，新目录
+保留该位，非组员（非 root）建的组可执行文件去掉 S_ISGID；请求里没有附加组，只靠附加组入组的用户也会被去掉
+（偏安全）。读父目录属性走目录属性缓存（`--dir-attr-ttl-ms`），只在请求者建时读。守卫：
+`crates/manager/tests/fuse_owner.rs`（真挂载，守护进程 root、`setpriv` 以 nobody 建文件 / 目录 / 链接 / 委托
+目录里 10 个文件与目录、在 2777 目录里建；消融红：存储路径不带请求者、本地路径不带请求者）。
+
 ### 打开计数（`FsState::open_here`）与租约槽位分开
 
 本挂载对一个文件开着几个 fd 记在 `open_here`（各分片共享；Open / Create 成功时加，RELEASE 减，委托目录的批交接

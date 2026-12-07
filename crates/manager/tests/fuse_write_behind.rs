@@ -80,7 +80,7 @@ async fn send<T: Send + 'static>(shards: &Shards, make: impl FnOnce(bridge::Repl
 
 /// Create `name`, write `len` bytes and close it; answered by now.
 async fn write_file(shards: &Shards, name: &str, len: usize) -> u64 {
-    let ino = send(shards, |reply| FsRequest::Create { parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
+    let ino = send(shards, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
         .await
         .expect("create")
         .1;
@@ -132,7 +132,7 @@ fn closes_answer_first_and_the_batch_lands_after() {
         }
 
         // fsync waits for durability, the close before it notwithstanding.
-        let ino = send(&shards, |reply| FsRequest::Create { parent: ROOT_INO, name: "synced".into(), mode: 0o644, flags: O_RDWR, reply })
+        let ino = send(&shards, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: "synced".into(), mode: 0o644, flags: O_RDWR, reply })
             .await
             .expect("create")
             .1;

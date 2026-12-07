@@ -689,7 +689,13 @@ pub async fn mkdir(
     name: &OsStr,
     mode: u32,
 ) -> Result<(u64, InodeMeta)> {
-    let meta = new_dir_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    mkdir_by(state, parent, name, mode, crate::meta::Creator::Process).await
+}
+
+/// `mkdir` of a directory owned by `by`.
+pub async fn mkdir_by(state: &mut FsState, parent: u64, name: &OsStr, mode: u32, by: crate::meta::Creator) -> Result<(u64, InodeMeta)> {
+    let (uid, gid, mode) = crate::meta::new_owner(state, parent, by, mode, true).await?;
+    let meta = new_dir_meta(mode, uid, gid);
     let read = check_parent(state, parent).await?;
     let ino = create_child(state, parent, name, meta.clone(), DT_DIR).await?;
     state.known_dirs.insert(ino);
@@ -725,7 +731,13 @@ pub async fn create(
 /// `create` as inode `ino`, which the caller allocated (`meta::alloc_inode`)
 /// so it can take the inode's lease while the inode is written.
 pub async fn create_at(state: &mut FsState, parent: u64, name: &OsStr, mode: u32, ino: u64) -> Result<InodeMeta> {
-    let mut meta = new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    create_at_by(state, parent, name, mode, ino, crate::meta::Creator::Process).await
+}
+
+/// `create_at` of a file owned by `by`.
+pub async fn create_at_by(state: &mut FsState, parent: u64, name: &OsStr, mode: u32, ino: u64, by: crate::meta::Creator) -> Result<InodeMeta> {
+    let (uid, gid, mode) = crate::meta::new_owner(state, parent, by, mode, false).await?;
+    let mut meta = new_file_meta(mode, uid, gid);
     // Striped from the first byte: even a one-unit file then lands on its own
     // lane, not with every other small file on lane 0.
     meta.stripe = Some(crate::schema::FileStripe::for_new_file(&crate::geom::declared(state).await?, ino));
@@ -743,13 +755,19 @@ pub const MAX_SYMLINK_TARGET: usize = 4095;
 /// given, never checked or resolved. Like `create`, publishing the name is
 /// create-only.
 pub async fn symlink(state: &mut FsState, parent: u64, name: &OsStr, target: &[u8]) -> Result<(u64, InodeMeta)> {
+    symlink_by(state, parent, name, target, crate::meta::Creator::Process).await
+}
+
+/// `symlink` owned by `by`.
+pub async fn symlink_by(state: &mut FsState, parent: u64, name: &OsStr, target: &[u8], by: crate::meta::Creator) -> Result<(u64, InodeMeta)> {
     if target.is_empty() {
         return Err(anyhow!("ENOENT: empty symbolic link target"));
     }
     if target.len() > MAX_SYMLINK_TARGET || target.contains(&0) {
         return Err(anyhow!("ENAMETOOLONG: symbolic link target"));
     }
-    let meta = new_symlink_meta(target, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let (uid, gid, _) = crate::meta::new_owner(state, parent, by, 0o777, false).await?;
+    let meta = new_symlink_meta(target, uid, gid);
     let read = check_parent(state, parent).await?;
     let ino = create_child(state, parent, name, meta.clone(), DT_LNK).await?;
     touch_dir_mtime(state, parent, read).await;

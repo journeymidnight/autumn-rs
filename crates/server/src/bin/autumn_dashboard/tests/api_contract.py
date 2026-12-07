@@ -130,6 +130,20 @@ def run():
                 '--metrics-interval-secs', '1'])
             eventually(lambda: ready(dash))
             assert http('/') == PAGE.read_bytes(), 'served page must be from this build'
+            # Another site's page in the operator's browser: a form post needs no
+            # preflight, and a name resolving to the dashboard (DNS rebinding)
+            # sends that name as Host. Neither may reach autumn-op.
+            def refused(route, headers, body=None):
+                request = urllib.request.Request(f'http://127.0.0.1:{dash}{route}',
+                    data=body, headers=headers)
+                try:
+                    urllib.request.urlopen(request, timeout=10).close()
+                    raise AssertionError((route, headers, 'served'))
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 403, (route, headers, exc.code)
+            refused('/api/action', {'Content-Type': 'text/plain', 'Origin': 'http://evil.example'}, b'{"action":"rebalance"}')
+            refused('/api/action', {'Content-Type': 'application/json', 'Host': 'evil.example'}, b'{"action":"rebalance"}')
+            refused('/api/overview', {'Host': 'evil.example'})
             def overview_ready():
                 v = http('/api/overview')
                 return v if v.get('ps_servers') and v.get('partitions') and v['ps_servers'][0]['partition_count'] > 0 else None

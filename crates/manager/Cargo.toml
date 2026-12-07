@@ -92,6 +92,10 @@ name = "fuse_symlink"
 required-features = ["fuse-tests"]
 
 [[test]]
+name = "fuse_owner"
+required-features = ["fuse-tests"]
+
+[[test]]
 name = "fuse_shard_concurrency"
 required-features = ["fuse-tests"]
 

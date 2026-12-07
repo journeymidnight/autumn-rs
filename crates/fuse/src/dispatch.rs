@@ -607,9 +607,10 @@ pub async fn handle_request_in(
             parent,
             name,
             mode,
+            by,
             reply,
         } => {
-            let made = dir::mkdir(state, parent, &name, mode).await;
+            let made = dir::mkdir_by(state, parent, &name, mode, by).await;
             note_name(state, peers, parent, &name, changed(&made, |(ino, _)| dirent(*ino, DT_DIR)));
             let _ = reply.send(made.map(|(ino, meta)| inode_to_attr(ino, &meta)));
         }
@@ -695,6 +696,7 @@ pub async fn handle_request_in(
             name,
             mode,
             flags,
+            by,
             reply,
         } => {
             let result = async {
@@ -712,7 +714,7 @@ pub async fn handle_request_in(
                 let cluster = state.client.clone();
                 let id = state.client_id.clone();
                 let (created, acquired) = futures::join!(
-                    dir::create_at(state, parent, &name, mode, ino),
+                    dir::create_at_by(state, parent, &name, mode, ino, by),
                     lease::acquire(&cluster, &id, ino, req_mode)
                 );
                 let meta = match created {
@@ -784,8 +786,8 @@ pub async fn handle_request_in(
             note_name(state, peers, parent, &name, changed(&result, |_| dirent(ino, DT_REG)));
             let _ = reply.send(result);
         }
-        FsRequest::Symlink { parent, name, target, reply } => {
-            let made = dir::symlink(state, parent, &name, &target).await;
+        FsRequest::Symlink { parent, name, target, by, reply } => {
+            let made = dir::symlink_by(state, parent, &name, &target, by).await;
             note_name(state, peers, parent, &name, changed(&made, |(ino, _)| dirent(*ino, DT_LNK)));
             let _ = reply.send(made.map(|(ino, meta)| inode_to_attr(ino, &meta)));
         }

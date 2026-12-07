@@ -95,11 +95,11 @@ async fn send<T: Send + 'static>(m: &Mount, make: impl FnOnce(bridge::Reply<T>) 
 }
 
 async fn mkdir(m: &Mount, parent: u64, name: &str) -> u64 {
-    send(m, |reply| FsRequest::Mkdir { parent, name: name.into(), mode: 0o755, reply }).await.expect("mkdir").ino
+    send(m, |reply| FsRequest::Mkdir { by: autumn_fs::meta::Creator::Process, parent, name: name.into(), mode: 0o755, reply }).await.expect("mkdir").ino
 }
 
 async fn create(m: &Mount, parent: u64, name: &str) -> u64 {
-    let ino = send(m, |reply| FsRequest::Create { parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1;
+    let ino = send(m, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1;
     send(m, |reply| FsRequest::Release { ino, flags: O_RDWR, flush: true, reply }).await.expect("release");
     ino
 }
@@ -267,7 +267,7 @@ fn a_delegation_lost_under_a_write_is_dropped() {
         ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
         // A change written the stored way (a create or a mkdir is answered
         // locally and finds out only when its batch is refused).
-        send(&m, |reply| FsRequest::Symlink { parent: d, name: "after".into(), target: b"t".to_vec(), reply }).await.expect("symlink");
+        send(&m, |reply| FsRequest::Symlink { by: autumn_fs::meta::Creator::Process, parent: d, name: "after".into(), target: b"t".to_vec(), reply }).await.expect("symlink");
         let mut b = FsState::new(&mgr.to_string()).await.unwrap();
         dir::create(&mut b, d, OsStr::new("theirs"), 0o644).await.unwrap();
         assert!(lookup(&m, d, "theirs").await.is_some(), "answered from a set the delegation no longer covers");
@@ -312,7 +312,7 @@ fn two_shards_delegate_at_once() {
         for f in ["a", "b", "c"] {
             for d in [d1, d2] {
                 let (reply, rx) = bridge::reply_channel();
-                m.shards.send(FsRequest::Create { parent: d, name: f.into(), mode: 0o644, flags: O_RDWR, reply });
+                m.shards.send(FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: d, name: f.into(), mode: 0o644, flags: O_RDWR, reply });
                 waits.push(rx);
             }
         }
@@ -340,7 +340,7 @@ fn a_change_before_the_grant_is_read_not_replayed() {
         create(&m, d, "a").await;
         create(&m, d, "b").await;
         // Its close would queue behind the held delegation on the same shard.
-        let c = send(&m, |reply| FsRequest::Create { parent: d, name: "c".into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1;
+        let c = send(&m, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: d, name: "c".into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1;
         let until = Instant::now() + Duration::from_secs(5);
         while DELEGATE_TEST_HOLD.load(Relaxed) != 2 {
             assert!(Instant::now() < until, "the delegation never reached the hold");
@@ -388,7 +388,7 @@ async fn close(m: &Mount, ino: u64) {
 }
 
 async fn open_file(m: &Mount, parent: u64, name: &str) -> u64 {
-    send(m, |reply| FsRequest::Create { parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1
+    send(m, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent, name: name.into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create").1
 }
 
 /// The stored inode, if any.
@@ -795,7 +795,7 @@ fn a_failed_batch_is_settled_before_the_next_change() {
         close(&m, x).await;
         BATCH_TEST_STOP.store(2, Relaxed);
         // A symlink goes the stored way on the directory's own shard.
-        let l = send(&m, |reply| FsRequest::Symlink { parent: d, name: "l".into(), target: b"x".to_vec(), reply }).await.expect("symlink").ino;
+        let l = send(&m, |reply| FsRequest::Symlink { by: autumn_fs::meta::Creator::Process, parent: d, name: "l".into(), target: b"x".to_vec(), reply }).await.expect("symlink").ino;
         BATCH_TEST_STOP.store(0, Relaxed);
         assert!(p_empty(&mut probe, d).await, "the symlink wrote with the record unsettled");
         assert_eq!(named(&mut probe, d, "x").await, Some(x));
@@ -878,7 +878,7 @@ fn a_stored_change_sees_the_names_not_written_yet() {
         let d = delegated_dir(&m, "d").await;
         let x = open_file(&m, d, "x").await;
         close(&m, x).await;
-        let r = send(&m, |reply| FsRequest::Symlink { parent: d, name: "x".into(), target: b"t".to_vec(), reply }).await;
+        let r = send(&m, |reply| FsRequest::Symlink { by: autumn_fs::meta::Creator::Process, parent: d, name: "x".into(), target: b"t".to_vec(), reply }).await;
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("EEXIST")), "{:?}", r.map(|a| a.ino));
         assert_eq!(named(&mut probe, d, "x").await, Some(x));
     });
@@ -955,7 +955,7 @@ fn a_write_during_the_batch_lands_after_it() {
 // ── Local MKDIR ──
 
 async fn mkdir_req(m: &Mount, parent: u64, name: &str) -> anyhow::Result<u64> {
-    send(m, |reply| FsRequest::Mkdir { parent, name: name.into(), mode: 0o755, reply }).await.map(|a| a.ino)
+    send(m, |reply| FsRequest::Mkdir { by: autumn_fs::meta::Creator::Process, parent, name: name.into(), mode: 0o755, reply }).await.map(|a| a.ino)
 }
 
 /// A mkdir in a delegated directory is answered locally: the new directory
@@ -1069,7 +1069,7 @@ fn a_mkdir_while_the_delegation_is_asked_for_is_made_on_the_name_s_shard() {
         // barrier waits on the stalled shard.
         let names: Vec<String> = (0..64).map(|i| format!("f{i}")).filter(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != stall % 4).take(3).collect();
         for n in &names {
-            send(&m, |reply| FsRequest::Create { parent: d, name: n.clone().into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create");
+            send(&m, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: d, name: n.clone().into(), mode: 0o644, flags: O_RDWR, reply }).await.expect("create");
         }
         assert!(m.shards.delegations().is_on(d) && !m.shards.delegations().held(d), "not asked for");
         let n = (0..64)
@@ -1080,7 +1080,7 @@ fn a_mkdir_while_the_delegation_is_asked_for_is_made_on_the_name_s_shard() {
             })
             .unwrap();
         let (reply, rx) = bridge::reply_channel();
-        m.shards.send(FsRequest::Mkdir { parent: d, name: n.clone().into(), mode: 0o755, reply });
+        m.shards.send(FsRequest::Mkdir { by: autumn_fs::meta::Creator::Process, parent: d, name: n.clone().into(), mode: 0o755, reply });
         let until = Instant::now() + Duration::from_secs(5);
         let made = loop {
             if let Ok(r) = rx.try_recv() {
@@ -1343,7 +1343,7 @@ fn local_changes_are_answered_while_a_batch_is_written() {
             compio::time::sleep(Duration::from_millis(5)).await;
         }
         let (reply, rx) = bridge::reply_channel();
-        m.shards.send(FsRequest::Create { parent: d, name: "z".into(), mode: 0o644, flags: O_RDWR, reply });
+        m.shards.send(FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: d, name: "z".into(), mode: 0o644, flags: O_RDWR, reply });
         let made = reply_within(&rx, 2.0).await;
         let (reply, rx) = bridge::reply_channel();
         m.shards.send(FsRequest::SetAttr { ino: f, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None, reply });

@@ -19,6 +19,7 @@
 //! reports on its heartbeat) on its own, and keeps the history in memory for
 //! `/api/metrics` — see `metrics_store.rs`.
 
+mod guard;
 mod metrics_store;
 
 use std::cell::RefCell;
@@ -748,13 +749,19 @@ async fn policies_delete(cfg: &Config, body: Bytes) -> Response<Body> {
 
 const USAGE: &str = "usage: autumn-dashboard --cluster-secret-file <PATH> [options]";
 
-fn parse_args() -> Result<(Config, String, u16)> {
+fn parse_args() -> Result<(Config, String, u16, Vec<String>)> {
     let p = params();
     autumn_params::parse_or_exit(USAGE, &[p as &dyn Section], Positional::Refuse);
     // Fail at startup, not on the first click: autumn-op reads it per call.
     let secret = p.cluster_secret_file.get();
     let cluster_secret_file = secret.display().to_string();
     std::fs::metadata(&secret).map_err(|e| anyhow!("--cluster-secret-file {cluster_secret_file}: {e}"))?;
+    let allowed_hosts: Vec<String> =
+        p.allowed_hosts.get().split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    // The Host's port is stripped before the comparison, so a name with one would never match.
+    if let Some(h) = allowed_hosts.iter().find(|h| h.contains(':')) {
+        bail!("--allowed-hosts {h}: host names only, without a port (IP addresses are always served)");
+    }
     Ok((
         Config {
             manager: p.manager.get(),
@@ -766,6 +773,7 @@ fn parse_args() -> Result<(Config, String, u16)> {
         },
         p.listen.get(),
         p.port.get(),
+        allowed_hosts,
     ))
 }
 
@@ -777,7 +785,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let (cfg, listen, port) = parse_args()?;
+    let (cfg, listen, port, allowed_hosts) = parse_args()?;
     let cfg = Rc::new(cfg);
     let store = Rc::new(RefCell::new(MetricsStore::new(
         cfg.metrics_interval,
@@ -843,7 +851,16 @@ async fn main() -> Result<()> {
         .route("/api/policies/activate", activate_route)
         .route("/api/policies/upsert", upsert_route)
         .route("/api/policies/delete", delete_route)
-        .route("/api/metrics", metrics_route);
+        .route("/api/metrics", metrics_route)
+        .layer(axum::middleware::from_fn(move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let refused = guard::refusal(req.method(), req.headers(), &allowed_hosts);
+            async move {
+                match refused {
+                    Some(why) => json_resp(StatusCode::FORBIDDEN, serde_json::json!({ "error": why }).to_string()),
+                    None => next.run(req).await,
+                }
+            }
+        }));
 
     let listener = compio::net::TcpListener::bind(format!("{listen}:{port}")).await?;
     tracing::info!(

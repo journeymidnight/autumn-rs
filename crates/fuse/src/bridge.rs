@@ -178,6 +178,8 @@ pub enum FsRequest {
         parent: u64,
         name: OsString,
         mode: u32,
+        /// Who the new inode belongs to: the request's caller.
+        by: autumn_fs::meta::Creator,
         reply: Reply<fuser::FileAttr>,
     },
     Rmdir {
@@ -204,6 +206,7 @@ pub enum FsRequest {
         name: OsString,
         mode: u32,
         flags: i32,
+        by: autumn_fs::meta::Creator,
         reply: Reply<(fuser::FileAttr, u64)>, // (attr, fh)
     },
     Unlink {
@@ -221,6 +224,7 @@ pub enum FsRequest {
         parent: u64,
         name: OsString,
         target: Vec<u8>,
+        by: autumn_fs::meta::Creator,
         reply: Reply<fuser::FileAttr>,
     },
     Readlink {

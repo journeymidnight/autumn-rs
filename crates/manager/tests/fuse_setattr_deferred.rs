@@ -60,7 +60,7 @@ async fn call<T: Send + 'static>(state: &mut FsState, make: impl FnOnce(bridge::
 }
 
 async fn create(state: &mut FsState, name: &str) -> anyhow::Result<u64> {
-    call(state, |reply| FsRequest::Create { parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
+    call(state, |reply| FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply })
         .await
         .map(|(_, ino)| ino)
 }

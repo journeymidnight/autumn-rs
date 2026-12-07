@@ -169,7 +169,7 @@ impl Filesystem for AutumnFs {
 
     fn mkdir(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -180,6 +180,7 @@ impl Filesystem for AutumnFs {
             parent,
             name: name.to_owned(),
             mode,
+            by: caller(req),
             reply: self.reply(move |res| match res {
                 Ok(attr) => reply.entry(&ttl(), &attr, 0),
                 Err(e) => {
@@ -266,11 +267,12 @@ impl Filesystem for AutumnFs {
         });
     }
 
-    fn symlink(&mut self, _req: &Request<'_>, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
+    fn symlink(&mut self, req: &Request<'_>, parent: u64, link_name: &OsStr, target: &Path, reply: ReplyEntry) {
         self.submit(FsRequest::Symlink {
             parent,
             name: link_name.to_owned(),
             target: target.as_os_str().as_bytes().to_vec(),
+            by: caller(req),
             reply: self.reply(move |res| match res {
                 Ok(attr) => reply.entry(&ttl(), &attr, 0),
                 Err(e) => reply.error(err_to_errno(&e)),
@@ -287,7 +289,7 @@ impl Filesystem for AutumnFs {
 
     fn create(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         mode: u32,
@@ -300,6 +302,7 @@ impl Filesystem for AutumnFs {
             name: name.to_owned(),
             mode,
             flags,
+            by: caller(req),
             reply: self.reply(move |res| match res {
                 Ok((attr, fh)) => reply.created(&ttl(), &attr, 0, fh, 0),
                 Err(e) => reply.error(err_to_errno(&e)),
@@ -552,4 +555,9 @@ fn err_to_errno(e: &anyhow::Error) -> i32 {
         tracing::warn!("fuse op → EIO (unmapped error): {msg}");
         libc::EIO
     }
+}
+
+/// The owner of what a request creates.
+fn caller(req: &Request<'_>) -> autumn_fs::meta::Creator {
+    autumn_fs::meta::Creator::Caller { uid: req.uid(), gid: req.gid() }
 }

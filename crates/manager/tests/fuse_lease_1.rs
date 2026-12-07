@@ -505,7 +505,7 @@ async fn dispatch_create(
     flags: i32,
 ) -> anyhow::Result<(autumn_fuse::fuser::FileAttr, u64)> {
     let (tx, rx) = bridge::reply_channel::<(autumn_fuse::fuser::FileAttr, u64)>();
-    let req = bridge::FsRequest::Create {
+    let req = bridge::FsRequest::Create { by: autumn_fs::meta::Creator::Process,
         parent,
         name: name.into(),
         mode: 0o644,

@@ -94,16 +94,16 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
         return in_new_dir(state, d, sub, req).await;
     }
     match req {
-        Create { parent, name, mode, flags, reply } if d.holds(state, parent) => {
+        Create { parent, name, mode, flags, by, reply } if d.holds(state, parent) => {
             // Owned by the shard its name hashes to, as without delegation;
             // served here until its batch hands it over.
             let owner = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
-            match create(state, d, parent, &name, mode, flags, owner).await {
+            match create(state, d, parent, &name, mode, flags, by, owner).await {
                 Ok(Some((ino, m))) => {
                     reply.send(Ok((inode_to_attr(ino, &m), ino)));
                 }
                 // The delegation went while the number was taken.
-                Ok(None) => return Some(Create { parent, name, mode, flags, reply }),
+                Ok(None) => return Some(Create { parent, name, mode, flags, by, reply }),
                 Err(e) => {
                     reply.send(Err(e));
                 }
@@ -153,13 +153,13 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
         // name hashes to; delegated in turn, its names live there, and every
         // subdirectory of one delegated directory would otherwise share its
         // shard.
-        Mkdir { parent, name, mode, reply } if d.holds(state, parent) => {
+        Mkdir { parent, name, mode, by, reply } if d.holds(state, parent) => {
             let owner = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
-            match make_dir(state, d, parent, &name, mode, owner).await {
+            match make_dir(state, d, parent, &name, mode, by, owner).await {
                 Ok(Some((ino, m))) => {
                     reply.send(Ok(inode_to_attr(ino, &m)));
                 }
-                Ok(None) => return Some(Mkdir { parent, name, mode, reply }),
+                Ok(None) => return Some(Mkdir { parent, name, mode, by, reply }),
                 Err(e) => {
                     reply.send(Err(e));
                 }
@@ -168,9 +168,9 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
             None
         }
         // Asked for, not held: made the stored way, on the name's shard.
-        Mkdir { parent, name, mode, reply } if d.is_on(parent) && peers.me == d_shard(peers, parent) => {
+        Mkdir { parent, name, mode, by, reply } if d.is_on(parent) && peers.me == d_shard(peers, parent) => {
             let to = crate::shard::name_shard(parent, &name, peers.txs.len() as u64);
-            let req = Mkdir { parent, name, mode, reply };
+            let req = Mkdir { parent, name, mode, by, reply };
             if to == peers.me {
                 return Some(req);
             }
@@ -375,12 +375,13 @@ async fn in_new_dir(state: &mut FsState, d: &Rc<Delegations>, sub: u64, req: FsR
 }
 
 /// `None`: the delegation went meanwhile; the mkdir goes the stored way.
-async fn make_dir(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
+async fn make_dir(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, by: meta::Creator, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
     if d.held_name(parent, name).is_some() {
         return Err(anyhow!("EEXIST"));
     }
+    let (uid, gid, mode) = meta::new_owner(state, parent, by, mode, true).await?;
     let ino = meta::alloc_inode_for(state, owner).await?;
-    let m = meta::new_dir_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let m = meta::new_dir_meta(mode, uid, gid);
     if !d.change_local(parent, name.as_encoded_bytes(), Some(DirentValue { child_inode: ino, file_type: DT_DIR })) {
         return Ok(None);
     }
@@ -391,13 +392,15 @@ async fn make_dir(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &
 }
 
 /// `None`: the delegation went meanwhile; the create goes the stored way.
-async fn create(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
+#[allow(clippy::too_many_arguments)]
+async fn create(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi::OsStr, mode: u32, flags: i32, by: meta::Creator, owner: u64) -> Result<Option<(u64, InodeMeta)>> {
     if d.held_name(parent, name).is_some() {
         return Err(anyhow!("EEXIST"));
     }
+    let (uid, gid, mode) = meta::new_owner(state, parent, by, mode, false).await?;
     let ino = meta::alloc_inode_for(state, owner).await?;
     let geom = autumn_fs::geom::declared(state).await?;
-    let mut m = meta::new_file_meta(mode, unsafe { libc::getuid() }, unsafe { libc::getgid() });
+    let mut m = meta::new_file_meta(mode, uid, gid);
     m.stripe = Some(autumn_fs::schema::FileStripe::for_new_file(&geom, ino));
     if !d.change_local(parent, name.as_encoded_bytes(), Some(DirentValue { child_inode: ino, file_type: DT_REG })) {
         return Ok(None);

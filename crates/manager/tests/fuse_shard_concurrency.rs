@@ -40,7 +40,7 @@ async fn boot_cluster(mgr_addr: std::net::SocketAddr, n1: std::net::SocketAddr, 
 /// Create `name` in the root through the shards; its inode.
 async fn create(shards: &Shards, name: &str) -> u64 {
     let (reply, rx) = bridge::reply_channel();
-    shards.send(FsRequest::Create { parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply });
+    shards.send(FsRequest::Create { by: autumn_fs::meta::Creator::Process, parent: ROOT_INO, name: name.into(), mode: 0o644, flags: O_RDWR, reply });
     let (_, ino) = wait(rx, Duration::from_secs(10)).await.expect("create reply").expect("create");
     ino
 }
