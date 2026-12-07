@@ -1410,3 +1410,79 @@ fn local_writes_of_every_shape_keep_their_bytes() {
         assert_eq!(stored_inode(&mut probe, f).await.expect("stored").size, 11);
     });
 }
+
+/// Everything changed before an FSYNCDIR is written before it answers,
+/// including the batch that starts on its own when the one in flight lands
+/// (the changes made meanwhile): here that batch fails, so the fsync must
+/// answer EIO, not success with the batch still out.
+#[test]
+fn fsyncdir_waits_for_the_batch_started_when_the_one_in_flight_lands() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD, BATCH_TEST_STOP};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(283).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        create(&m, d, "y").await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Made while y's batch is out: the next batch's.
+        create(&m, d, "z").await;
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::FsyncDir { ino: d, reply });
+        compio::time::sleep(Duration::from_millis(100)).await;
+        // The held batch is past this step; the next one stops there.
+        BATCH_TEST_STOP.store(2, Relaxed);
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        let r = wait(rx).await;
+        BATCH_TEST_STOP.store(0, Relaxed);
+        assert!(r.is_err(), "fsyncdir answered before the batch holding z landed (it then failed)");
+    });
+}
+
+/// A give-back that meets a batch in flight waits for everything, the
+/// batch `finish_batch` starts from what waited meanwhile included: nothing
+/// is reported lost and both names are stored. Giving the delegation back
+/// under a live batch moves the name's version at the partition, so that
+/// batch's writes are fenced and its names are given up (the shape seen in
+/// a 4-mount run: "changes were lost" and "lease epoch N is not admitted"
+/// in the same millisecond). `Undelegate` is what a recall event forwards
+/// (`Delegations::lease_event`); sent here so the interleaving is exact.
+#[test]
+fn a_give_back_during_a_batch_loses_nothing() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(284).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let p = create(&m, d, "p").await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Made while p's batch is out: the batch `finish_batch` starts.
+        let q = create(&m, d, "q").await;
+        let lost_before = autumn_fuse::deleg::LOST_TOTAL.load(Relaxed);
+        m.shards.send(FsRequest::Undelegate { dir: d, recalled: true });
+        compio::time::sleep(Duration::from_millis(200)).await;
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        let until = Instant::now() + Duration::from_secs(10);
+        while m.shards.delegations().held(d) {
+            assert!(Instant::now() < until, "the delegation was not given back");
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(autumn_fuse::deleg::LOST_TOTAL.load(Relaxed), lost_before, "changes were reported lost");
+        assert_eq!(named(&mut probe, d, "p").await, Some(p));
+        assert_eq!(named(&mut probe, d, "q").await, Some(q), "the batch started when the first one landed was fenced");
+    });
+}

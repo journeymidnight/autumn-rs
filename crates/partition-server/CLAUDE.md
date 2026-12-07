@@ -815,6 +815,23 @@ grant (an old delegation's intent record the new holder's read missed).
   (`a_flushing_holder_holds_its_deposition_off_up_to_the_cap`); a forced
   WRITE's writer cannot. The SDK sends that heartbeat
   (`lease_heartbeat_flushing`).
+- **A recalled directory is delegated to no one for a while**
+  (`Registry::contended`, `--lease-deleg-contended-ms`, 30 s; 0 turns it
+  off): a recall of a DIR_DELEG records the name, and until the window ends
+  every DIR_DELEG request for it is `Conflict` — the holder's own renewal
+  excepted (it still holds the writer slot). Nothing else is affected:
+  DIR_MUTATE, WRITE and EXCLUSIVE are decided as before, and a client
+  refused a delegation only loses the optimisation (the fuse client backs
+  off and goes the stored way). Why: clients changing one directory in turn
+  each took the delegation and were each recalled, 0.2-1 s a hand-over —
+  four mounts making subdirectories in one parent ran 852 files/s delegated
+  against 1268 undelegated. Every recall counts, an EXCLUSIVE's included (a
+  settlement, a rename over the directory), so one of those also leaves it
+  undelegated for the window; a delegation that merely lapsed does not
+  (`tick`'s expiry is not a recall). The table is memory only (an open
+  forgets it, so one more hand-over at most) and pruned by `tick`. Test
+  `a_recalled_directory_is_delegated_to_no_one_for_a_while`; ablations red:
+  not recording in `recall`, not checking in `acquire`.
 - **`pending_suffix`**: after the grant the partition reads the keys under
   `name ++ pending_suffix` (`read_pending`: a range, then each value; at most
   `MAX_PENDING_KEYS`), so a key written before the grant is found. Any found,

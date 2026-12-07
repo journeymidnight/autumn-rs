@@ -727,9 +727,18 @@ struct Outcome {
 /// needs the directory or a file as stored). A batch that fails gives the
 /// delegation up: the record it left is settled by the directory's next
 /// holder.
+/// Ends because nothing adds to `dir`'s batch while this awaits: every
+/// local change of a delegated directory is made on its own shard
+/// (`Delegations::change_local`, called from `local_here` alone), and that
+/// is this shard, held by this await.
 pub async fn write_all(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
     loop {
         land(state, d, dir).await?;
+        // `finish_batch` starts one itself from what waited meanwhile, which
+        // leaves nothing pending and a batch out.
+        if d.flights.borrow().contains_key(&dir) {
+            continue;
+        }
         if d.pending(dir) == 0 {
             return Ok(());
         }

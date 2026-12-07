@@ -242,7 +242,12 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；丢�
 够不到目录所在分区时不再从内存答，请求等。
 
 - **何时委托**：`Shards::send` 路由时数改名字的请求（CREATE / MKDIR / SYMLINK / UNLINK / RMDIR、同目录
-  RENAME），同一目录 1 s 内第 3 个就把它标成"申请中"。从这一刻起这个目录的按名字请求（LOOKUP、上面这些）
+  RENAME），同一目录 1 s 内第 3 个就把它标成"申请中"。被召回过的目录在
+  `--lease-deleg-contended-ms`（分区侧，30 s）内谁都申请不到（partition-server CLAUDE.md "Leases issued by this
+  partition"）：几个挂载轮流改一个目录时，委托以前在它们之间来回交接，每次 0.2–1 s。实测 4 挂载各在同一父目录下现建子目录
+  852 → 1054 / 1764 / 2239 files/s（三轮；关委托 1268，波动大：三轮都高于 852，两轮高于关委托）；预先建好目录
+  2926 / 4030 / 4364、`cp -a` 1249 / 1344 / 1467、1 挂载 8 写者 2293 / 1688 / 1713、两个挂载轮流写一个目录
+  171 / 174 / 187（基本不变：它每轮都换写者，窗口一过又交接）。从这一刻起这个目录的按名字请求（LOOKUP、上面这些）
   都路由到目录自己的分片（`ino_shard(dir)`）；READDIR 本来就按目录 ino 路由到那里。
 - **先等别的分片**：一个独立任务（不在分片上，否则两个分片同时申请会互等 `Barrier`，各卡到超时）向每个
   分片发两轮 `Barrier`、等它们答完：标记之前路由到别处的请求，连同它们转给另一个分片的那一半（UNLINK /
@@ -343,7 +348,13 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；丢�
   顺序补记录），落地后经 `FsRequest::BatchDone` 回到目录分片交接文件（`Adopt`、`born`；失败时放回名字、归还、报丢失），
   期间攒下的改动接着写下一批。定时器与攒满触发的批不等（攒满时已有在写的才等它，内存有界）；需要存储状态的
   （`DelegCommit { wait }`、FSYNCDIR、归还、Destroy、存储路径的改动、要先写批的本地改动）用 `write_all` 等在途的批、
-  再写剩下的。在写的批里的文件留在 `local`（`flying` 是发出去的字节，READ 从它答，`data` 已空）：WRITE、OPEN、改 size
+  再写剩下的——落地后还要再看一次有没有在途的批：`finish_batch` 自己会把期间攒下的改动开成新的一批，这时待写为空而批在
+  飞，只看待写就会提前返回（自查发现，`fsyncdir_waits_for_the_batch_started_when_the_one_in_flight_lands` 修前红）。
+  **这条路会丢数据**：召回时 `undelegate` 也走 `write_all`，提前返回就会在批还在飞时归还委托，归还把名字的 version 推进
+  （`Pending::Drop` 置 `e.version`，`admits` 比较它），那批的写入全被围栏拒绝、名字按丢失报出。4 挂载轮流写同一目录的实测
+  里偶发丢文件（2/4 轮，cp 全退 0 ⇒ 静默），日志正是"changes were lost"与"lease epoch N is not admitted"同毫秒。守卫
+  `a_give_back_during_a_batch_loses_nothing`（直接发 `Undelegate`，召回事件的送达时机不定；消融红）。那个多挂载复现本身
+  窗口太窄、不能当判据（消融它也绿），所以归因靠代码链加这个确定性测试。在写的批里的文件留在 `local`（`flying` 是发出去的字节，READ 从它答，`data` 已空）：WRITE、OPEN、改 size
   的 SETATTR 先等批落地，之后作为已存储的文件走普通路径；只改属性的 SETATTR 本地答，同时记进 `Patch`，批后作为
   SETATTR 排给文件的归属分片（每个字段最后一次的值）；没开着的这类文件被删时留在 `local`，批后成为已存储文件，由
   下一批删名字、回收。不等的批不带还开着写 fd 的新文件（之后还要写，带上就得等），连同只指向它的新名字留给下一批，

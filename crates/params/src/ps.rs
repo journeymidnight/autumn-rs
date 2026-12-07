@@ -187,6 +187,11 @@ crate::params! {
         /// it is flushing is deposed at the latest this long after the
         /// recall. Below the client RPC timeout (30 s).
         lease_recall_cap_ms: u64 = 20_000, [0, 600_000];
+        /// After a directory delegation is recalled (another client changed
+        /// the directory), no one is delegated that directory for this long:
+        /// clients changing it in turn would otherwise each take it and each
+        /// be recalled. 0: no wait.
+        lease_deleg_contended_ms: u64 = 30_000, [0, 600_000];
         /// After a partition opens, no WRITE or EXCLUSIVE is granted on an
         /// existing key for this long: readers from before the open register
         /// again first. At least the client heartbeat interval (5 s).

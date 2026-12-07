@@ -179,6 +179,9 @@ fn an_unreleased_delegation_is_deposed_after_the_grace_or_the_cap() {
     let grace = Duration::from_millis(1000);
     let cap = Duration::from_millis(3000);
     autumn_partition_server::params().lease_recall_cap_ms.set(cap.as_millis() as u64);
+    // The subject is the deposition, and the holder takes the delegation
+    // again right after one: no contended window (`Registry::contended`).
+    autumn_partition_server::params().lease_deleg_contended_ms.set(0);
     let c = served("uuid-dir-leases-3", grace);
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let client = std::rc::Rc::new(client(&c).await);

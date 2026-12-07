@@ -9811,6 +9811,7 @@ async fn recover_partition(
         Duration::from_secs(params().lease_ttl_secs.get()),
         Duration::from_millis(params().lease_revoke_grace_ms.get()),
         Duration::from_millis(params().lease_recall_cap_ms.get()),
+        Duration::from_millis(params().lease_deleg_contended_ms.get()),
         lease_now,
     );
     for r in &meta_records {

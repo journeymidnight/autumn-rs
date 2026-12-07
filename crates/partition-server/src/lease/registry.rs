@@ -365,6 +365,13 @@ pub(crate) struct Registry {
     /// How long a recalled DIR_DELEG holder that keeps flushing may hold its
     /// deposition off, from the recall.
     pub recall_cap: Duration,
+    /// How long a directory whose delegation was recalled is delegated to
+    /// no one (`contended`).
+    pub deleg_contended: Duration,
+    /// Directories whose delegation was recalled, until when no DIR_DELEG
+    /// is granted on them. Memory only: an open forgets them (one more
+    /// hand-over at most).
+    contended: HashMap<Vec<u8>, Instant>,
     /// After an open: no WRITE / EXCLUSIVE on an existing key before this,
     /// so readers that held the name before can register again.
     pub grace_until: Instant,
@@ -376,7 +383,7 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    pub(crate) fn new(ttl: Duration, revoke_grace: Duration, recall_cap: Duration, now: Instant) -> Self {
+    pub(crate) fn new(ttl: Duration, revoke_grace: Duration, recall_cap: Duration, deleg_contended: Duration, now: Instant) -> Self {
         Registry {
             entries: HashMap::new(),
             seq: 0,
@@ -387,6 +394,8 @@ impl Registry {
             ttl,
             revoke_grace,
             recall_cap,
+            deleg_contended,
+            contended: HashMap::new(),
             grace_until: now,
             invalidations: Vec::new(),
             reopen: None,
@@ -441,6 +450,16 @@ impl Registry {
         }
         if self.busy(name) {
             return Acquired::Busy;
+        }
+        // A directory recalled lately is changed by several clients in turn.
+        // Asked of this name alone, and only for a delegation: `acquire` is
+        // the partition thread's, every CREATE and OPEN goes through it.
+        if mode == MODE_DIR_DELEG && self.contended.get(name).is_some_and(|until| *until > now) {
+            // Its holder's renewal is not a new delegation.
+            let renewing = self.entries.get(name).and_then(|e| e.writer.as_ref()).is_some_and(|w| w.client == client && w.mode == MODE_DIR_DELEG);
+            if !renewing {
+                return Acquired::Conflict("a directory another client changed lately");
+            }
         }
         let in_grace = now < self.grace_until && key_exists;
         let grace_left = self.grace_until.saturating_duration_since(now);
@@ -554,6 +573,14 @@ impl Registry {
                 let held = self.entries.get_mut(name).and_then(|e| e.writer.as_mut()).expect("the writer recalled");
                 held.pending_revoke_at = Some(now + grace);
                 held.recall_since = Some(now);
+                if held.mode == MODE_DIR_DELEG {
+                    self.contended.insert(name.to_vec(), now + self.deleg_contended);
+                    // `tick` prunes, but it does not run while the partition
+                    // is frozen for a split or a merge.
+                    if self.contended.len() > 4096 {
+                        self.contended.retain(|_, until| *until > now);
+                    }
+                }
                 let ev = Event { name: name.to_vec(), version: grace.as_millis() as u64, kind: EVENT_WILL_REVOKE_IN };
                 self.inbox(w.client, now).push(ev);
                 Acquired::Recalling { eta: grace }
@@ -720,6 +747,7 @@ impl Registry {
             let rec = self.next_rec();
             drops.push(self.record(Pending::Drop { rec, name, why: DropWhy::Revoked }, true));
         }
+        self.contended.retain(|_, until| *until > now);
         let turns = turns.borrow();
         self.entries.retain(|name, e| !e.idle() || turns.held.contains_key(name));
         drop(turns);
@@ -985,10 +1013,11 @@ mod tests {
     const TTL: Duration = Duration::from_secs(30);
     const FORCE: Duration = Duration::from_secs(5);
     const CAP: Duration = Duration::from_secs(20);
+    const CONTENDED: Duration = Duration::from_secs(60);
 
     fn reg() -> (Registry, Instant) {
         let now = Instant::now();
-        (Registry::new(TTL, FORCE, CAP, now), now)
+        (Registry::new(TTL, FORCE, CAP, CONTENDED, now), now)
     }
 
     /// Grant a writer mode through its record, as the write loop would.
@@ -1493,6 +1522,46 @@ mod tests {
         assert!(r.entries.get(&b"d"[..]).is_none_or(|e| e.mutators.is_empty()), "the deposed holder kept its DIR_MUTATE");
         granted(r.acquire(b"d", B, M, false, false, now + FORCE));
         assert!(matches!(r.acquire(b"d", B, X, false, false, now + FORCE), Acquired::Record(_)), "own DIR_MUTATE only");
+    }
+
+    /// A directory whose delegation was recalled is delegated to no one for
+    /// a while, its recalled holder included: clients changing it in turn
+    /// would each take it and each be recalled. Another directory is not
+    /// held back, and after the window the directory is delegated again.
+    #[test]
+    fn a_recalled_directory_is_delegated_to_no_one_for_a_while() {
+        let c = ClientKey { kind: 1, uuid: [0xc; 16] };
+        let (mut r, now) = reg();
+        grant(&mut r, b"d", A, D, now);
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now), Acquired::Recalling { .. }));
+        let Released::Record(rel) = r.release(b"d", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        granted(r.acquire(b"d", B, M, false, false, now));
+        // B's DIR_MUTATE lapsed: nothing but the recall holds a delegation off.
+        let t = now + TTL + Duration::from_secs(1);
+        r.tick(t);
+        assert!(r.entries.get(&b"d"[..]).is_none_or(|e| e.mutators.is_empty()));
+        assert!(matches!(r.acquire(b"d", c, D, false, false, t), Acquired::Conflict(_)));
+        assert!(matches!(r.acquire(b"d", A, D, false, false, t), Acquired::Conflict(_)));
+        grant(&mut r, b"e", c, D, t);
+        // Nothing else is held back by the window.
+        granted(r.acquire(b"d", c, M, false, false, t));
+        assert!(matches!(r.acquire(b"d", c, X, false, false, t), Acquired::Record(_)));
+        assert!(matches!(r.acquire(b"f", c, MODE_WRITE, false, false, t), Acquired::Record(_)));
+        let later = now + CONTENDED + Duration::from_secs(1);
+        r.tick(later);
+        grant(&mut r, b"d", c, D, later);
+
+        // 0: no window at all.
+        let now = Instant::now();
+        let mut r = Registry::new(TTL, FORCE, CAP, Duration::ZERO, now);
+        grant(&mut r, b"d", A, D, now);
+        assert!(matches!(r.acquire(b"d", B, M, false, false, now), Acquired::Recalling { .. }));
+        let Released::Record(rel) = r.release(b"d", A) else { panic!() };
+        r.apply(&rel.pending, now);
+        drop(rel);
+        grant(&mut r, b"d", B, D, now);
     }
 
     /// A recalled delegation's holder that reports it is flushing pushes its

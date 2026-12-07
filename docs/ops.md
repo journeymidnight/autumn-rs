@@ -1552,7 +1552,12 @@ loopback TCP, 3 ENs): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
 3086-3298, 8 writers in a directory each ~580 -> 706-806; a tree of 20
 directories x 31 small files: `cp -a` ~970 -> 1700-2160, `rm -r` ~1250 ->
 2900-3000. Directories made in a delegated directory are answered at once
-too; the first change inside a new one waits for its parent's batch.
+too; the first change inside a new one waits for its parent's batch. A batch
+is written in the background, so the mount goes on answering changes while it
+lands (`cp -a` 342 undelegated -> 1344 files/s). A directory several clients
+change in turn is delegated to none of them for
+`--lease-deleg-contended-ms` after a recall, which is why one mount's
+delegation of a shared directory stops coming back.
 
 By hand, with two mounts of one cluster (`A` with `--dir-delegation true`,
 `B` without):
@@ -6545,6 +6550,9 @@ autumn-ps flags (startup only): `--lease-ttl-secs` (30),
 `--lease-recall-cap-ms` (20000, below the client RPC timeout: a recalled
 directory delegation that keeps reporting it is flushing is deposed at the
 latest this long after the recall),
+`--lease-deleg-contended-ms` (30000, 0 = off: after a directory delegation is
+recalled, that directory is delegated to no one for this long, so clients
+changing it in turn do not take and lose it one after another),
 `--lease-grace-ms` (6000, after a partition opens no WRITE / EXCLUSIVE on an
 existing key for this long), `--lease-validate-ttl-ms` (5000, below half the
 lease TTL: how long another partition may act on one confirmation of a
