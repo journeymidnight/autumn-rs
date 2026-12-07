@@ -242,7 +242,7 @@ passes=$(cat "$WORK/reader.progress" 2>/dev/null || echo 0)
 closes=$(cat "$WORK/writer.progress" 2>/dev/null || echo 0)
 # The poll loop's per-event line (queued for the kernel, not proof of delivery;
 # LIVE is what proves the notifies kept draining).
-events=$(grep -c 'lease_tasks.* invalidation ' "$WORK/fuse_r.log" 2>/dev/null); events=${events:-0}
+events=$(grep -c 'lease_tasks.* lease event' "$WORK/fuse_r.log" 2>/dev/null); events=${events:-0}
 say "reader passes=$passes writer closes=$closes invalidation events at the reader mount=$events"
 [ -s "$WORK/reader.bad" ] && fail "reader saw wrong bytes: $(head -3 "$WORK/reader.bad")"
 # Without a steady stream of events, and notifies that actually landed, the run
@@ -271,9 +271,9 @@ REFAULT
     READER=$!; disown "$READER"
     # A round whose mount never saw notifies tests nothing: wait for them.
     for i in $(seq 1 40); do
-      [ "$(grep -c 'lease_tasks.* invalidation ' "$WORK/fuse_r$r.log" 2>/dev/null)" -ge 100 ] && break; sleep 0.25
+      [ "$(grep -c 'lease_tasks.* lease event' "$WORK/fuse_r$r.log" 2>/dev/null)" -ge 100 ] && break; sleep 0.25
     done
-    [ "$(grep -c 'lease_tasks.* invalidation ' "$WORK/fuse_r$r.log" 2>/dev/null)" -ge 100 ] \
+    [ "$(grep -c 'lease_tasks.* lease event' "$WORK/fuse_r$r.log" 2>/dev/null)" -ge 100 ] \
       || { fail "TERM round $r: the fresh reader mount saw < 100 invalidation events in 10 s; the round would test nothing"; return 1; }
   fi
   kill -TERM "$FUSE_R"
