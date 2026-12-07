@@ -99,6 +99,9 @@ $AC get mykey                                       # → hello
 - `autumn-fuse`: a POSIX mount for models, datasets and checkpoints.
 - Reads go through the kernel page cache and the daemon's own parallel
   readahead.
+- New files in a busy directory are written in batches, so creating many
+  small files is fast; `fsync` is the point at which a file is durable (a
+  plain close is not), as on a local file system.
 - A HuggingFace cache works as is, symbolic links included:
   `hf download <repo> --cache-dir /mnt/autumn/hf`.
 - The same tree without a mount: `autumn.Fs.connect("127.0.0.1:9001")` in

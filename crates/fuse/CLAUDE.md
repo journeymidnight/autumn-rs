@@ -234,7 +234,11 @@ fs 13 个分区时单进程 `cp -a` 600 个文件（交替三轮）：分片提�
 fsync 回复时已持久；Destroy 写出队列并执行 RELEASE，消融 Destroy 不先写出 → 租约冲突红；同批每个文件
 各自围栏，消融整批一个租约 → 另一文件被拒红）。
 
-## 目录委托（`deleg.rs`，`--dir-delegation`，默认关）
+## 目录委托（`deleg.rs`，`--dir-delegation`，默认开）
+
+用户 2026-12-07 定为默认开（单进程目标 3000–6000 files/s 未达，`cp -a` ~1300–1500；理由与实测见下）。
+`--dir-delegation false` 关掉。测非委托路径的测试（`fuse_write_behind`、`fuse_shard_forwarding`、`fuse_shard_concurrency`）显式关它：
+委托开时根目录改 3 次就被委托，按 inode 分片转发和 write-behind 就不走了。
 
 设计见 fs 目录委托设计页第 5–7 节（PS 侧模式见 partition-server CLAUDE.md "Leases issued by this
 partition"）。名字查询本地答；文件的 CREATE / UNLINK / 同目录 RENAME 和 MKDIR 本地答、批量写出（`local.rs`）；
@@ -423,8 +427,7 @@ SYMLINK、RMDIR、LINK、跨目录与涉及目录的 RENAME 仍同步写；丢�
   没有能区分的测试；丢委托（`drop_dir`：批失败、槽位丢失、`unsure`）时目录分片上这些文件的 lookup 计数留着不清
   （只是表项）；没写出就被删的本地文件在删时清掉。SIGTERM 关停时 Destroy 同时到各分片，目录分片
   批后转给归属分片的请求和 `Adopt` 可能落在归属分片的 Destroy 之后被丢（答 EIO，租约靠 TTL 过期）。
-- **代价**：被委托目录的所有名字请求在一个分片上串行，同一目录多个写者时比按名字分片慢（推断，未测；
-  默认关）；没有预取 inode，LOOKUP 命中时属性仍读一次 inode；每次委托两轮
+- **代价**：被委托目录的所有名字请求在一个分片上串行，同一目录多个写者时比按名字分片慢（推断，未测）；没有预取 inode，LOOKUP 命中时属性仍读一次 inode；每次委托两轮
   `Barrier` 加一次全量扫描。
 - 本地改动的测试（同一文件）：20 个文件建、写、改权限、关闭，写出前存储里没有、本地答得出，一个批全部写出；
   rename、覆盖式 rename、unlink 随批写出，失去最后名字的 inode 被回收；召回先写批，别的客户端看得到挂载的名字；
@@ -913,7 +916,7 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 `--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
 到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性
 缓存，0 = 每次读，见「每个小文件的串行往返」）、`--write-behind`（关）及其 `-files` / `-bytes` /
-`-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、`--dir-delegation`（关，见「目录委托」）、
+`-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、`--dir-delegation`（开，见「目录委托」）、
 `--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。

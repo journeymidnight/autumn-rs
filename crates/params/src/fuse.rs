@@ -57,7 +57,7 @@ crate::params! {
         /// Delegate to this mount a directory it keeps changing: its names
         /// are read once and LOOKUP / READDIR answered from them until
         /// another client changes it.
-        dir_delegation: bool = false;
+        dir_delegation: bool = true;
         /// How long a delegated directory's first local change waits for
         /// others to join its batch.
         deleg_batch_delay_ms: u64 = 2, [0, 10_000];

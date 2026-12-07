@@ -52,6 +52,8 @@ async fn mount(mgr_addr: std::net::SocketAddr) -> Shards {
     p.write_behind.set(true);
     // Long enough to look before the batch goes out on its own.
     p.write_behind_delay_ms.set(1000);
+    // Write-behind is the path of files in directories not delegated.
+    p.dir_delegation.set(false);
     let mut base = FsState::new(&mgr_addr.to_string()).await.expect("FsState::new");
     dispatch::init_root(&mut base).await.expect("init_root");
     base.pipelined_writes = true;

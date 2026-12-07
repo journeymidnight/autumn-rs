@@ -59,6 +59,8 @@ async fn boot(base_id: u16) -> (std::net::SocketAddr, Vec<tempfile::TempDir>) {
 }
 
 async fn mount(mgr_addr: std::net::SocketAddr, sync_every: Duration) -> Shards {
+    // Forwarding is the path of names in directories not delegated.
+    autumn_fuse::params().dir_delegation.set(false);
     let mut base = FsState::new(&mgr_addr.to_string()).await.expect("FsState::new");
     dispatch::init_root(&mut base).await.expect("init_root");
     base.pipelined_writes = true;

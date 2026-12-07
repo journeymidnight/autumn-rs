@@ -93,8 +93,10 @@ say "mounting autumn-fuse at $MNT"
 mount_fuse boot || exit 1
 
 # ── workload: numbered files with sha256 manifest ──────────────────────────
-# writer: continuously writes files (4 KiB..256 KiB random), fsyncs (via
-# close), records sha256 in the manifest ONLY after a successful close.
+# writer: continuously writes files (4 KiB..256 KiB random), fsyncs each one,
+# and records its sha256 in the manifest ONLY after the fsync succeeded. A close
+# alone is not durable: in a delegated directory (the default) it answers before
+# the batch is written.
 : > "$WORK/manifest.txt"
 ( i=0
   while [ ! -f "$WORK/stop" ]; do
@@ -106,6 +108,7 @@ mount_fuse boot || exit 1
       # durable — then read as missing through the next mount.
       if head -c "$sz" /dev/urandom > "$WORK/tmpf" 2>/dev/null \
          && cp "$WORK/tmpf" "$f" 2>/dev/null \
+         && python3 -c 'import os, sys; fd = os.open(sys.argv[1], os.O_RDONLY); os.fsync(fd)' "$f" 2>/dev/null \
          && cmp -s "$WORK/tmpf" "$f" 2>/dev/null \
          && [ "$(stat -f -c %T "$f" 2>/dev/null)" = "fuseblk" -o "$(stat -f -c %T "$f" 2>/dev/null)" = "fuse" ]; then
           echo "$(sha256sum < "$WORK/tmpf" | cut -d' ' -f1) chaos-$i.bin" >> "$WORK/manifest.txt"

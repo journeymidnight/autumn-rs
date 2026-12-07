@@ -1,4 +1,4 @@
-//! Directory delegation (`--dir-delegation`, off by default). A directory
+//! Directory delegation (`--dir-delegation`, on by default). A directory
 //! this mount keeps changing is delegated to it (the partition's DIR_DELEG):
 //! its names are read once into a set on the directory's own shard, every
 //! name request for it is routed there, and LOOKUP and READDIR are answered

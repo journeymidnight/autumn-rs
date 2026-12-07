@@ -433,6 +433,10 @@ run_fuse() {
     # way down to 0 (every read back on the dispatcher) without a new image.
     [[ -n "${AUTUMN_FUSE_READ_IO_THREADS:-}" ]] \
         && args+=(--read-io-threads "$AUTUMN_FUSE_READ_IO_THREADS")
+    # Directory delegation (binary default on); false makes every close durable
+    # (write-behind off, the default).
+    [[ -n "${AUTUMN_FUSE_DIR_DELEGATION:-}" ]] \
+        && args+=(--dir-delegation "$AUTUMN_FUSE_DIR_DELEGATION")
 
     log "exec autumn-fuse ${args[*]}"
     exec autumn-fuse "${args[@]}"

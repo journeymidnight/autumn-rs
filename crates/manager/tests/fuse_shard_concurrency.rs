@@ -61,6 +61,8 @@ async fn wait<T>(rx: std::sync::mpsc::Receiver<T>, limit: Duration) -> Option<T>
 /// With A's GETATTR held, whether B's is answered within 2 s; then A's once
 /// let go.
 async fn b_answered_while_a_held(mgr_addr: std::net::SocketAddr, shards_n: u64, tag: &str) -> bool {
+    // Files of a delegated directory are served on its shard, not their owner's.
+    autumn_fuse::params().dir_delegation.set(false);
     let mut base = FsState::new(&mgr_addr.to_string()).await.expect("FsState::new");
     dispatch::init_root(&mut base).await.expect("init_root");
     base.pipelined_writes = true;

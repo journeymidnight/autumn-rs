@@ -1519,7 +1519,9 @@ opening the file in between may read the old content or get EBUSY for a write.
 Off by default; for bulk loads that sync at the end. Locally, with `fs` in 13
 partitions, one `cp -a` of 600 x 260 KB files went from ~470 to ~650 files/s
 (with `fs` in one partition only ~15% faster: the next file's writes then queue
-behind the previous file's at the same partition).
+behind the previous file's at the same partition). It applies to files outside
+delegated directories; a delegated directory's new files are already written in
+batches (below), and those figures were measured with delegation off.
 
 ```bash
 cargo test -p autumn-manager --features fuse-tests --test fuse_write_behind
@@ -1527,7 +1529,21 @@ cargo test -p autumn-manager --features fuse-tests --test fuse_write_behind
 #   → each_file_in_a_batch_is_fenced_on_its_own_lease ... ok
 ```
 
-`--dir-delegation true` (off by default) takes a directory changed three
+**With delegation on (the default), `close()` of a file created in a busy
+directory is not a durability point.** The close answers before the file's
+batch is written (the batch starts ~2 ms after the directory's first change,
+or at 64 files / 64 MiB); a daemon or host crash in between loses the file,
+and a batch refused later is reported as EIO on fds still open, on a stat or
+reopen of those files and on the directory's next `fsync`, never to a program
+that already closed the file. `sync` / `syncfs` do not reach the daemon. A
+program that needs the file durable fsyncs it (or the directory) and checks
+the result; `--dir-delegation false` (k8s: `AUTUMN_FUSE_DIR_DELEGATION=false`)
+makes every close durable again (with `--write-behind` off, its default), at
+the small-file cost measured below. A file kept open for writing in a
+directory whose names keep changing stays in the daemon until its close,
+fsync, the directory's 64-file / 64 MiB caps or the delegation's give-back.
+
+Directory delegation (on by default; `--dir-delegation false` turns it off) takes a directory changed three
 times within a second for this mount alone: lookups and listings are answered
 from memory, and creates, unlinks and renames of files in it are answered at
 once; a new file's data stays in the daemon until its batch is written,
@@ -1548,7 +1564,8 @@ does not answer, requests for the directory wait (the daemon logs `a delegated
 directory's partition is not answering heartbeats`), and after
 `--reply-timeout-secs` the delegation is given up.
 Measured on one host (600 x 260 KB,
-loopback TCP, 3 ENs): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
+loopback TCP, 3 ENs; delegation off -> on, before batches were written in the
+background): `cp -a` ~295 -> 440-565 files/s, `rm -r` ~1400 ->
 3086-3298, 8 writers in a directory each ~580 -> 706-806; a tree of 20
 directories x 31 small files: `cp -a` ~970 -> 1700-2160, `rm -r` ~1250 ->
 2900-3000. Directories made in a delegated directory are answered at once
@@ -1577,8 +1594,8 @@ writeback cache would merge the small writes for every program, and the
 mount deliberately does NOT negotiate it: it breaks what another mount
 sees (`crates/fuse/CLAUDE.md`, "内核协商").
 
-By hand, with two mounts of one cluster (`A` with `--dir-delegation true`,
-`B` without):
+By hand, with two mounts of one cluster (`A` as started by default, `B` with
+`--dir-delegation false`):
 
 ```bash
 mkdir $A/d && cp -a some_dir/. $A/d/          # many files: d is delegated
@@ -1799,7 +1816,8 @@ NOT use `mountpoint -q`: that stats the path, which is the one thing guaranteed
 to hang on a stale FUSE mount, so the recovery check would itself wedge the
 replacement container. It reads `/proc/mounts` (pure VFS metadata, never blocks)
 and unmounts lazily (`fusermount3 -uz`). Env → flag: `AUTUMN_MANAGER`, `AUTUMN_FUSE_MOUNTPOINT`,
-`AUTUMN_CREDENTIAL_FILE`, `AUTUMN_FUSE_DIRECT_READ`, `AUTUMN_FUSE_ALLOW_OTHER`.
+`AUTUMN_CREDENTIAL_FILE`, `AUTUMN_FUSE_DIRECT_READ`, `AUTUMN_FUSE_ALLOW_OTHER`,
+`AUTUMN_FUSE_READ_IO_THREADS`, `AUTUMN_FUSE_DIR_DELEGATION`.
 
 **Reads go through the kernel page cache, and cached pages survive a reopen**
 (`FOPEN_KEEP_CACHE`) unless the file may have changed: an open that finds this
