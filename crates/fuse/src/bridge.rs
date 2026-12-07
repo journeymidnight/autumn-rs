@@ -324,8 +324,14 @@ pub enum FsRequest {
     DelegIdle {
         dir: u64,
     },
-    /// Write its pending batch (`local.rs`).
+    /// Write its pending batch (`local.rs`): in the background, or, with
+    /// `wait`, everything before answering what is queued behind it.
     DelegCommit {
+        dir: u64,
+        wait: bool,
+    },
+    /// Its batch landed: hand its files over (`local::finish_batch`).
+    BatchDone {
         dir: u64,
     },
     /// A file written by a delegated directory's batch handed to the shard

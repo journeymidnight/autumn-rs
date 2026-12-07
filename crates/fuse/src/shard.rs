@@ -84,7 +84,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         Rename { new_parent, new_name, .. } => name_shard(*new_parent, new_name, shards),
         UnlinkOwned { entry, .. } => ino_shard(entry.ino, shards),
         RenameOwned { target, .. } => ino_shard(*target, shards),
-        Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } | DelegCommit { dir } => ino_shard(*dir, shards),
+        Delegate { dir, .. } | Undelegate { dir, .. } | DelegIdle { dir } | DelegCommit { dir, .. } | BatchDone { dir } => ino_shard(*dir, shards),
         Adopt { ino, .. } => ino_shard(*ino, shards),
         // Sent to a chosen shard, never routed.
         Barrier { .. } => 0,
@@ -121,21 +121,31 @@ impl Shards {
         let (txs, rxs): (Vec<_>, Vec<_>) = (0..shards).map(|_| unbounded()).unzip();
         let txs = Rc::new(txs);
         let deleg = crate::deleg::Delegations::new(txs.clone(), base.client.clone(), base.client_id.clone());
+        // An unlinked inode's data is removed after the UNLINK is answered,
+        // on its owner.
+        let reclaim_on_owner = |to: Rc<Vec<UnboundedSender<FsRequest>>>| -> Box<dyn Fn(Reclaim)> {
+            Box::new(move |r| match r {
+                Reclaim::Inode(ino) => forward(&to[ino_shard(ino, shards) as usize], FsRequest::Sweep { ino, what: SweepWhat::UnlinkTombstone }),
+                // Only S3 multipart makes these; the mount never does.
+                Reclaim::Upload(id) => tracing::warn!(id, "an upload reclaim on a mount; nothing here runs it"),
+            })
+        };
+        // Each shard's delegated directories' batches are written with a
+        // state of their own, off the shard's request loop.
+        let committers = (0..shards)
+            .map(|me| {
+                let mut c = base.shard(me, shards);
+                c.reclaim_later = Some(reclaim_on_owner(txs.clone()));
+                Rc::new(futures::lock::Mutex::new(c))
+            })
+            .collect();
+        deleg.set_committers(committers);
         let done = rxs
             .into_iter()
             .enumerate()
             .map(|(me, rx)| {
                 let mut state = base.shard(me as u64, shards);
-                // An unlinked inode's data is removed after the UNLINK is
-                // answered, on its owner (which is this shard: UNLINK runs there).
-                let to = txs.clone();
-                state.reclaim_later = Some(Box::new(move |r| match r {
-                    Reclaim::Inode(ino) => {
-                        forward(&to[ino_shard(ino, shards) as usize], FsRequest::Sweep { ino, what: SweepWhat::UnlinkTombstone })
-                    }
-                    // Only S3 multipart makes these; the mount never does.
-                    Reclaim::Upload(id) => tracing::warn!(id, "an upload reclaim on a mount; nothing here runs it"),
-                }));
+                state.reclaim_later = Some(reclaim_on_owner(txs.clone()));
                 let peers = Peers { me: me as u64, txs: txs.clone(), deleg: deleg.clone() };
                 compio::runtime::spawn(run(state, rx, pool.clone(), peers, sync_every))
             })

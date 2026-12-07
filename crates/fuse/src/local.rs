@@ -7,9 +7,10 @@
 //! (symlink, rmdir, link, a move across directories or of directories), a
 //! change inside a directory made here,
 //! fsync of a new file or of the directory, the delegation given back,
-//! shutdown. A batch is written only on its directory's shard; a request
-//! on another shard that needs it is held back until it is written
-//! (`Delegations::held_back`). A file still open when its batch is written
+//! shutdown. A batch is started and handed over on its directory's shard and
+//! written by that shard's committer meanwhile (`start_batch`), one at a time
+//! per directory; a request on another shard that needs it is held back until
+//! it is written (`Delegations::held_back`). A file still open when its batch is written
 //! goes on as any other file, under the lease asked for beside the batch.
 
 use std::rc::Rc;
@@ -182,7 +183,7 @@ async fn local_here(state: &mut FsState, req: FsRequest, peers: &Peers) -> Optio
             Some(req)
         }
         FsyncDir { ino, reply } if d.held(ino) => {
-            let r = write_batch(state, d, ino).await;
+            let r = write_all(state, d, ino).await;
             // Reported now; not again at the next fsync.
             if r.is_err() {
                 d.fsync_failed.borrow_mut().remove(&ino);
@@ -363,7 +364,7 @@ async fn in_new_dir(state: &mut FsState, d: &Rc<Delegations>, sub: u64, req: FsR
             reply.send(Ok(out));
         }
         FsyncDir { reply, .. } => {
-            reply.send(write_batch(state, d, parent).await);
+            reply.send(write_all(state, d, parent).await);
         }
         req => {
             batch_first(state, d, parent).await;
@@ -383,7 +384,7 @@ async fn make_dir(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &
     if !d.change_local(parent, name.as_encoded_bytes(), Some(DirentValue { child_inode: ino, file_type: DT_DIR })) {
         return Ok(None);
     }
-    d.local.borrow_mut().insert(ino, Local { dir: parent, meta: m.clone(), data: Vec::new(), writers: 0, readers: 0 });
+    d.local.borrow_mut().insert(ino, Local { dir: parent, meta: m.clone(), data: Vec::new(), writers: 0, readers: 0, flying: None, patch: Patch::default() });
     d.account(parent, 1, 0);
     *state.lookup_count.entry(ino).or_insert(0) += 1;
     Ok(Some((ino, m)))
@@ -402,7 +403,7 @@ async fn create(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &st
         return Ok(None);
     }
     let (writers, readers) = if writes(flags) { (1, 0) } else { (0, 1) };
-    d.local.borrow_mut().insert(ino, Local { dir: parent, meta: m.clone(), data: Vec::new(), writers, readers });
+    d.local.borrow_mut().insert(ino, Local { dir: parent, meta: m.clone(), data: Vec::new(), writers, readers, flying: None, patch: Patch::default() });
     d.account(parent, 1, 0);
     *state.lookup_count.entry(ino).or_insert(0) += 1;
     Ok(Some((ino, m)))
@@ -420,8 +421,13 @@ fn unlink(state: &mut FsState, d: &Rc<Delegations>, parent: u64, name: &std::ffi
 
 /// A file not written yet (and not open: `written_if_open`) lost its name:
 /// it is never written. Its lookups, counted here, go too: the kernel's
-/// FORGET of it is routed to its owner once it is not local.
+/// FORGET of it is routed to its owner once it is not local. One in a batch
+/// being written is being written: it stays, and the next batch removes it
+/// as it would any stored file.
 fn forsake(state: &mut FsState, d: &Rc<Delegations>, ino: u64) {
+    if d.local.borrow().get(&ino).is_some_and(|f| f.flying.is_some()) {
+        return;
+    }
     if let Some(f) = d.local.borrow_mut().remove(&ino) {
         d.account(f.dir, -1, -(f.data.len() as isize));
         state.lookup_count.remove(&ino);
@@ -440,11 +446,11 @@ enum Moved {
 fn rename(state: &mut FsState, d: &Rc<Delegations>, dir: u64, old: &std::ffi::OsStr, new: &std::ffi::OsStr) -> Moved {
     let Some(src) = d.held_name(dir, old) else { return Moved::Here(Err(anyhow!("ENOENT"))) };
     let dst = d.held_name(dir, new);
-    // A batch of it being written needs nothing here: a rename over a name
-    // goes on to the target's owner shard (dispatch's `RenameOwned`), which
-    // for a delegated directory is the one writing its batch.
+    // A directory replaced whose names are not all stored (waiting, or a
+    // batch being written): its batch first, or the stored rename's
+    // emptiness check reads names it has already changed.
     if let Some(t) = dst.filter(|v| v.file_type == DT_DIR && v.child_inode != src.child_inode) {
-        if d.pending(t.child_inode) > 0 {
+        if d.unwritten(t.child_inode) {
             return Moved::After(t.child_inode);
         }
     }
@@ -477,8 +483,15 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
             reply.send(Ok((inode_to_attr(ino, &m), ino)));
             None
         }
-        // Too big to wait in memory: written now, then the stored way.
-        req @ SetAttr { size: Some(size), .. } if size as usize > MAX_BYTES => {
+        // Too big to wait in memory, or a size change of a file being
+        // written: written now, then the stored way.
+        req @ SetAttr { size: Some(size), .. } if size as usize > MAX_BYTES || flying(d, ino) => {
+            batch_first(state, d, dir).await;
+            Some(req)
+        }
+        // A file being written changes only once written (its bytes as sent
+        // stay what the batch writes).
+        req @ (Open { .. } | Write { .. }) if flying(d, ino) => {
             batch_first(state, d, dir).await;
             Some(req)
         }
@@ -495,6 +508,20 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
                 }
                 if let Some(gid) = gid {
                     f.meta.gid = gid;
+                }
+                // Being written: kept, and set on the stored inode after.
+                if f.flying.is_some() {
+                    let when = |w: &Option<fuser::TimeOrNow>| {
+                        w.as_ref().map(|w| match w {
+                            fuser::TimeOrNow::Now => SystemTime::now(),
+                            fuser::TimeOrNow::SpecificTime(st) => *st,
+                        })
+                    };
+                    f.patch.mode = mode.or(f.patch.mode);
+                    f.patch.uid = uid.or(f.patch.uid);
+                    f.patch.gid = gid.or(f.patch.gid);
+                    f.patch.atime = when(&atime).or(f.patch.atime);
+                    f.patch.mtime = when(&mtime).or(f.patch.mtime);
                 }
                 if let Some(size) = size {
                     d.account(dir, 0, size as isize - f.data.len() as isize);
@@ -537,7 +564,8 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
         }
         Read { offset, size, fuse_reply, .. } => {
             let local = d.local.borrow();
-            let data = &local[&ino].data;
+            let f = &local[&ino];
+            let data: &[u8] = f.flying.as_deref().unwrap_or(&f.data);
             let from = (offset.max(0) as usize).min(data.len());
             let to = (from + size as usize).min(data.len());
             fuse_reply.data(&data[from..to]);
@@ -572,21 +600,27 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
             None
         }
         Release { flags, reply, .. } => {
-            let mut local = d.local.borrow_mut();
-            let f = local.get_mut(&ino).expect("local file");
-            if writes(flags) {
-                f.writers = f.writers.saturating_sub(1);
-            } else {
-                f.readers = f.readers.saturating_sub(1);
-            }
-            drop(local);
+            let last_writer = {
+                let mut local = d.local.borrow_mut();
+                let f = local.get_mut(&ino).expect("local file");
+                if writes(flags) {
+                    f.writers = f.writers.saturating_sub(1);
+                } else {
+                    f.readers = f.readers.saturating_sub(1);
+                }
+                writes(flags) && f.writers == 0
+            };
             reply.send(Ok(()));
+            // Its creation may have waited for it to be written.
+            if last_writer {
+                after_change(state, d, dir).await;
+            }
             None
         }
         Fsync { reply, .. } => {
             // A loss the directory's fsync has not reported yet stays for it.
             let earlier = d.fsync_failed.borrow().contains(&dir);
-            let r = write_batch(state, d, dir).await;
+            let r = write_all(state, d, dir).await;
             if r.is_err() && !earlier {
                 d.fsync_failed.borrow_mut().remove(&dir);
             }
@@ -605,44 +639,128 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
 /// After a local change of `dir`: written now when full, else asked for
 /// `--deleg-batch-delay-ms` later.
 async fn after_change(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
-    let (files, bytes) = d.waiting(dir);
-    if d.pending(dir) >= MAX_FILES || files >= MAX_FILES || bytes >= MAX_BYTES {
-        batch_first(state, d, dir).await;
+    if full(d, dir) {
+        // Written now, in the background, files still open for writing too;
+        // one being written already is waited for (it starts the next), which
+        // bounds what waits in memory.
+        if let Err(e) = land(state, d, dir).await.and_then(|()| start_batch(state, d, dir, true)) {
+            tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
+        }
         return;
     }
     if d.pending(dir) > 0 && d.commit_asked.borrow_mut().insert(dir) {
         let to = d.shard_of(dir).clone();
         compio::runtime::spawn(async move {
             compio::time::sleep(Duration::from_millis(crate::params().deleg_batch_delay_ms.get())).await;
-            crate::shard::forward(&to, FsRequest::DelegCommit { dir });
+            crate::shard::forward(&to, FsRequest::DelegCommit { dir, wait: false });
         })
         .detach();
     }
+}
+
+fn full(d: &Delegations, dir: u64) -> bool {
+    let (files, bytes) = d.waiting(dir);
+    d.pending(dir) >= MAX_FILES || files >= MAX_FILES || bytes >= MAX_BYTES
 }
 
 /// `dir`'s batch written before a step that needs it. A failure is logged
 /// only: the delegation was given back, and the step goes the stored way,
 /// whose lease settles the record left first.
 async fn batch_first(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
-    if let Err(e) = write_batch(state, d, dir).await {
+    if let Err(e) = write_all(state, d, dir).await {
         tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
     }
 }
 
-/// Writes `dir`'s pending batch, on `dir`'s shard (`FsRequest::DelegCommit`,
-/// and every path above that needs it). A batch that fails gives the
+/// Attribute changes made to a file while its batch is written: set on the
+/// stored inode after it (a SETATTR to the file's owner), last value of each
+/// field winning, as each SETATTR sets absolute values.
+#[derive(Default)]
+pub(crate) struct Patch {
+    mode: Option<u32>,
+    uid: Option<u32>,
+    gid: Option<u32>,
+    atime: Option<SystemTime>,
+    mtime: Option<SystemTime>,
+}
+
+impl Patch {
+    fn is_empty(&self) -> bool {
+        self.mode.is_none() && self.uid.is_none() && self.gid.is_none() && self.atime.is_none() && self.mtime.is_none()
+    }
+}
+
+/// A batch being written by its shard's committer (`start_batch`).
+pub(crate) struct Flight {
+    /// Its names (before, after): lost with them if the delegation goes
+    /// while it is written (`Delegations::drop_dir`).
+    pub(crate) names: Vec<(Vec<u8>, Option<DirentValue>, Option<DirentValue>)>,
+    done: futures::future::Shared<futures::channel::oneshot::Receiver<()>>,
+    outcome: std::cell::RefCell<Option<Outcome>>,
+}
+
+struct Outcome {
+    written: Result<()>,
+    b: batch::Batch,
+    /// Files open when the batch was taken, the lease each asked for.
+    open: Vec<(u64, u8)>,
+    grants: Vec<Result<ino_lease::AcquireResult>>,
+    dir_grants: std::collections::HashMap<u64, Result<ino_lease::AcquireResult>>,
+    dirs_asked: Instant,
+    t: Instant,
+}
+
+/// Everything `dir` changed here written: the batch being written, then
+/// what waits (`FsRequest::DelegCommit` that waits, and every path that
+/// needs the directory or a file as stored). A batch that fails gives the
 /// delegation up: the record it left is settled by the directory's next
 /// holder.
-pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
+pub async fn write_all(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
+    loop {
+        land(state, d, dir).await?;
+        if d.pending(dir) == 0 {
+            return Ok(());
+        }
+        start_batch(state, d, dir, true)?;
+        if !d.flights.borrow().contains_key(&dir) {
+            return Ok(());
+        }
+    }
+}
+
+/// The batch of `dir` being written, if any, landed and handed over (which
+/// starts the next one if changes wait).
+async fn land(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
+    let Some(f) = d.flights.borrow().get(&dir).cloned() else { return Ok(()) };
+    if f.outcome.borrow().is_none() && f.done.clone().await.is_err() {
+        // The committer went away (the mount is stopping): unsure, as a
+        // failed batch.
+        d.unsure(dir);
+        d.flights.borrow_mut().remove(&dir);
+        return Err(anyhow!("EIO: the batch of directory {dir} was not written"));
+    }
+    finish_batch(state, d, dir).await
+}
+
+/// Takes `dir`'s pending changes into a batch written by its shard's
+/// committer, off the shard's request loop: local changes go on being
+/// answered meanwhile. One batch at a time per directory (the settler takes
+/// records in order); the next starts when it lands. `all`: a file still
+/// open for writing goes too (else its creation waits for the next batch).
+pub(crate) fn start_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64, all: bool) -> Result<()> {
     d.commit_asked.borrow_mut().remove(&dir);
-    if d.pending(dir) == 0 {
+    if d.flights.borrow().contains_key(&dir) || d.pending(dir) == 0 {
         return Ok(());
     }
     let Some(version) = state.held_leases.borrow().get(&dir).filter(|l| l.mode == MODE_DIR_DELEG && !l.revoked).map(|l| l.lease_epoch) else {
         d.unsure(dir);
         return Err(anyhow!("EIO: directory {dir} is no longer delegated; its changes not written are lost"));
     };
-    let (names, counter) = d.take_batch(dir).expect("pending implies held");
+    let later: std::collections::HashSet<u64> = match all {
+        true => Default::default(),
+        false => d.local.borrow().iter().filter(|(_, f)| f.dir == dir && f.writers > 0).map(|(ino, _)| *ino).collect(),
+    };
+    let (names, counter) = d.take_batch(dir, &later).expect("pending implies held");
     // The files a name holds after the batch; the others are never written.
     let named: std::collections::HashSet<u64> = names.iter().filter_map(|(_, _, a)| a.map(|v| v.child_inode)).collect();
     let mut files = Vec::new();
@@ -661,41 +779,69 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
         } else if f.writers + f.readers > 0 {
             open.push((*ino, if f.writers > 0 { MODE_WRITE } else { MODE_READ }));
         }
-        files.push(batch::NewFile { ino: *ino, meta: m, data: bytes::Bytes::from(std::mem::take(&mut f.data)) });
+        let data = bytes::Bytes::from(std::mem::take(&mut f.data));
+        f.flying = Some(data.clone());
+        files.push(batch::NewFile { ino: *ino, meta: m, data });
     }
+    d.recount(dir);
     let b = batch::Batch { names, files };
+    if b.names.is_empty() && b.files.is_empty() {
+        return Ok(());
+    }
     let lease = ino_lease::InoLease { ino: dir, lease_epoch: version };
     // Increasing within a grant up to 2^20 batches; past that an order only
     // matters between records left behind (a record delete that failed).
     let batch_no = (version << 20) | (counter & 0xF_FFFF);
-    let t = Instant::now();
+    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+    let flight = Rc::new(Flight { names: b.names.clone(), done: futures::FutureExt::shared(rx), outcome: Default::default() });
+    d.flights.borrow_mut().insert(dir, flight.clone());
+    let committer = d.committer_of(dir);
+    let to = d.shard_of(dir).clone();
     let (client, holder) = (state.client.clone(), state.client_id.clone());
-    // A new directory is delegated to this mount from its batch, asked for
-    // before its name is written: no one else can have changed it then, so
-    // it starts with an empty set.
-    let dirs_asked = Instant::now();
-    let dir_grants: std::collections::HashMap<u64, Result<ino_lease::AcquireResult>> = match new_dirs.is_empty() {
-        true => Default::default(),
-        false => {
-            let asked = futures::future::join_all(new_dirs.iter().map(|&ino| {
-                let (client, holder) = (client.clone(), holder.clone());
-                async move { (ino, ino_lease::acquire(&client, &holder, ino, MODE_DIR_DELEG).await) }
-            }))
-            .await;
-            asked.into_iter().collect()
+    compio::runtime::spawn(async move {
+        let t = Instant::now();
+        let mut st = committer.lock().await;
+        // A new directory is delegated to this mount from its batch, asked
+        // for before its name is written: no one else can have changed it
+        // then, so it starts with an empty set.
+        let dirs_asked = Instant::now();
+        let dir_grants: std::collections::HashMap<u64, Result<ino_lease::AcquireResult>> = match new_dirs.is_empty() {
+            true => Default::default(),
+            false => {
+                let asked = futures::future::join_all(new_dirs.iter().map(|&ino| {
+                    let (client, holder) = (client.clone(), holder.clone());
+                    async move { (ino, ino_lease::acquire(&client, &holder, ino, MODE_DIR_DELEG).await) }
+                }))
+                .await;
+                asked.into_iter().collect()
+            }
+        };
+        let asks = futures::future::join_all(open.iter().map(|&(ino, mode)| {
+            let (client, holder) = (client.clone(), holder.clone());
+            async move { ino_lease::acquire(&client, &holder, ino, mode).await }
+        }));
+        let (written, grants) = futures::join!(Box::pin(batch::commit(&mut st, dir, lease, batch_no, &b)), asks);
+        drop(st);
+        *flight.outcome.borrow_mut() = Some(Outcome { written, b, open, grants, dir_grants, dirs_asked, t });
+        if tx.send(()).is_err() {
+            tracing::debug!(dir, "a batch landed with no one waiting on it");
         }
-    };
-    let asks = futures::future::join_all(open.iter().map(|&(ino, mode)| {
-        let (client, holder) = (client.clone(), holder.clone());
-        async move { ino_lease::acquire(&client, &holder, ino, mode).await }
-    }));
-    // A batch with no net change writes nothing.
-    let (written, grants) = if b.names.is_empty() && b.files.is_empty() {
-        (Ok(()), Vec::new())
-    } else {
-        futures::join!(Box::pin(batch::commit(state, dir, lease, batch_no, &b)), asks)
-    };
-    d.batch_done(dir);
+        crate::shard::forward(&to, FsRequest::BatchDone { dir });
+    })
+    .detach();
+    Ok(())
+}
+
+/// A batch that landed, on its directory's shard (`FsRequest::BatchDone`,
+/// or whoever waited for it): its files handed to their shards, or, if it
+/// failed, the delegation given up and its changes reported lost. The next
+/// batch starts if changes wait.
+pub(crate) async fn finish_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> Result<()> {
+    let Some(flight) = d.flights.borrow().get(&dir).cloned() else { return Ok(()) };
+    let Some(o) = flight.outcome.borrow_mut().take() else { return Ok(()) };
+    d.flights.borrow_mut().remove(&dir);
+    let (client, holder) = (state.client.clone(), state.client_id.clone());
+    let Outcome { written, b, open, grants, dir_grants, dirs_asked, t } = o;
     if let Err(e) = written {
         tracing::error!(dir, error = %format_args!("{e:#}"), "a delegated directory's batch failed; its names are given up");
         d.restore_batch(dir, &b.names);
@@ -712,20 +858,30 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
         d.unsure(dir);
         return Err(anyhow!("EIO: batch of directory {dir}: {e:#}"));
     }
-    if !b.names.is_empty() || !b.files.is_empty() {
-        // Written under the delegation: the partition still holds it.
-        state.note_seen(dir, t);
-        tracing::debug!(dir, files = b.files.len(), names = b.names.len(), took = ?t.elapsed(), "delegated batch written");
-        BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    // Written under the delegation: the partition still holds it.
+    state.note_seen(dir, t);
+    tracing::debug!(dir, files = b.files.len(), names = b.names.len(), took = ?t.elapsed(), "delegated batch written");
+    BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut grants: std::collections::HashMap<u64, (u8, Result<ino_lease::AcquireResult>)> =
         open.iter().zip(grants).map(|(&(ino, mode), g)| (ino, (mode, g))).collect();
     // Each file goes to the shard owning it: the kernel's lookups counted
     // here, and its state if open. Taken out of `local` and queued there in
     // one step, so every later request for it finds it there.
+    // No await from taking a file out of `local` to queuing it on its shard:
+    // a request routed there meanwhile would run before its hand-over.
     let me = state.shard_of.map_or(0, |(_, me)| me);
+    // Leases asked for and not needed: a new directory recalled already, a
+    // file every fd closed while the batch was written.
+    let mut unneeded = Vec::new();
+    let granted = |g: Option<&Result<ino_lease::AcquireResult>>| matches!(g, Some(Ok(ino_lease::AcquireResult::Granted(_))));
     for f in b.files {
-        let Some(l) = d.local.borrow_mut().remove(&f.ino) else { continue };
+        let Some(l) = d.local.borrow_mut().remove(&f.ino) else {
+            // Dropped with the delegation while written (reported lost).
+            if granted(grants.get(&f.ino).map(|(_, g)| g)) || granted(dir_grants.get(&f.ino)) {
+                unneeded.push(f.ino);
+            }
+            continue;
+        };
         if is_dir(&f.meta) {
             let recalled = d.recalled_new.borrow_mut().remove(&f.ino);
             match dir_grants.get(&f.ino) {
@@ -735,29 +891,65 @@ pub async fn write_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64) -> 
                     state.note_seen(f.ino, dirs_asked);
                     d.born(f.ino);
                 }
-                // Another client wants it already: given back.
-                Some(Ok(ino_lease::AcquireResult::Granted(_))) => {
-                    if let Err(e) = ino_lease::release(&client, &holder, f.ino).await {
-                        tracing::warn!(dir = f.ino, error = %e, "a new directory's recalled delegation not given back; it lapses");
-                    }
-                }
+                Some(Ok(ino_lease::AcquireResult::Granted(_))) => unneeded.push(f.ino),
                 other => tracing::debug!(dir = f.ino, answer = ?other.map(|g| g.as_ref().map(|_| ())), "a new directory not delegated"),
             }
         }
-        let open = grants.remove(&f.ino).map(|(mode, g)| stored_and_open(state, f.ino, f.meta, &l, mode, g));
+        let open = match grants.remove(&f.ino) {
+            Some((_, Ok(ino_lease::AcquireResult::Granted(_)))) if l.writers + l.readers == 0 => {
+                unneeded.push(f.ino);
+                None
+            }
+            Some((mode, g)) => Some(stored_and_open(state, f.ino, f.meta, &l, mode, g)),
+            None => None,
+        };
         let owner = autumn_fs::state::ino_shard(f.ino, d.shards());
         if owner == me {
             if let Some(o) = open {
                 state.inodes.insert(f.ino, adopted_state(o));
             }
-            continue;
+        } else {
+            let lookups = state.lookup_count.remove(&f.ino).unwrap_or(0);
+            if lookups > 0 || open.is_some() {
+                crate::shard::forward(d.shard_of(f.ino), FsRequest::Adopt { ino: f.ino, lookups, open });
+            }
         }
-        let lookups = state.lookup_count.remove(&f.ino).unwrap_or(0);
-        if lookups > 0 || open.is_some() {
-            crate::shard::forward(d.shard_of(f.ino), FsRequest::Adopt { ino: f.ino, lookups, open });
+        // Attribute changes made while the batch was written: on the stored
+        // inode now, queued behind the hand-over.
+        if !l.patch.is_empty() {
+            let at = |t: Option<SystemTime>| t.map(fuser::TimeOrNow::SpecificTime);
+            let p = l.patch;
+            let reply = crate::bridge::Reply::new(move |r: anyhow::Result<fuser::FileAttr>| {
+                if let Err(e) = r {
+                    tracing::warn!(error = %format_args!("{e:#}"), "an attribute change made while its file's batch was written did not land");
+                }
+            });
+            let req = FsRequest::SetAttr { ino: f.ino, mode: p.mode, uid: p.uid, gid: p.gid, size: None, atime: at(p.atime), mtime: at(p.mtime), reply };
+            crate::shard::forward(d.shard_of(f.ino), req);
+        }
+    }
+    let released = futures::future::join_all(unneeded.iter().map(|&ino| {
+        let (client, holder) = (client.clone(), holder.clone());
+        async move { (ino, ino_lease::release(&client, &holder, ino).await) }
+    }))
+    .await;
+    for (ino, r) in released {
+        if let Err(e) = r {
+            tracing::warn!(ino, error = %e, "a lease asked for beside a batch and not needed not given back; it lapses");
+        }
+    }
+    // Changes made meanwhile: the next batch at once (open writers too when
+    // what waits is full).
+    if d.pending(dir) > 0 {
+        if let Err(e) = start_batch(state, d, dir, full(d, dir)) {
+            tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
         }
     }
     Ok(())
+}
+
+fn flying(d: &Delegations, ino: u64) -> bool {
+    d.local.borrow().get(&ino).is_some_and(|f| f.flying.is_some())
 }
 
 fn is_dir(m: &InodeMeta) -> bool {

@@ -30,9 +30,12 @@ use crate::state::FsState;
 pub static BATCH_TEST_STOP: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 /// Test only: set, a batch waits before removing names (`BATCH_TEST_HELD`
-/// says it got there) until cleared.
+/// says it got there) until cleared; only the batch of
+/// `BATCH_TEST_HOLD_DIR` when that is not 0.
 #[doc(hidden)]
 pub static BATCH_TEST_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[doc(hidden)]
+pub static BATCH_TEST_HOLD_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[doc(hidden)]
 pub static BATCH_TEST_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -143,7 +146,8 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
         .filter_map(|(name, _, after)| after.map(|v| (key::dirent_key(dir, name), bytes::Bytes::from(schema::encode_dirent(&v)))))
         .collect();
     put_all(state, &puts, &lease).await?;
-    while BATCH_TEST_HOLD.load(std::sync::atomic::Ordering::Relaxed) {
+    let held_dir = BATCH_TEST_HOLD_DIR.load(std::sync::atomic::Ordering::Relaxed);
+    while BATCH_TEST_HOLD.load(std::sync::atomic::Ordering::Relaxed) && (held_dir == 0 || held_dir == dir) {
         BATCH_TEST_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
         compio::time::sleep(std::time::Duration::from_millis(10)).await;
     }

@@ -464,7 +464,7 @@ pub async fn handle_request_in(
             // Delegated directories' batches first.
             if let Some(p) = peers {
                 for dir in p.deleg.held_on(state.shard_of.map_or(0, |(_, me)| me)) {
-                    if let Err(e) = crate::local::write_batch(state, &p.deleg, dir).await {
+                    if let Err(e) = crate::local::write_all(state, &p.deleg, dir).await {
                         tracing::warn!(dir, error = %format_args!("{e:#}"), "destroy: delegated batch");
                     }
                 }
@@ -864,9 +864,20 @@ pub async fn handle_request_in(
                 state.inodes.insert(ino, crate::local::adopted_state(o));
             }
         }
-        FsRequest::DelegCommit { dir } => {
+        FsRequest::DelegCommit { dir, wait } => {
             if let Some(p) = peers {
-                if let Err(e) = crate::local::write_batch(state, &p.deleg, dir).await {
+                let r = match wait {
+                    true => crate::local::write_all(state, &p.deleg, dir).await,
+                    false => crate::local::start_batch(state, &p.deleg, dir, false),
+                };
+                if let Err(e) = r {
+                    tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
+                }
+            }
+        }
+        FsRequest::BatchDone { dir } => {
+            if let Some(p) = peers {
+                if let Err(e) = crate::local::finish_batch(state, &p.deleg, dir).await {
                     tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
                 }
             }

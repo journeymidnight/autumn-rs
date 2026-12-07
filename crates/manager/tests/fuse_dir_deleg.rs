@@ -134,7 +134,7 @@ async fn stored(probe: &mut FsState, dir: u64) -> Vec<String> {
 /// `d`'s pending batch written: asked for, then a request queued behind it
 /// answered (both on `d`'s shard).
 async fn written(m: &Mount, d: u64) {
-    m.shards.send(FsRequest::DelegCommit { dir: d });
+    m.shards.send(FsRequest::DelegCommit { dir: d, wait: true });
     let (reply, rx) = bridge::reply_channel();
     m.shards.send(FsRequest::Readdir { ino: d, offset: 0, reply });
     wait(rx).await.expect("readdir");
@@ -765,7 +765,7 @@ fn an_rmdir_waits_for_the_batch_being_written() {
             send(&m, |reply| FsRequest::Unlink { parent: c, name: f.into(), reply }).await.expect("unlink");
         }
         BATCH_TEST_HOLD.store(true, Relaxed);
-        m.shards.send(FsRequest::DelegCommit { dir: c });
+        m.shards.send(FsRequest::DelegCommit { dir: c, wait: false });
         let until = Instant::now() + Duration::from_secs(10);
         while !BATCH_TEST_HELD.load(Relaxed) {
             assert!(Instant::now() < until, "the batch never reached the hold");
@@ -821,12 +821,12 @@ fn subdirectories_of_a_delegated_directory_spread_over_the_shards() {
 }
 
 /// A rename over a delegated subdirectory whose batch is being written
-/// waits for it (on the subdirectory's shard, where the rename's
-/// `RenameOwned` half runs): the subdirectory emptied by that batch is
-/// replaced.
+/// waits for it: the subdirectory emptied by that batch is replaced. Only
+/// the subdirectory's batch is held (the parent's goes on), so nothing but
+/// the wait for it can make the rename find it empty.
 #[test]
 fn a_rename_over_a_subdirectory_waits_for_its_batch_in_flight() {
-    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD, BATCH_TEST_HOLD_DIR};
     compio::runtime::Runtime::new().unwrap().block_on(async {
         let (mgr, _dirs) = boot(263).await;
         autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
@@ -840,12 +840,17 @@ fn a_rename_over_a_subdirectory_waits_for_its_batch_in_flight() {
             create(&m, c, f).await;
         }
         until_held(&m, c).await;
+        // Stored first, so the batch held below removes names the stored
+        // rename would read.
+        written(&m, c).await;
+        assert_eq!(stored(&mut probe, c).await.len(), 3);
         for f in ["a", "b", "c"] {
             send(&m, |reply| FsRequest::Unlink { parent: c, name: f.into(), reply }).await.expect("unlink");
         }
         let x = mkdir(&m, d, "x").await;
+        BATCH_TEST_HOLD_DIR.store(c, Relaxed);
         BATCH_TEST_HOLD.store(true, Relaxed);
-        m.shards.send(FsRequest::DelegCommit { dir: c });
+        m.shards.send(FsRequest::DelegCommit { dir: c, wait: false });
         let until = Instant::now() + Duration::from_secs(10);
         while !BATCH_TEST_HELD.load(Relaxed) {
             assert!(Instant::now() < until, "the batch never reached the hold");
@@ -854,6 +859,7 @@ fn a_rename_over_a_subdirectory_waits_for_its_batch_in_flight() {
         let (reply, rx) = bridge::reply_channel();
         m.shards.send(FsRequest::Rename { old_parent: d, old_name: "x".into(), new_parent: d, new_name: n.clone().into(), reply });
         compio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.try_recv().is_err(), "the rename was answered before the subdirectory's batch landed");
         BATCH_TEST_HOLD.store(false, Relaxed);
         wait(rx).await.expect("rename over the subdirectory emptied by the batch in flight");
         assert_eq!(named(&mut probe, d, &n).await, Some(x));
@@ -910,7 +916,9 @@ fn a_new_file_belongs_to_its_name_s_shard() {
 
 /// A write to a new file sent while its batch is being written waits for
 /// the batch (the file is served on its directory's shard until then) and
-/// then lands on the file's own shard: nothing is lost.
+/// then lands on the file's own shard: nothing is lost. The file replaces a
+/// stored name, so it goes with a batch written in the background although
+/// it is open for writing.
 #[test]
 fn a_write_during_the_batch_lands_after_it() {
     use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
@@ -923,8 +931,9 @@ fn a_write_during_the_batch_lands_after_it() {
         let n = (0..64).map(|i| format!("f{i}")).find(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) != d % 4).unwrap();
         let f = open_file(&m, d, &n).await;
         write(&m, f, 0, vec![b'a'; 100]).await;
+        send(&m, |reply| FsRequest::Rename { old_parent: d, old_name: n.clone().into(), new_parent: d, new_name: "a".into(), reply }).await.expect("rename over a");
         BATCH_TEST_HOLD.store(true, Relaxed);
-        m.shards.send(FsRequest::DelegCommit { dir: d });
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
         let until = Instant::now() + Duration::from_secs(10);
         while !BATCH_TEST_HELD.load(Relaxed) {
             assert!(Instant::now() < until, "the batch never reached the hold");
@@ -1159,7 +1168,7 @@ fn a_recalled_holder_flushing_a_slow_batch_is_not_deposed() {
         send(&m, |reply| FsRequest::Unlink { parent: d, name: "a".into(), reply }).await.expect("unlink");
         let lost_before = autumn_fuse::deleg::LOST_TOTAL.load(Relaxed);
         BATCH_TEST_HOLD.store(true, Relaxed);
-        m.shards.send(FsRequest::DelegCommit { dir: d });
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
         let until = Instant::now() + Duration::from_secs(10);
         while !BATCH_TEST_HELD.load(Relaxed) {
             assert!(Instant::now() < until, "the batch never reached the hold");
@@ -1293,5 +1302,87 @@ fn a_slow_heartbeat_elsewhere_does_not_hold_a_delegation_up() {
         assert_eq!(ino, a);
         assert!(m.shards.delegations().held(d));
         HEARTBEAT_TEST_SLOW_MS.store(0, Relaxed);
+    });
+}
+
+// ── Batches written in the background ──
+
+/// Waits up to `secs` for `name` to be stored under `d`.
+async fn until_named(probe: &mut FsState, d: u64, name: &str, secs: u64) -> Option<u64> {
+    let until = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(ino) = named(probe, d, name).await {
+            return Some(ino);
+        }
+        if Instant::now() > until {
+            return None;
+        }
+        compio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// While a directory's batch is being written its shard goes on answering
+/// local changes; an attribute change to a file in that batch lands on the
+/// stored file after it, and the changes made meanwhile are written by the
+/// next batch, which nothing has to ask for.
+#[test]
+fn local_changes_are_answered_while_a_batch_is_written() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(280).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = create(&m, d, "f").await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "the batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::Create { parent: d, name: "z".into(), mode: 0o644, flags: O_RDWR, reply });
+        let made = reply_within(&rx, 2.0).await;
+        let (reply, rx) = bridge::reply_channel();
+        m.shards.send(FsRequest::SetAttr { ino: f, mode: Some(0o600), uid: None, gid: None, size: None, atime: None, mtime: None, reply });
+        let chmod = reply_within(&rx, 2.0).await;
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        let z = made.expect("a create waited for the batch being written").expect("create").1;
+        assert_eq!(chmod.expect("a chmod waited for the batch being written").expect("chmod").perm, 0o600);
+        close(&m, z).await;
+        // Within 2 s: an idle delegation is given back (its batch written)
+        // after 5.
+        assert_eq!(until_named(&mut probe, d, "z", 2).await, Some(z), "the change made meanwhile was not written by the next batch");
+        let until = Instant::now() + Duration::from_secs(10);
+        while stored_inode(&mut probe, f).await.expect("inode").mode & 0o777 != 0o600 {
+            assert!(Instant::now() < until, "the chmod made while the batch was written did not land");
+            compio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+}
+
+/// A file still open for writing is left out of a batch written in the
+/// background (it would only make the batch wait), and is written once its
+/// last writer closes it.
+#[test]
+fn a_file_open_for_writing_waits_for_the_next_batch() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(281).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let w = open_file(&m, d, "w").await;
+        write(&m, w, 0, b"abc".to_vec()).await;
+        let g = create(&m, d, "g").await;
+        m.shards.send(FsRequest::DelegCommit { dir: d, wait: false });
+        assert_eq!(until_named(&mut probe, d, "g", 10).await, Some(g));
+        assert_eq!(named(&mut probe, d, "w").await, None, "a file open for writing went with the batch");
+        autumn_fuse::params().deleg_batch_delay_ms.set(2);
+        close(&m, w).await;
+        assert_eq!(until_named(&mut probe, d, "w", 10).await, Some(w), "not written after its last close");
+        assert_eq!(first_unit(&mut probe, w).await, b"abc");
     });
 }
