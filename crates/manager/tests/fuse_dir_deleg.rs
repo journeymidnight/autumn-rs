@@ -1386,3 +1386,27 @@ fn a_file_open_for_writing_waits_for_the_next_batch() {
         assert_eq!(first_unit(&mut probe, w).await, b"abc");
     });
 }
+
+/// A new file's writes in memory, each shape: the first write taken as it
+/// came, an append, an overwrite inside, a write past the end (a hole of
+/// zeros between), a write at the start of a file that has bytes.
+#[test]
+fn local_writes_of_every_shape_keep_their_bytes() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(282).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let f = open_file(&m, d, "f").await;
+        write(&m, f, 0, b"aaaa".to_vec()).await;
+        write(&m, f, 4, b"bb".to_vec()).await;
+        write(&m, f, 1, b"X".to_vec()).await;
+        write(&m, f, 10, b"Z".to_vec()).await;
+        write(&m, f, 0, b"Q".to_vec()).await;
+        close(&m, f).await;
+        written(&m, d).await;
+        assert_eq!(first_unit(&mut probe, f).await, b"QXaabb\0\0\0\0Z".to_vec());
+        assert_eq!(stored_inode(&mut probe, f).await.expect("stored").size, 11);
+    });
+}

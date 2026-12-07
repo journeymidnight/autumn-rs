@@ -74,6 +74,8 @@ fn dir_links(v: &Option<DirentValue>) -> i64 {
 
 /// Writes batch `batch_no` of `dir` under `d`, `dir`'s delegation.
 pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b: &Batch) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut at = Vec::with_capacity(8);
     let made: HashSet<u64> = b.files.iter().map(|f| f.ino).collect();
     // Existing inodes whose count the names move, with how much.
     let mut moved: BTreeMap<u64, i64> = BTreeMap::new();
@@ -116,8 +118,10 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
     let lease = ino_lease::write_lease(d.ino, d.lease_epoch);
     let rk = key::intent_key(dir, batch_no);
 
+    at.push(t0.elapsed());
     // 1. The record.
     state.kv_put_fenced(&rk, &schema::encode_intent(&record), d).await?;
+    at.push(t0.elapsed());
     test_stop(1)?;
 
     // 2. The files: every unit, then the inodes.
@@ -135,8 +139,10 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
         inodes.push((key::inode_key(f.ino), bytes::Bytes::from(schema::encode_inode_meta(&f.meta))));
     }
     put_all(state, &units, &lease).await?;
+    at.push(t0.elapsed());
     test_stop(3)?;
     put_all(state, &inodes, &lease).await?;
+    at.push(t0.elapsed());
     test_stop(2)?;
 
     // 3. The names, the counts they lowered, the directory's times.
@@ -146,6 +152,7 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
         .filter_map(|(name, _, after)| after.map(|v| (key::dirent_key(dir, name), bytes::Bytes::from(schema::encode_dirent(&v)))))
         .collect();
     put_all(state, &puts, &lease).await?;
+    at.push(t0.elapsed());
     let held_dir = BATCH_TEST_HOLD_DIR.load(std::sync::atomic::Ordering::Relaxed);
     while BATCH_TEST_HOLD.load(std::sync::atomic::Ordering::Relaxed) && (held_dir == 0 || held_dir == dir) {
         BATCH_TEST_HELD.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -185,11 +192,17 @@ pub async fn commit(state: &mut FsState, dir: u64, d: InoLease, batch_no: u64, b
             a.borrow_mut().forget(dir);
         }
     }
+    at.push(t0.elapsed());
     crate::dir::touch_dir_mtime(state, dir, None).await;
+    at.push(t0.elapsed());
     // Everything landed: a record left behind settles to nothing new.
     if let Err(e) = state.client.delete(&rk, WriteOptions::fenced(d)).await {
         tracing::warn!(dir, batch_no, error = %e, "a written batch's record not deleted; the next settler removes it");
     }
+    at.push(t0.elapsed());
+    // Elapsed at the end of: link reads, record, units, inodes, names put,
+    // removals and counts, mtime, record delete.
+    tracing::debug!(dir, files = b.files.len(), names = b.names.len(), units = units.len(), unit_bytes = units.iter().map(|(_, v)| v.len()).sum::<usize>(), at = ?at.iter().map(|d| d.as_micros()).collect::<Vec<_>>(), "batch breakdown");
     Ok(())
 }
 

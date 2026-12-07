@@ -573,7 +573,8 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
         }
         Write { offset, data, reply, .. } => {
             let at = offset.max(0) as usize;
-            let end = at.saturating_add(data.len());
+            let n = data.len();
+            let end = at.saturating_add(n);
             if end > MAX_BYTES {
                 batch_first(state, d, dir).await;
                 return Some(Write { ino, offset, data, reply });
@@ -583,15 +584,26 @@ async fn on_file(state: &mut FsState, d: &Rc<Delegations>, ino: u64, req: FsRequ
                 let f = local.get_mut(&ino).expect("local file");
                 if f.data.len() < end {
                     d.account(dir, 0, (end - f.data.len()) as isize);
-                    f.data.resize(end, 0);
                 }
-                f.data[at..end].copy_from_slice(&data);
+                // The kernel's bytes are taken as they came where they can be:
+                // a fresh buffer zeroed and copied into cost ~90 µs per 260 KB
+                // file (its pages faulted in), most of a local write.
+                if at == 0 && f.data.is_empty() {
+                    f.data = data;
+                } else if at == f.data.len() {
+                    f.data.extend_from_slice(&data);
+                } else {
+                    if f.data.len() < end {
+                        f.data.resize(end, 0);
+                    }
+                    f.data[at..end].copy_from_slice(&data);
+                }
                 f.meta.size = f.data.len() as u64;
                 let t = now();
                 (f.meta.mtime_secs, f.meta.mtime_nsecs) = t;
                 (f.meta.ctime_secs, f.meta.ctime_nsecs) = t;
             }
-            reply.send(Ok(data.len() as u32));
+            reply.send(Ok(n as u32));
             after_change(state, d, dir).await;
             None
         }
