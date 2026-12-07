@@ -726,6 +726,10 @@ stale cache or a merge can route any later pass to a region starting there.
 Test: `crates/manager/tests/client_range_no_address.rs` (the partition starts at
 `fs/`; red without the refresh, and `Ok(0)` with the region-start exit).
 
+The scan starts at the greater of `start` and the prefix: a partition stops its
+scan at the first key without the prefix, so a `start` below the prefix found
+nothing (`client_range_start_below_prefix.rs`, red without it).
+
 ### `region_epoch` + resume cursor
 
 The SDK stamps a `region_epoch: u64` (cached from the routing record's

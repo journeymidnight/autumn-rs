@@ -5620,11 +5620,9 @@ impl ClusterClient {
                 .map_err(|e| AutumnError::RoutingError(e.to_string()))?;
         }
 
-        let mut cursor: Vec<u8> = if start.is_empty() {
-            prefix.to_vec()
-        } else {
-            start.to_vec()
-        };
+        // No key under `prefix` lies below it, and a partition's scan stops
+        // at the first key without the prefix: never start below it.
+        let mut cursor: Vec<u8> = start.max(prefix).to_vec();
         let mut all_entries: Vec<RangeEntry> = Vec::new();
         let mut remaining = limit;
         let mut has_more = false;
