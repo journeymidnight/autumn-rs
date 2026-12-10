@@ -1555,9 +1555,18 @@ that already closed the file. `sync` / `syncfs` do not reach the daemon. A
 program that needs the file durable fsyncs it (or the directory) and checks
 the result; `--dir-delegation false` (k8s: `AUTUMN_FUSE_DIR_DELEGATION=false`)
 makes every close durable again (with `--write-behind` off, its default), at
-the small-file cost measured below. A file kept open for writing in a
-directory whose names keep changing stays in the daemon until its close,
-fsync, the directory's 64-file / 64 MiB caps or the delegation's give-back.
+the small-file cost measured below. A new file kept open for writing in a
+delegated directory is written at the next periodic sync
+(`--dirty-sync-secs`, 30 s) if its close, an fsync, the directory's 64-file /
+64 MiB caps or the delegation's give-back do not write it first, so a crash
+loses about that interval of it (plus one batch), as for a file outside one.
+
+```bash
+# one process per test: the tests set process-wide failpoints and parameters
+cargo nextest run -p autumn-manager --features fuse-tests --test fuse_dir_deleg \
+  a_new_file_kept_open_is_written_by_the_periodic_sync \
+  a_sync_meeting_a_batch_in_flight_has_the_next_batch_take_the_open_file
+```
 
 Directory delegation (on by default; `--dir-delegation false` turns it off) takes a directory changed three
 times within a second for this mount alone: lookups and listings are answered
@@ -1619,7 +1628,7 @@ ls $B/d | wc -l                               # every name there (batches go out
 cat $B/d/<file> | md5sum                      # same bytes as the source
 rm -r $A/d && ls $B                           # gone, no ENOTEMPTY
 grep -c "delegated batch written" <A's log>   # with RUST_LOG=autumn_fuse::local=debug
-cargo test -p autumn-manager --features fuse-tests --test fuse_dir_deleg
+cargo nextest run -p autumn-manager --features fuse-tests --test fuse_dir_deleg   # one process per test
 #   → local_files_are_written_together ... ok
 #   → a_batch_cut_off_is_settled_by_the_next_client ... ok
 ```

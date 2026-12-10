@@ -367,6 +367,7 @@ async fn periodic_sync(state: &mut FsState, peers: &Peers) {
             Err(e) => tracing::warn!(error = %e, "periodic sync: segment garbage sweep failed"),
         }
     }
+    crate::local::sync_open_files(state, peers);
     let dirty: Vec<u64> = state.dirty_inodes.iter().copied().collect();
     if dirty.is_empty() {
         return;

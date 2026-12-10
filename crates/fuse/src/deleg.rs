@@ -71,6 +71,9 @@ struct Held {
     /// Files not written yet and their bytes (`local.rs`).
     files: usize,
     bytes: usize,
+    /// The next batch takes the files open for writing too: the periodic
+    /// sync met a batch in flight (`local::sync_open_files`).
+    take_open: bool,
 }
 
 /// A file made in a delegated directory and not written yet: all of it is
@@ -356,6 +359,21 @@ impl Delegations {
         let (files, bytes) = self.local.borrow().values().filter(|f| f.dir == dir && f.flying.is_none()).fold((0, 0), |(n, b), f| (n + 1, b + f.data.len()));
         if let Some(Dir::Held(h)) = self.dirs.borrow_mut().get_mut(&dir) {
             (h.files, h.bytes) = (files, bytes);
+        }
+    }
+
+    /// The next batch of `dir` takes its files open for writing.
+    pub(crate) fn take_open_next(&self, dir: u64) {
+        if let Some(Dir::Held(h)) = self.dirs.borrow_mut().get_mut(&dir) {
+            h.take_open = true;
+        }
+    }
+
+    /// Whether this batch takes the open files (`take_open_next`), cleared.
+    pub(crate) fn takes_open(&self, dir: u64) -> bool {
+        match self.dirs.borrow_mut().get_mut(&dir) {
+            Some(Dir::Held(h)) => std::mem::take(&mut h.take_open),
+            _ => false,
         }
     }
 
@@ -649,7 +667,7 @@ impl Delegations {
     pub(crate) fn born(self: &Rc<Self>, dir: u64) {
         let gen = self.gens.get() + 1;
         self.gens.set(gen);
-        let held = Held { names: BTreeMap::new(), used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0 };
+        let held = Held { names: BTreeMap::new(), used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0, take_open: false };
         self.dirs.borrow_mut().insert(dir, Dir::Held(held));
         idle_ticker(dir, gen, self.clone());
     }
@@ -796,7 +814,7 @@ pub async fn delegate(state: &mut FsState, dir: u64, ready: bool, deleg: &Rc<Del
             }
             let gen = deleg.gens.get() + 1;
             deleg.gens.set(gen);
-            deleg.dirs.borrow_mut().insert(dir, Dir::Held(Held { names, used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0 }));
+            deleg.dirs.borrow_mut().insert(dir, Dir::Held(Held { names, used: Instant::now(), gen, before: BTreeMap::new(), batches: 0, files: 0, bytes: 0, take_open: false }));
             tracing::debug!(dir, "directory delegated");
             idle_ticker(dir, gen, deleg.clone());
         }

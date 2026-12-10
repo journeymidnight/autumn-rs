@@ -673,6 +673,24 @@ async fn after_change(state: &mut FsState, d: &Rc<Delegations>, dir: u64) {
     }
 }
 
+/// Periodic sync: each delegated directory of this shard with a new file
+/// open for writing gets a batch that takes it too, now, or as the next
+/// batch when one is in flight (`finish_batch` starts it). The timed batches
+/// leave such a file for later, and a directory in use is never given back as
+/// idle, so without this its bytes stayed only here until its close.
+pub fn sync_open_files(state: &mut FsState, peers: &Peers) {
+    let d = &peers.deleg;
+    let dirs: std::collections::BTreeSet<u64> =
+        d.local.borrow().values().filter(|f| f.writers > 0 && f.flying.is_none() && d_shard(peers, f.dir) == peers.me).map(|f| f.dir).collect();
+    for dir in dirs {
+        if d.flights.borrow().contains_key(&dir) {
+            d.take_open_next(dir);
+        } else if let Err(e) = start_batch(state, d, dir, true) {
+            tracing::warn!(dir, error = %format_args!("{e:#}"), "delegated batch");
+        }
+    }
+}
+
 fn full(d: &Delegations, dir: u64) -> bool {
     let (files, bytes) = d.waiting(dir);
     d.pending(dir) >= MAX_FILES || files >= MAX_FILES || bytes >= MAX_BYTES
@@ -780,6 +798,7 @@ pub(crate) fn start_batch(state: &mut FsState, d: &Rc<Delegations>, dir: u64, al
         d.unsure(dir);
         return Err(anyhow!("EIO: directory {dir} is no longer delegated; its changes not written are lost"));
     };
+    let all = d.takes_open(dir) || all;
     let later: std::collections::HashSet<u64> = match all {
         true => Default::default(),
         false => d.local.borrow().iter().filter(|(_, f)| f.dir == dir && f.writers > 0).map(|(ino, _)| *ino).collect(),

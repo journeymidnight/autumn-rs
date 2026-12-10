@@ -61,6 +61,11 @@ struct Mount {
 /// A mount with delegation on and its lease tasks telling the delegations
 /// of recalls.
 async fn mount(mgr_addr: std::net::SocketAddr) -> Mount {
+    mount_syncing(mgr_addr, Duration::from_secs(30)).await
+}
+
+/// `mount`, its periodic sync every `sync_every`.
+async fn mount_syncing(mgr_addr: std::net::SocketAddr, sync_every: Duration) -> Mount {
     autumn_fuse::params().dir_delegation.set(true);
     let mut base = FsState::new(&mgr_addr.to_string()).await.expect("FsState::new");
     dispatch::init_root(&mut base).await.expect("init_root");
@@ -72,7 +77,7 @@ async fn mount(mgr_addr: std::net::SocketAddr) -> Mount {
         }
     });
     dispatch::spawn_lease_background_tasks(&base, Some(inv));
-    let shards = Shards::spawn(&base, 4, None, Duration::from_secs(30));
+    let shards = Shards::spawn(&base, 4, None, sync_every);
     assert!(slot.set(shards.delegations()).is_ok());
     Mount { shards, client: base.client.clone(), id: base.client_id.clone() }
 }
@@ -1484,5 +1489,98 @@ fn a_give_back_during_a_batch_loses_nothing() {
         assert_eq!(autumn_fuse::deleg::LOST_TOTAL.load(Relaxed), lost_before, "changes were reported lost");
         assert_eq!(named(&mut probe, d, "p").await, Some(p));
         assert_eq!(named(&mut probe, d, "q").await, Some(q), "the batch started when the first one landed was fenced");
+    });
+}
+
+/// A new file kept open for writing in a delegated directory whose names
+/// keep changing is written by the periodic sync, as a file outside one is:
+/// its name and bytes are stored within a sync interval while it stays open,
+/// and later writes to it after that. The other files made meanwhile go out
+/// in batches that leave the open one for later.
+#[test]
+fn a_new_file_kept_open_is_written_by_the_periodic_sync() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(285).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(2);
+        let m = mount_syncing(mgr, Duration::from_secs(1)).await;
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let log = open_file(&m, d, "log").await;
+        let first: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
+        write(&m, log, 0, first.clone()).await;
+
+        // The directory stays in use, so it is never given back as idle.
+        let mut others = 0;
+        let until = Instant::now() + Duration::from_secs(4);
+        // The name is written last, after the inode and the data.
+        while named(&mut probe, d, "log").await.is_none() {
+            if Instant::now() > until {
+                let o0 = named(&mut probe, d, "o0").await.is_some();
+                panic!("the open file is not stored 4 s after its write (o0, made after it, stored: {o0})");
+            }
+            create(&m, d, &format!("o{others}")).await;
+            others += 1;
+            compio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(stored_inode(&mut probe, log).await.is_some());
+        assert_eq!(first_unit(&mut probe, log).await, first);
+        assert!(m.shards.delegations().held(d), "given back, not synced");
+
+        let second = vec![7u8; 2000];
+        write(&m, log, first.len() as i64, second.clone()).await;
+        let until = Instant::now() + Duration::from_secs(4);
+        while stored_inode(&mut probe, log).await.map(|m| m.size) != Some(5000) {
+            assert!(Instant::now() < until, "a later write to the open file is not stored");
+            create(&m, d, &format!("o{others}")).await;
+            others += 1;
+            compio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(first_unit(&mut probe, log).await, [first, second].concat());
+        close(&m, log).await;
+    });
+}
+
+/// A sync that meets a batch in flight has the next batch take the open
+/// file: the one `finish_batch` starts when the flight lands would leave it
+/// out, so the file waited for the next sync. Syncs every 5 s from the
+/// shards' start, so the only one before the release falls while p's batch
+/// is held with an unlink of `a` waiting behind it; released, the file is
+/// stored well before the next sync.
+#[test]
+fn a_sync_meeting_a_batch_in_flight_has_the_next_batch_take_the_open_file() {
+    use autumn_fs::batch::{BATCH_TEST_HELD, BATCH_TEST_HOLD};
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(286).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(2);
+        let every = Duration::from_secs(5);
+        let m = mount_syncing(mgr, every).await;
+        // The shards start their sync clocks at their first poll, after this.
+        let mounted = Instant::now();
+        let mut probe = FsState::new(&mgr.to_string()).await.unwrap();
+        let d = delegated_dir(&m, "d").await;
+        let log = open_file(&m, d, "log").await;
+        write(&m, log, 0, vec![5u8; 3000]).await;
+        BATCH_TEST_HOLD.store(true, Relaxed);
+        create(&m, d, "p").await;
+        let until = Instant::now() + Duration::from_secs(10);
+        while !BATCH_TEST_HELD.load(Relaxed) {
+            assert!(Instant::now() < until, "p's batch never reached the hold");
+            compio::time::sleep(Duration::from_millis(5)).await;
+        }
+        send(&m, |reply| FsRequest::Unlink { parent: d, name: "a".into(), reply }).await.expect("unlink");
+        assert!(mounted.elapsed() < every - Duration::from_millis(500), "set up after the first sync: {:?}", mounted.elapsed());
+        // In use (lookups), so not given back as idle while held.
+        while mounted.elapsed() < every + Duration::from_millis(700) {
+            lookup(&m, d, "b").await;
+            compio::time::sleep(Duration::from_millis(300)).await;
+        }
+        BATCH_TEST_HOLD.store(false, Relaxed);
+        let released = Instant::now();
+        while named(&mut probe, d, "log").await.is_none() {
+            assert!(released.elapsed() < Duration::from_secs(2), "the open file waited for the next sync");
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(named(&mut probe, d, "a").await, None);
+        close(&m, log).await;
     });
 }
