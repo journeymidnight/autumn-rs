@@ -4199,11 +4199,18 @@ and not counted). On an extent node, bulk reads answered `Unavailable` count in
 `reply` `timeouts` (it waited up to 1 s) or `refused` (its batch had already
 waited the 1 s out); its appends are never refused and never counted as refused.
 `too_large` counts values over a thread's share that a refusing or waiting
-caller met (taken unbudgeted).
+caller met (taken unbudgeted). An extent node takes a read outside `reply`
+only for a member (a PS, another extent node): a client's direct read only
+ever takes a `reply` buffer, and one over the single-value limit above is
+answered `Unavailable` (the client reads it through the PS). A value is at
+most 64 MiB, so this matters only under a cap below 320 MiB (64 MiB cap: a
+12.8 MiB limit, larger direct reads go through the PS).
 
 ```bash
 # a full pool refuses and every request still completes (in-process, TCP)
 cargo test -p autumn-manager --test pool_full_liveness -- --nocapture
+# a direct-reading client's replies hold at most the extent node's reply budget
+cargo test -p autumn-stream --test client_read_budget
 UCX_TLS=rc_mlx5,tcp,self UCX_NET_DEVICES=<dev>:1 \
   cargo test -p autumn-transport --features ucx --test ucx_regpool_cap --test ucx_regpool_late_init
 # allocation cost and registered bytes against another build of the pool (copy

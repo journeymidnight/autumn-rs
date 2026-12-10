@@ -2659,7 +2659,8 @@ async fn process_frames_backpressured(
             };
             let recorded_at =
                 slots.iter().any(|s| s.req.with_crcs).then(|| node.recorded_checksums_at(&extent, anchor_payload)).flatten();
-            inflight.push(build_read_future(extent, file_rc, slots, am_out.cloned(), recorded_at));
+            let reader = if client { Reader::Client } else { Reader::Member };
+            inflight.push(build_read_future(extent, file_rc, slots, reader, am_out.cloned(), recorded_at));
         } else if msg_type == MSG_WRITE_SHARD {
             // A control RPC whose stripe is the frame's value: decoded and
             // checked against its crc here, where the value is.
@@ -2783,6 +2784,15 @@ struct Landing {
     max_len: u64,
 }
 
+/// Who a read batch is for. Only a member's reads may take a buffer outside
+/// the `Reply` budget: a member bounds its own background reads, and a client
+/// connection is anyone who can open one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reader {
+    Member,
+    Client,
+}
+
 struct ReadSlot {
     req: ReadAsk,
     req_id: u32,
@@ -2819,7 +2829,8 @@ impl ExtentNode {
         let file = self.payload_file(&extent, ask.payload).await.expect("payload file");
         let mode = if ask.length == 0 { READ_TO_END } else { READ_UP_TO };
         let recorded_at = ask.with_crcs.then(|| self.recorded_checksums_at(&extent, ask.payload)).flatten();
-        let out = build_read_future(extent, file, vec![ReadSlot { req: ask, req_id: 1, mode, land: None }], None, recorded_at).await;
+        let slots = vec![ReadSlot { req: ask, req_id: 1, mode, land: None }];
+        let out = build_read_future(extent, file, slots, Reader::Member, None, recorded_at).await;
         let mut decoder = autumn_rpc::FrameDecoder::new();
         decoder.feed(&out.concat());
         let frame = decoder.try_decode().expect("decode").expect("one reply frame");
@@ -3757,6 +3768,7 @@ fn build_read_future(
     // eviction can't yank it mid-scan.
     file_rc: std::rc::Rc<CompioFile>,
     slots: Vec<ReadSlot>,
+    reader: Reader,
     // Sends a large value beside its reply frame.
     am_out: Option<std::rc::Rc<autumn_rpc::am_frame::AmOut>>,
     // Where the file's `.ck` is, for the block crcs a background read asks
@@ -3804,13 +3816,18 @@ fn build_read_future(
         // waiting up to `READ_BUFFER_WAIT` for room for all of them: slot by
         // slot, it would wait for room its own earlier slots hold. Short of
         // that, each slot gets a buffer if one is free now.
+        // A background read (a member's, asking for block crcs) takes a
+        // buffer outside the `Reply` budget, as the copy-path read it replaced
+        // did: it is what a foreground reader falls back to when that budget
+        // is full.
+        let background = |slot: &ReadSlot| reader == Reader::Member && slot.req.with_crcs;
         let mut bufs: std::collections::VecDeque<autumn_transport::PooledBuf> = {
             let sizes: Vec<usize> = slots
                 .iter()
                 .zip(&plans)
                 .filter_map(|(slot, plan)| match plan {
                     Ok((end, _, size))
-                        if !slot.short(*size) && !slot.req.with_crcs && land_refusal(slot, *end, *size).is_none() =>
+                        if !slot.short(*size) && !background(slot) && land_refusal(slot, *end, *size).is_none() =>
                     {
                         Some(*size as usize)
                     }
@@ -3872,11 +3889,7 @@ fn build_read_future(
             // returns to the pool when the response write completes. 2 Bytes
             // on the wire: [header+bulk_ctrl], [value] — no
             // Frame encode copy.
-            // A background read (one asking for block crcs) takes a buffer
-            // outside the `Reply` budget, as the copy-path read it replaced
-            // did: it is what a foreground reader falls back to when that
-            // budget is full.
-            let taken = if slot.req.with_crcs {
+            let taken = if background(&slot) {
                 Ok(autumn_transport::regpool_acquire(read_size as usize))
             } else {
                 match bufs.pop_front() {
@@ -3886,7 +3899,9 @@ fn build_read_future(
             };
             let pb = match taken {
                 Ok(pb) => pb,
-                Err(autumn_transport::PoolError::TooLarge) => autumn_transport::regpool_acquire(read_size as usize),
+                Err(autumn_transport::PoolError::TooLarge) if reader == Reader::Member => {
+                    autumn_transport::regpool_acquire(read_size as usize)
+                }
                 // `Unavailable`, not a read code: the reader keeps its
                 // layout and reads through its copy path.
                 Err(e) => {

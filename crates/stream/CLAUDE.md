@@ -443,9 +443,9 @@ holding none of them meanwhile, while the connection's other frames go on.
 Taken slot by slot, a batch waited for room its own earlier slots held, and a
 batch over a thread's share always waited the full second. Short of room for
 all (or over the share, at once), each slot takes a buffer only if one is free
-now, a slot over the share alone is read unbudgeted, and the rest are answered
-`Unavailable`. The PS's `read_value_into_pooled` takes that as it takes its own
-refusal — no cache eviction, no other replica — and reads through its copy
+now, a member's slot over the share alone is read unbudgeted (a client's is
+answered `Unavailable`), and the rest are answered `Unavailable`. The PS's
+`read_value_into_pooled` takes that as it takes its own refusal — no cache eviction, no other replica — and reads through its copy
 path (unbudgeted); its EC shard read (`ec_shard_into_pooled`) does the same,
 and drops the cached layout only for other refusals. A direct-reading client tries
 the next replica, then the PS (an EC direct read goes to the PS at once).
@@ -1592,9 +1592,15 @@ on replica[0] created a hotspot). Appends stay replica[0]-first
   Their bytes ride the stream on UCX too, never as a frame value, which the
   reader's loop would take against its own `Reply` budget
   (`background_read_budget.rs`, run with `AUTUMN_TEST_UCX_BIND`: red when
-  background replies go as frame values). A request bit chooses this, from any
-  connection a client direct reader included: the node's read budget only
-  bounds well-behaved readers. The value budget
+  background replies go as frame values). The bit makes a read a background
+  read only on a member's connection (`Reader::Member`). On a Client
+  connection (a direct reader's, which anyone may open) a block-crc read
+  takes its buffer from `Reply` like any other read, and a read
+  over a thread's share is answered `Unavailable` instead of being read
+  unbudgeted, so a client's replies hold at most the budget however many it
+  leaves unread (`client_read_budget.rs`: 32 unread 4 MiB block-crc reads held
+  128 MiB against a 25 MiB `Reply` before; red without either role check).
+  The value budget
   (`READ_REPLY_MAX_VALUE_BYTES`) subtracts the largest OK ctrl, crcs
   included (`READ_RESP_MAX_OK_CTRL_BYTES`). Test:
   `extent_append_semantics.rs::read_serves_each_mode_as_it_says` (red when an
