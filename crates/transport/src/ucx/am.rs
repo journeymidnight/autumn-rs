@@ -427,7 +427,9 @@ pub(crate) fn forget_ep(ep: *mut ucp_ep) {
 /// released, one still to come is dropped on arrival; either way its sender
 /// completes.
 pub(crate) fn abandon_value(ep: &UcxEp, segments: &[(usize, u64)]) {
-    let ep = ep.ptr() as usize;
+    // A closed endpoint's values were all let go by its close.
+    let Ok(ep) = ep.ptr() else { return };
+    let ep = ep as usize;
     let worker = WORKER.with(|w| w.get());
     for &(_, tag) in segments.iter().filter(|s| s.1 != 0) {
         let key = (ep, tag);
@@ -479,8 +481,8 @@ pub(crate) fn expect(tag: u64, dest: RecvDest, region: Option<&std::sync::Arc<cr
 
 /// Where the frame value tagged `tag` on `ep` goes; starts receiving it at
 /// once if it is already here.
-fn expect_frame_value(ep: &UcxEp, tag: u64, dest: Target) -> Expected {
-    let key = (ep.ptr() as usize, tag);
+fn expect_frame_value(ep: usize, tag: u64, dest: Target) -> Expected {
+    let key = (ep, tag);
     let expected = register(Key::Frame(key), dest);
     if let Some(status) = FAILED.with(|f| f.borrow().get(&key.0).copied()) {
         EXPECTED.with(|e| e.borrow_mut().remove(&Key::Frame(key)));
@@ -568,6 +570,7 @@ pub(crate) fn start_value(
     inline: &[u8],
     mut pb: PooledBuf,
 ) -> io::Result<FrameValue> {
+    let ep = ep.ptr()? as usize;
     debug_assert_eq!(pb.cap(), segments.iter().map(|s| s.0).sum::<usize>());
     let (base, memh) = {
         let (dest, reg) = pb.dest_and_reg();
@@ -634,6 +637,7 @@ pub(crate) fn start_value_parts(
     inline: &[u8],
     u: crate::regpool::Use,
 ) -> io::Result<FrameValueParts> {
+    let ep = ep.ptr()? as usize;
     let mut parts = Vec::with_capacity(segments.len());
     let mut inline_at = 0;
     for &(len, tag) in segments {
@@ -791,6 +795,7 @@ impl Staged {
 /// Send `value` as the AM `am_id` tagged `tag`. Completes once UCX no longer
 /// needs `value` (for a rendezvous: once the receiver fetched or dropped it).
 async fn send_am(ep: &UcxEp, am_id: u32, tag: u64, value: Staged, extra_flags: u32) -> io::Result<()> {
+    let raw = ep.ptr()?;
     let Staged(value) = value;
     let memh = value.memh();
     let mut payload = ManuallyDrop::new(value.into_bytes());
@@ -829,7 +834,7 @@ async fn send_am(ep: &UcxEp, am_id: u32, tag: u64, value: Staged, extra_flags: u
         c.set(if registered { (with + 1, without) } else { (with, without + 1) })
     });
     SENT_BYTES[!registered as usize].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
-    let r = unsafe { ucp_am_send_nbx(ep.ptr(), am_id, header.as_ptr() as *const c_void, 8, ptr_v, len, &p) };
+    let r = unsafe { ucp_am_send_nbx(raw, am_id, header.as_ptr() as *const c_void, 8, ptr_v, len, &p) };
     let out = match classify_ptr(r) {
         PtrStatus::Done => {
             unsafe { slot_release(slot) };
@@ -852,13 +857,45 @@ async fn send_am(ep: &UcxEp, am_id: u32, tag: u64, value: Staged, extra_flags: u
     out
 }
 
+/// `send_am`, given `timeout` for the receiver to take the value. Past it
+/// the endpoint is closed (`close_now`): the dropped send then completes as
+/// cancelled and its memory (registered, for a rendezvous) goes back, as does
+/// every other send on the connection, and the connection fails.
+async fn send_am_within(
+    ep: &UcxEp,
+    am_id: u32,
+    tag: u64,
+    value: Staged,
+    extra_flags: u32,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    match compio::time::timeout(timeout, send_am(ep, am_id, tag, value, extra_flags)).await {
+        Ok(r) => r,
+        Err(_) => {
+            if ep.close_now() {
+                tracing::warn!(tag, ?timeout, "an active message was not taken in time; closing its connection");
+            }
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("an active message not taken in {timeout:?}; its connection is closed"),
+            ))
+        }
+    }
+}
+
 /// Send `value` as the value the receiver asked for with `tag`.
-pub(crate) async fn send(ep: &UcxEp, tag: u64, value: RegBytes) -> io::Result<()> {
-    send_am(ep, VALUE_AM_ID, tag, Staged::of(value)?, 0).await
+pub(crate) async fn send(ep: &UcxEp, tag: u64, value: RegBytes, timeout: std::time::Duration) -> io::Result<()> {
+    send_am_within(ep, VALUE_AM_ID, tag, Staged::of(value)?, 0, timeout).await
 }
 
 /// Send `value` as the frame value tagged `tag`. The receiver keys it by
 /// the endpoint it arrived on, which the reply flag hands its handler.
-pub(crate) async fn send_frame_value(ep: &UcxEp, tag: u64, value: RegBytes) -> io::Result<()> {
-    send_am(ep, FRAME_VALUE_AM_ID, tag, Staged::of(value)?, ucp_send_am_flags::UCP_AM_SEND_FLAG_REPLY as u32).await
+pub(crate) async fn send_frame_value(
+    ep: &UcxEp,
+    tag: u64,
+    value: RegBytes,
+    timeout: std::time::Duration,
+) -> io::Result<()> {
+    let flags = ucp_send_am_flags::UCP_AM_SEND_FLAG_REPLY as u32;
+    send_am_within(ep, FRAME_VALUE_AM_ID, tag, Staged::of(value)?, flags, timeout).await
 }

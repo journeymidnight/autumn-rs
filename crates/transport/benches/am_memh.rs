@@ -98,7 +98,7 @@ mod imp {
         compio::runtime::Runtime::new().unwrap().block_on(async move {
             let conn = UcxTransport.connect(addr).await.unwrap();
             let (_r, w) = conn.into_split();
-            let tx = w.am_sender().expect("a UCX connection");
+            let tx = w.am_sender(|| std::time::Duration::from_secs(60)).expect("a UCX connection");
             let slabs: Vec<RegBytes> = SIZES
                 .iter()
                 .map(|&size| {

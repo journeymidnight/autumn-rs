@@ -26,7 +26,7 @@ async fn a_value_under_the_bulk_cut_goes_eager() {
     let accept = compio::runtime::spawn(async move { listener.accept().await.unwrap().0 });
     let _client = UcxTransport.connect(bound).await.unwrap();
     let (_r, w) = accept.await.unwrap().into_split();
-    let tx = w.am_sender().expect("a UCX connection");
+    let tx = w.am_sender(|| std::time::Duration::from_secs(60)).expect("a UCX connection");
     for n in [60usize << 10, autumn_transport::BULK_MIN_BYTES] {
         let value: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
         let mut mem = vec![0u8; n];

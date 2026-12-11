@@ -39,6 +39,7 @@ use autumn_rpc::{Frame, FrameDecoder, HandlerResult, StatusCode};
 mod test_protocol;
 use autumn_stream::{ConnPool, CopySource, StreamClient};
 use bytes::Bytes;
+#[cfg(test)]
 use compio::io::AsyncWriteExt;
 // `AsyncRead` is only needed in scope for `.read()` in the #[cfg(test)] code;
 // importing it unconditionally trips clippy's unused-import on the lib target.
@@ -5103,6 +5104,11 @@ fn ps_conn_inflight_cap() -> usize {
     params().conn_inflight_cap.get()
 }
 
+/// How long a peer has to take a reply's bytes (`--reply-send-timeout-secs`).
+fn reply_send_timeout() -> Duration {
+    Duration::from_secs(params().reply_send_timeout_secs.get())
+}
+
 /// Pool bytes one admission slot stands for on one partition: eight
 /// connections (a TP8 engine's ranks) each holding one 16 MiB kvcache page in a
 /// pooled buffer while it is received (a put) or read and sent (a get).
@@ -6268,9 +6274,9 @@ async fn handle_ps_connection(
     let mut decoder = FrameDecoder::new();
     // The negotiated protocol precedes the principal bound by CLIENT_AUTH.
     let mut conn_state = ConnGateState {
-        am_out: autumn_rpc::am_frame::AmOut::for_connection(&writer, protocol.remote_wire),
+        am_out: autumn_rpc::am_frame::AmOut::for_connection(&writer, protocol.remote_wire, reply_send_timeout),
         protocol: Some(protocol),
-        am: writer.am_sender(),
+        am: writer.am_sender(reply_send_timeout),
         ..Default::default()
     };
 
@@ -6301,11 +6307,11 @@ async fn handle_ps_connection(
         // was unreachable; a batched read reply contributes one per value.
         if !tx_bufs.is_empty() {
             let bufs = std::mem::take(&mut tx_bufs);
-            if bufs.len() == 1 {
-                let BufResult(result, _) = writer.write_all(bufs.into_iter().next().unwrap()).await;
-                result?;
-            } else {
-                autumn_rpc::client::write_vectored_chunked(&mut writer, bufs).await?;
+            if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, reply_send_timeout()).await {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    tracing::warn!(peer = %peer_label, error = %e, "closed a connection that takes no replies");
+                }
+                return Err(e.into());
             }
         }
 
@@ -6453,8 +6459,13 @@ async fn handle_ps_connection(
                             // so it is the widest `tx_bufs` a connection ever
                             // builds — exactly where an iovec-count rejection
                             // would silently discard all of them.
-                            let _ =
-                                autumn_rpc::client::write_vectored_chunked(&mut writer, bufs).await;
+                            if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, reply_send_timeout()).await {
+                                if e.kind() == std::io::ErrorKind::TimedOut {
+                                    tracing::warn!(peer = %peer_label, error = %e, "closed a connection that takes no replies");
+                                } else {
+                                    tracing::debug!(peer = %peer_label, error = %e, "replies after EOF not written");
+                                }
+                            }
                         }
                         return Ok(());
                     }
@@ -14022,6 +14033,69 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
             drop(client);
             drop(rx);
             let _ = conn.await;
+        });
+    }
+
+    /// A client that sends requests and never reads the replies holds them
+    /// only until `--reply-send-timeout-secs`: then the write gives up and the
+    /// connection ends, its reply buffers with it.
+    #[test]
+    fn a_client_that_reads_no_replies_is_cut_off_after_the_timeout() {
+        let _guard = fast_path_counter_lock();
+        struct Restore(u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                params().reply_send_timeout_secs.set(self.0);
+            }
+        }
+        let _restore = Restore(params().reply_send_timeout_secs.get());
+        params().reply_send_timeout_secs.set(2);
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = compio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let (tx, mut rx) = mpsc::channel(8);
+            let conn = compio::runtime::spawn(handle_ps_connection(
+                autumn_transport::Conn::Tcp(server),
+                tx,
+                None,
+                11,
+                namespace_authz(),
+            ));
+            client = test_protocol::initiate_tcp(client, autumn_rpc::version_hello::Service::PartitionServer).await;
+            const REQUESTS: u32 = 8;
+            for id in 1..=REQUESTS {
+                let put = Frame::request_zc(
+                    id,
+                    MSG_PUT,
+                    partition_rpc::rkyv_encode(&PutReq { part_id: 11, region_epoch: 0, expires_at: 0, key: b"fs/k".to_vec(), lease_name: Vec::new(), lease_epoch: 0, evict_rank: 0 }),
+                    Bytes::from(vec![id as u8; 1024]),
+                );
+                client.write_all(put.encode()).await.0.unwrap();
+            }
+            // Each answered with 4 MiB the client never reads: more than the
+            // sockets' buffers take. The loop stops taking requests once a
+            // write blocks.
+            let first = rx.next().await.expect("a request");
+            let _ = first.resp_tx.send(Ok(Bytes::from(vec![7u8; 4 << 20])));
+            let answered = std::time::Instant::now();
+            let answer_rest = async move {
+                while let Some(req) = rx.next().await {
+                    let _ = req.resp_tx.send(Ok(Bytes::from(vec![7u8; 4 << 20])));
+                }
+            };
+            compio::runtime::spawn(answer_rest).detach();
+            let ended = compio::time::timeout(Duration::from_secs(10), conn)
+                .await
+                .expect("the connection still waits on a client that reads nothing");
+            let took = answered.elapsed();
+            let err = match ended {
+                Ok(Err(e)) => e,
+                other => panic!("the connection ended without the timeout: {other:?}"),
+            };
+            assert!(format!("{err:#}").contains("a reply piece was not taken"), "{err:#}");
+            assert!(took >= Duration::from_millis(1900), "cut off after {took:?}, before the timeout");
+            drop(client);
         });
     }
 

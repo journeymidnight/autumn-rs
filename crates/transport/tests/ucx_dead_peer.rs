@@ -68,7 +68,7 @@ async fn a_killed_peer_returns_the_value_it_held_and_fails_the_one_awaited() {
     let (mut r, w) = c.into_split();
     let ready = r.read_exact(vec![0u8; 1]).await;
     ready.0.expect("the peer connected");
-    let tx = w.am_sender().expect("a UCX connection");
+    let tx = w.am_sender(|| std::time::Duration::from_secs(60)).expect("a UCX connection");
 
     // Sent from a registered region: the peer holds its rendezvous request,
     // so the send cannot complete until the peer receives or goes.

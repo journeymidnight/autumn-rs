@@ -2379,6 +2379,11 @@ enum ReadBurst {
     Err { e: std::io::Error },
 }
 
+/// How long a peer has to take a reply's bytes (`--reply-send-timeout-secs`).
+fn reply_send_timeout() -> Duration {
+    Duration::from_secs(en_params().reply_send_timeout_secs.get())
+}
+
 /// Build a `'static`-lifetime `LocalBoxFuture<ReadBurst>` that reads once
 /// into `window` and returns ownership of both `reader` and `window`.
 fn spawn_read(
@@ -6002,7 +6007,7 @@ impl ExtentNode {
         }
         // Bound by CLIENT_AUTH on a Client connection (see `client_gate`).
         let mut principal: Option<autumn_rpc::cap_token::BoundPrincipal> = None;
-        let am_out = autumn_rpc::am_frame::AmOut::for_connection(&writer, protocol.remote_wire);
+        let am_out = autumn_rpc::am_frame::AmOut::for_connection(&writer, protocol.remote_wire, reply_send_timeout);
         let mut decoder = FrameDecoder::new();
         // A client only reads here: its requests are small control messages.
         if protocol.role == autumn_rpc::version_hello::Role::Client {
@@ -6046,7 +6051,12 @@ impl ExtentNode {
             // request COUNT — the axis the kernel rejects on.
             if !tx_bufs.is_empty() {
                 let bufs = std::mem::take(&mut tx_bufs);
-                autumn_rpc::client::write_vectored_chunked(&mut writer, bufs).await?;
+                if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, reply_send_timeout()).await {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        tracing::warn!(%peer, error = %e, "closed a connection that takes no replies");
+                    }
+                    return Err(e.into());
+                }
             }
 
             // (3) Decide what to wait on.
@@ -6112,11 +6122,15 @@ impl ExtentNode {
                             }
                             if !tx_bufs.is_empty() {
                                 let bufs = std::mem::take(&mut tx_bufs);
-                                // Best-effort on the way out, but still segmented:
-                                // the peer is owed as much of the drain as fits.
-                                let _ =
-                                    autumn_rpc::client::write_vectored_chunked(&mut writer, bufs)
-                                        .await;
+                                // Best-effort on the way out: the peer is owed
+                                // as much of the drain as it takes in time.
+                                if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, reply_send_timeout()).await {
+                                    if e.kind() == std::io::ErrorKind::TimedOut {
+                                        tracing::warn!(%peer, error = %e, "closed a connection that takes no replies");
+                                    } else {
+                                        tracing::debug!(%peer, error = %e, "replies after EOF not written");
+                                    }
+                                }
                             }
                             return Ok(());
                         }

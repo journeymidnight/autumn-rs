@@ -24,6 +24,11 @@ fn pattern(n: usize, seed: u8) -> Vec<u8> {
 
 /// A connected pair: the accepted side's sender and the dialing side's reader.
 async fn pair() -> (am::Sender, ReadHalf, impl Sized) {
+    pair_with(|| Duration::from_secs(60)).await
+}
+
+/// `pair`, its sender giving each value `timeout()` to be taken.
+async fn pair_with(timeout: fn() -> Duration) -> (am::Sender, ReadHalf, impl Sized) {
     autumn_transport::init_with(TransportKind::Ucx);
     let mut listener = UcxTransport.bind(bind_addr()).await.unwrap();
     let bound = listener.local_addr().unwrap();
@@ -32,7 +37,7 @@ async fn pair() -> (am::Sender, ReadHalf, impl Sized) {
     let server = accept.await.unwrap();
     let (server_r, server_w) = server.into_split();
     let (client_r, client_w) = client.into_split();
-    (server_w.am_sender().expect("a UCX connection"), client_r, (server_r, client_w))
+    (server_w.am_sender(timeout).expect("a UCX connection"), client_r, (server_r, client_w))
 }
 
 /// Staging bytes this thread holds: a plain value is sent from a copy in a
@@ -129,6 +134,38 @@ async fn values_nobody_will_receive_let_their_senders_complete() {
 
     // Sent after its peer closed the connection: the send fails.
     post_until_released(&tx, 13, vec![3u8; 1 << 20], "a value for a connection already gone let its sender complete").await;
+}
+
+/// A receiver that keeps its connection and never takes a value holds the
+/// sender's memory only for the sender's timeout: then the sender closes the
+/// connection, the send completes as cancelled and its staged copy goes back,
+/// and later sends fail. Closing it while its halves are still held leaves
+/// nothing for their drop to close again: a connection made after it works,
+/// with a value held for it across that drop.
+#[compio::test]
+async fn a_value_never_taken_is_let_go_after_the_senders_timeout() {
+    let (tx, rx, keep) = pair_with(|| Duration::from_secs(1)).await;
+    let posted = std::time::Instant::now();
+    tx.post_frame_value(21, Bytes::from(vec![4u8; 1 << 20]));
+    compio::time::sleep(Duration::from_millis(500)).await;
+    assert!(staged() >= 1 << 20, "the value waits for its frame");
+    until("the sender let go of a value never taken", || staged() == 0).await;
+    let held = posted.elapsed();
+    assert!(held >= Duration::from_millis(900), "let go after {held:?}, before its timeout");
+    let after = tx.send(22, Bytes::from(vec![5u8; 64 << 10])).await;
+    assert!(after.is_err(), "the connection is closed: {after:?}");
+
+    let (tx2, rx2, keep2) = pair().await;
+    let value = pattern(1 << 20, 9);
+    tx2.post_frame_value(23, Bytes::from(value.clone()));
+    compio::time::sleep(Duration::from_millis(50)).await;
+    drop((tx, rx, keep));
+    let got = compio::time::timeout(Duration::from_secs(10), am::receive_frame_value(&rx2, &[(1 << 20, 23)], &[]))
+        .await
+        .expect("received")
+        .unwrap();
+    assert_eq!(got.filled(), value.as_slice());
+    drop((tx2, keep2));
 }
 
 /// A peer that closes its connection fails the frame values still awaited from

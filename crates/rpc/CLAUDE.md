@@ -1125,6 +1125,51 @@ paths. The threshold counts complete frame bytes.
 A timed-out caller never owns the writer's buffers; send completion alone is
 insufficient to recycle them. The transport awaits the separate release future.
 
+## Server reply writes are bounded (`write_reply`)
+
+A server's replies hold buffers until the peer takes them: the extent node's
+read replies its `Reply` budget, over UCX registered memory. A peer that stops
+reading (TCP's zero window, UCX stream sends stalled) or never fetches a frame
+value holds them for as long as the server waits. The PS
+and the extent node write replies with `write_reply(writer, bufs, timeout)`:
+a write ends at the first buffer boundary at or past 4 MiB (`IOV_MAX`
+buffers at most), and only a buffer over 8 MiB is cut, into 4 MiB slices (no
+copy), so a write is at most ~12 MiB and a read reply's head never goes out
+alone; up to 12 MiB is one write, as before. Each write is given the whole
+timeout, so the clock measures progress and a slow link that keeps moving is
+not cut off: a reader taking a write's bytes inside the timeout is never cut
+off, which at 30 s is ~140 KB/s for a 4 MiB write and ~420 KB/s for the
+largest (and it holds what it has not taken meanwhile). Past it the
+connection is closed (`WriteHalf::close_now`, which on UCX also ends the AM
+sends that hold the endpoint) and the write fails `TimedOut`; the loop logs
+`closed a connection that takes no replies` at WARN with the peer, ends and
+drops what it held (the EOF drain warns the same way and returns). A single
+buffer goes out with `write_all`. Only the one that closes the connection
+reports a timeout: a value's AM send on the same frozen peer can close it
+first (and says so), and a write that then ends is `NotConnected`. The
+boundaries are `cut_pieces`, a pure function, pinned by
+`a_reply_is_cut_into_writes_at_buffer_boundaries` (order, the piece and iovec
+bounds, a head never written alone, empty buffers). The values beside the replies
+are bounded the same way: `AmOut::for_connection(writer, wire, send_timeout)`
+takes the timeout every value it sends gets (transport, "A value the receiver
+never takes"); the servers pass `--reply-send-timeout-secs`, `RpcClient`
+`VALUE_SEND_TIMEOUT` (30 s, the SDK's default `rpc_timeout`; a configured
+`rpc_timeout` does not change it), so a client's value lent from caller
+memory comes back from a PS that froze. A value's clock starts when it is
+posted, which on a server is before its frame is written: an extent node
+read batch whose preads take longer than the timeout (a disk that slow)
+closes its connection, failing every request on it. The same for a peer
+whose loop reads nothing for the timeout (an extent node at its in-flight cap
+with every append stalled that long): the frames on it go unread and their
+values untaken. Neither was reproduced. The client's
+own stream writes keep `write_vectored_chunked`: its keepalive and its
+callers' deadlines bound them. Tests: stream `client_read_budget.rs`
+`a_client_that_stops_reading_is_cut_off_and_its_reply_buffers_freed` (TCP,
+red without the timeout: the share still held after 7.5 s with a 4 s
+timeout), `unread_reply_values.rs` (UCX frame values; red without the AM
+timeout and with a timeout that does not close the connection), PS
+`a_client_that_reads_no_replies_is_cut_off_after_the_timeout`.
+
 ## Connection errors versus request refusals
 
 RpcError::is_connection_error distinguishes connection failure from Status.

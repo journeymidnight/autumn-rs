@@ -107,6 +107,9 @@ pub(crate) struct UcxEp {
     /// A recv on this ep was dropped before it completed. It stays posted and
     /// takes the next bytes the peer sends, so no later recv can be trusted.
     recv_abandoned: Cell<bool>,
+    /// Closed by `close_now` while handles to it remain: `raw` is gone and
+    /// its address may already be another endpoint's.
+    closed: Cell<bool>,
 }
 
 impl UcxEp {
@@ -114,10 +117,43 @@ impl UcxEp {
         Rc::new(Self {
             raw,
             recv_abandoned: Cell::new(false),
+            closed: Cell::new(false),
         })
     }
-    pub(crate) fn ptr(&self) -> *mut ucp_ep {
-        self.raw
+    /// The endpoint, or `NotConnected` once `close_now` closed it.
+    pub(crate) fn ptr(&self) -> io::Result<*mut ucp_ep> {
+        if self.closed.get() {
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "the UCX connection was closed"));
+        }
+        Ok(self.raw)
+    }
+    /// Close it now, whatever still holds it (spawned AM sends hold it until
+    /// they complete, and a send the peer never takes never does): every
+    /// request on it completes as cancelled and lets its memory go, and every
+    /// later operation fails. The last drop then closes nothing. `true` when
+    /// this call closed it, so whoever closes a connection says so once.
+    pub(crate) fn close_now(&self) -> bool {
+        if self.closed.replace(true) {
+            return false;
+        }
+        crate::ucx::am::forget_ep(self.raw);
+        let mut p: ucp_request_param_t = unsafe { std::mem::zeroed() };
+        p.op_attr_mask = ucp_op_attr_t::UCP_OP_ATTR_FIELD_FLAGS as u32;
+        p.flags = ucp_ep_close_flags_t::UCP_EP_CLOSE_FLAG_FORCE as u32;
+        match classify_ptr(unsafe { ucp_ep_close_nbx(self.raw, &p) }) {
+            PtrStatus::Done => {}
+            // A FORCE close returns no request (UCX 1.20); freed if one does.
+            PtrStatus::Pending(req) => unsafe { ucp_request_free(req) },
+            PtrStatus::Err(st) => tracing::warn!(status = st, "ucp_ep_close_nbx failed"),
+        }
+        // The lanes are discarded from worker progress, which UCX schedules
+        // without waking an idle worker: until then the peer is not told. The
+        // progress pass also wakes a `recv_data_with` parked on this ep.
+        let worker = crate::ucx::am::this_worker();
+        if !worker.is_null() {
+            unsafe { ucp_worker_signal(worker) };
+        }
+        true
     }
     /// The transport of each of its lanes (`ucp_ep_query`), e.g. `rc_mlx5`.
     pub(crate) fn transports(&self) -> io::Result<Vec<String>> {
@@ -128,7 +164,7 @@ impl UcxEp {
         attr.transports.entries = entries.as_mut_ptr();
         attr.transports.num_entries = entries.len() as u32;
         attr.transports.entry_size = std::mem::size_of::<ucp_transport_entry_t>();
-        let st = unsafe { ucp_ep_query(self.raw, &mut attr) };
+        let st = unsafe { ucp_ep_query(self.ptr()?, &mut attr) };
         if st != ucs_status_t::UCS_OK {
             return Err(ucs_err(st, "ucp_ep_query"));
         }
@@ -139,6 +175,7 @@ impl UcxEp {
     }
     #[inline]
     fn check_readable(&self) -> io::Result<()> {
+        self.ptr()?;
         if self.recv_abandoned.get() {
             return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
@@ -152,24 +189,9 @@ impl UcxEp {
 
 impl Drop for UcxEp {
     /// Releases the frame values held for it, so their senders complete, and
-    /// closes it (see "EP lifetime and peer failure").
+    /// closes it (see "EP lifetime and peer failure"), unless `close_now` did.
     fn drop(&mut self) {
-        crate::ucx::am::forget_ep(self.raw);
-        let mut p: ucp_request_param_t = unsafe { std::mem::zeroed() };
-        p.op_attr_mask = ucp_op_attr_t::UCP_OP_ATTR_FIELD_FLAGS as u32;
-        p.flags = ucp_ep_close_flags_t::UCP_EP_CLOSE_FLAG_FORCE as u32;
-        match classify_ptr(unsafe { ucp_ep_close_nbx(self.raw, &p) }) {
-            PtrStatus::Done => {}
-            // A FORCE close returns no request (UCX 1.20); freed if one does.
-            PtrStatus::Pending(req) => unsafe { ucp_request_free(req) },
-            PtrStatus::Err(st) => tracing::warn!(status = st, "ucp_ep_close_nbx failed"),
-        }
-        // The lanes are discarded from worker progress, which UCX schedules
-        // without waking an idle worker: until then the peer is not told.
-        let worker = crate::ucx::am::this_worker();
-        if !worker.is_null() {
-            unsafe { ucp_worker_signal(worker) };
-        }
+        let _ = self.close_now();
     }
 }
 
@@ -531,7 +553,7 @@ impl UcxConn {
             Ok(ep)
         })?;
         let ep = UcxEp::new(ep);
-        ucx_flush(ep.ptr()).await?;
+        ucx_flush(&ep).await?;
         Ok(Self { ep, peer: addr })
     }
 
@@ -539,7 +561,7 @@ impl UcxConn {
     /// flush fails.
     pub(crate) async fn accepted(ep: *mut ucp_ep, peer: SocketAddr) -> io::Result<Self> {
         let ep = UcxEp::new(ep);
-        ucx_flush(ep.ptr()).await?;
+        ucx_flush(&ep).await?;
         Ok(Self { ep, peer })
     }
 }
@@ -574,10 +596,10 @@ impl compio::io::AsyncRead for UcxConn {
 
 impl compio::io::AsyncWrite for UcxConn {
     async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        ucx_send(self.ep.ptr(), buf).await
+        ucx_send(&self.ep, buf).await
     }
     async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        ucx_send_vectored(self.ep.ptr(), buf).await
+        ucx_send_vectored(&self.ep, buf).await
     }
     async fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -631,9 +653,13 @@ impl UcxReadHalf {
     /// operation behind: the data `f` copies goes where `f` puts it, and only
     /// while `f` runs.
     pub async fn recv_data_with(&mut self, mut f: impl FnMut(&[u8])) -> io::Result<usize> {
-        self.ep.check_readable()?;
-        let ep = self.ep.ptr();
+        let this = &self.ep;
         std::future::poll_fn(|cx| {
+            // Checked on every poll: `close_now` may close it while parked.
+            if let Err(e) = this.check_readable() {
+                return std::task::Poll::Ready(Err(e));
+            }
+            let ep = this.raw;
             let mut total = 0;
             loop {
                 let mut len = 0usize;
@@ -674,18 +700,19 @@ impl UcxWriteHalf {
         &self.ep
     }
 
-    /// A sender of tagged AM values on this connection (`crate::am`).
-    pub fn am_sender(&self) -> crate::am::Sender {
-        crate::am::Sender { ep: self.ep.clone() }
+    /// A sender of tagged AM values on this connection (`crate::am`), each
+    /// send given `timeout()` to be taken.
+    pub fn am_sender(&self, timeout: fn() -> std::time::Duration) -> crate::am::Sender {
+        crate::am::Sender { ep: self.ep.clone(), timeout }
     }
 }
 
 impl compio::io::AsyncWrite for UcxWriteHalf {
     async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        ucx_send(self.ep.ptr(), buf).await
+        ucx_send(&self.ep, buf).await
     }
     async fn write_vectored<T: IoVectoredBuf>(&mut self, buf: T) -> BufResult<usize, T> {
-        ucx_send_vectored(self.ep.ptr(), buf).await
+        ucx_send_vectored(&self.ep, buf).await
     }
     async fn flush(&mut self) -> io::Result<()> {
         Ok(())
@@ -738,7 +765,7 @@ pub(crate) async fn await_pending<'a, P: 'static>(
     (status, length)
 }
 
-async fn ucx_send<B: IoBuf>(ep: *mut ucp_ep, buf: B) -> BufResult<usize, B> {
+async fn ucx_send<B: IoBuf>(ep: &UcxEp, buf: B) -> BufResult<usize, B> {
     let r = ucx_send_staged(ep, || std::iter::once(buf.as_init())).await;
     BufResult(r, buf)
 }
@@ -749,7 +776,7 @@ async fn ucx_send<B: IoBuf>(ep: *mut ucp_ep, buf: B) -> BufResult<usize, B> {
 /// non-empty buffer, so `write_vectored_all` walks the list one send at a
 /// time: a 256-op batched write left here as 259 separate sends. TCP has had
 /// the sendmsg-with-N-iovecs path all along; this is the UCX counterpart.
-async fn ucx_send_vectored<T: IoVectoredBuf>(ep: *mut ucp_ep, buf: T) -> BufResult<usize, T> {
+async fn ucx_send_vectored<T: IoVectoredBuf>(ep: &UcxEp, buf: T) -> BufResult<usize, T> {
     let r = ucx_send_staged(ep, || buf.iter_slice()).await;
     BufResult(r, buf)
 }
@@ -762,7 +789,8 @@ async fn ucx_send_vectored<T: IoVectoredBuf>(ep: *mut ucp_ep, buf: T) -> BufResu
 /// `ibv_dereg_mr`, and the partition threads queued on the registration lock.
 /// The copy is what eager bcopy would cost; values of `BULK_MIN_BYTES` and up
 /// go beside the stream as active messages, so the stream carries small parts.
-async fn ucx_send_staged<'a, I: Iterator<Item = &'a [u8]>>(ep: *mut ucp_ep, parts: impl Fn() -> I) -> io::Result<usize> {
+async fn ucx_send_staged<'a, I: Iterator<Item = &'a [u8]>>(ep: &UcxEp, parts: impl Fn() -> I) -> io::Result<usize> {
+    let ep = ep.ptr()?;
     let total: usize = parts().map(<[u8]>::len).sum();
     if total == 0 {
         return Ok(0);
@@ -815,7 +843,8 @@ async fn ucx_send_staged<'a, I: Iterator<Item = &'a [u8]>>(ep: *mut ucp_ep, part
     outcome
 }
 
-pub(crate) async fn ucx_flush(ep: *mut ucp_ep) -> io::Result<()> {
+pub(crate) async fn ucx_flush(ep: &UcxEp) -> io::Result<()> {
+    let ep = ep.ptr()?;
     let slot = slot_acquire();
 
     let mut params: ucp_request_param_t = unsafe { std::mem::zeroed() };
@@ -886,7 +915,7 @@ async fn ucx_recv_guarded<P: 'static>(
     params.user_data = slot as *mut c_void;
 
     let mut got: usize = 0;
-    let r = unsafe { ucp_stream_recv_nbx(ep.ptr(), ptr, cap, &mut got, &params) };
+    let r = unsafe { ucp_stream_recv_nbx(ep.raw, ptr, cap, &mut got, &params) };
     match classify_ptr(r) {
         PtrStatus::Done => {
             unsafe { slot_release(slot) };

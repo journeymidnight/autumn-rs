@@ -4215,11 +4215,41 @@ answered `Unavailable` (the client reads it through the PS). A value is at
 most 64 MiB, so this matters only under a cap below 320 MiB (64 MiB cap: a
 12.8 MiB limit, larger direct reads go through the PS).
 
+A peer that stops taking its replies holds those buffers only for
+`--reply-send-timeout-secs` (PS and extent node, 30 s, runtime:
+`autumn-op config set en.reply-send-timeout-secs 10 --by <you>`). Each write
+of about 4 MiB of replies on the connection, and each value sent beside them
+over UCX (a frame value or a landed read), has that long to be taken; past it
+the server closes the connection, which ends every send still on it, and the
+buffers go back.
+A live reader always takes its replies (the SDK reads past what it no longer
+wants), so only a frozen, dead or misbehaving peer meets it; a reader that
+keeps taking a write's bytes inside the timeout is never cut off (at 30 s,
+~140 KB/s for a 4 MiB write and ~420 KB/s for the largest). The server logs one
+WARN per connection it closes: `closed a connection that takes no replies`
+(with the peer) for a reply on the connection, `an active message was not
+taken in time; closing its connection` for a value beside it. The timeout
+limits how long one connection holds the buffers, not how much: a client
+with a valid credential can reconnect and do it again, or take one piece per
+timeout (~140 KB/s at 30 s) and hold the rest that long. The SDK's own connections give a value they send
+the same 30 s.
+
 ```bash
 # a full pool refuses and every request still completes (in-process, TCP)
 cargo test -p autumn-manager --test pool_full_liveness -- --nocapture
-# a direct-reading client's replies hold at most the extent node's reply budget
-cargo test -p autumn-stream --test client_read_budget
+# a direct-reading client's replies hold at most the extent node's reply budget,
+# and only until the reply send timeout (one process per test: the timeout is
+# a process-wide parameter)
+cargo nextest run -p autumn-stream --test client_read_budget
+# the same over UCX, where the replies are frame values: the node closes the
+# connection and the registered buffers come back (TCP without the variable)
+AUTUMN_TEST_UCX_BIND='[<roce-ip>]:0' UCX_TLS=rc_mlx5,tcp,self UCX_NET_DEVICES=<dev>:1 \
+  cargo nextest run -p autumn-stream --features autumn-rpc/ucx --test unread_reply_values
+# the PS cuts off a client that reads no replies
+cargo nextest run -p autumn-partition-server --lib a_client_that_reads_no_replies
+# an AM value never taken is let go after the sender's timeout
+AUTUMN_UCX_TEST_BIND='[<roce-ip>]:0' UCX_TLS=rc_mlx5,tcp,self UCX_NET_DEVICES=<dev>:1 \
+  cargo nextest run -p autumn-transport --features ucx --test ucx_am_frame a_value_never_taken
 UCX_TLS=rc_mlx5,tcp,self UCX_NET_DEVICES=<dev>:1 \
   cargo test -p autumn-transport --features ucx --test ucx_regpool_cap --test ucx_regpool_late_init
 # allocation cost and registered bytes against another build of the pool (copy

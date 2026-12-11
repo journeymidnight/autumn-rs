@@ -207,18 +207,23 @@ pub mod am {
         }
     }
 
-    /// Sends tagged values on one UCX connection.
+    /// Sends tagged values on one UCX connection. Each send has `timeout()`
+    /// for the receiver to take its value; past it the connection is closed,
+    /// which lets go of that value and of every other send on it.
     #[derive(Clone)]
     pub struct Sender {
         #[cfg(feature = "ucx")]
         pub(crate) ep: std::rc::Rc<crate::ucx::endpoint::UcxEp>,
+        #[cfg_attr(not(feature = "ucx"), allow(dead_code))]
+        pub(crate) timeout: fn() -> std::time::Duration,
     }
 
     impl Sender {
-        /// Completes once the receiver fetched or dropped `value`.
+        /// Completes once the receiver fetched or dropped `value`, or with
+        /// `TimedOut` (the connection closed) when it did neither in time.
         pub async fn send(&self, tag: u64, value: impl Into<crate::RegBytes>) -> io::Result<()> {
             #[cfg(feature = "ucx")]
-            return crate::ucx::am::send(&self.ep, tag, value.into()).await;
+            return crate::ucx::am::send(&self.ep, tag, value.into(), (self.timeout)()).await;
             #[cfg(not(feature = "ucx"))]
             {
                 let _ = (tag, value);
@@ -245,11 +250,15 @@ pub mod am {
                     return;
                 }
                 let ep = self.ep.clone();
+                let timeout = self.timeout;
                 compio::runtime::spawn(async move {
                     let send = |(tag, value): (u64, crate::RegBytes)| {
                         let ep = ep.clone();
                         async move {
-                            if let Err(e) = crate::ucx::am::send_frame_value(&ep, tag, value).await {
+                            // A send on a connection a timeout closed (logged
+                            // there) is one of its casualties.
+                            let sent = crate::ucx::am::send_frame_value(&ep, tag, value, timeout()).await;
+                            if let (Err(e), true) = (sent, ep.ptr().is_ok()) {
                                 tracing::warn!(tag, error = %e, "frame value send failed");
                             }
                         }
@@ -286,8 +295,12 @@ pub mod am {
             {
                 let value = value.into();
                 let ep = self.ep.clone();
+                let timeout = (self.timeout)();
                 compio::runtime::spawn(async move {
-                    if let Err(e) = crate::ucx::am::send_frame_value(&ep, tag, value).await {
+                    let sent = crate::ucx::am::send_frame_value(&ep, tag, value, timeout).await;
+                    // A send on a connection a timeout closed (logged there)
+                    // is one of its casualties.
+                    if let (Err(e), true) = (sent, ep.ptr().is_ok()) {
                         // The receiver waits for this value until the connection goes.
                         tracing::warn!(tag, error = %e, "frame value send failed");
                     }
@@ -1000,12 +1013,30 @@ impl ReadHalf {
 }
 
 impl WriteHalf {
-    /// A sender of tagged AM values on this connection; `None` on TCP.
-    pub fn am_sender(&self) -> Option<am::Sender> {
+    /// A sender of tagged AM values on this connection, each send given
+    /// `timeout()` to be taken; `None` on TCP.
+    pub fn am_sender(&self, timeout: fn() -> std::time::Duration) -> Option<am::Sender> {
         match self {
             #[cfg(feature = "ucx")]
-            Self::Ucx(w) => Some(am::Sender { ep: w.ep().clone() }),
-            Self::Tcp(_) => None,
+            Self::Ucx(w) => Some(am::Sender { ep: w.ep().clone(), timeout }),
+            Self::Tcp(_) => {
+                let _ = timeout;
+                None
+            }
+        }
+    }
+
+    /// Close the connection now, while other handles to it (AM sends) are
+    /// still alive: on UCX every operation on it completes as cancelled and
+    /// gives its memory back. On TCP dropping the halves closes it, and this
+    /// only says so. `true` when this call closed it: a value's send and a
+    /// reply's write can both time out on one frozen peer, and only the one
+    /// that closed the connection reports it.
+    pub fn close_now(&self) -> bool {
+        match self {
+            #[cfg(feature = "ucx")]
+            Self::Ucx(w) => w.ep().close_now(),
+            Self::Tcp(_) => true,
         }
     }
 

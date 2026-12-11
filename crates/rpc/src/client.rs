@@ -337,6 +337,13 @@ impl Keepalive {
     }
 }
 
+/// How long a value this client sends as an active message (`AmOut`) waits
+/// for the server to take it: 30 s, the SDK's default `rpc_timeout` (a
+/// configured `rpc_timeout` does not change it). Past it the connection is
+/// closed, which gives back a value lent from caller memory or held in
+/// registered memory by a server that froze.
+const VALUE_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// A multiplexed RPC client over a single TCP connection.
 ///
 /// Write path: callers push `SubmitMsg` into `submit_tx` (or `urgent_tx`, see
@@ -532,7 +539,7 @@ impl RpcClient {
         }
         let pending: Rc<RefCell<HashMap<u32, Pending>>> = Rc::new(RefCell::new(HashMap::new()));
 
-        let am_out = AmOut::for_connection(&writer, protocol.remote_wire);
+        let am_out = AmOut::for_connection(&writer, protocol.remote_wire, || VALUE_SEND_TIMEOUT);
         let am_for_writer = am_out.clone();
         let (submit_tx, submit_rx) = mpsc::channel::<SubmitMsg>(SUBMIT_CHANNEL_CAP);
         let (urgent_tx, urgent_rx) = mpsc::channel::<SubmitMsg>(SUBMIT_CHANNEL_CAP);
@@ -1190,6 +1197,97 @@ async fn write_prepared(
         rest = tail;
     }
     Ok(())
+}
+
+/// `write_reply` ends a write at the first buffer boundary at or past this
+/// many bytes, and cuts a buffer more than twice as long into pieces of it.
+/// Each write has the whole timeout, so a slow link that keeps moving is not
+/// cut off; a write is at most about three times this.
+const REPLY_PIECE_BYTES: usize = 4 << 20;
+
+/// The writes `write_reply` makes of `bufs`, in order (`cut_pieces` plans
+/// them; the `write_reply` fast paths make one and do not call it).
+///
+/// A write ends at the first buffer boundary at or past `REPLY_PIECE_BYTES`,
+/// or at `IOV_MAX` buffers, and only a buffer over twice that is cut (into
+/// `REPLY_PIECE_BYTES` slices, no copy). So a read reply's small head always
+/// rides with value bytes, and a write is under three times the piece size.
+fn cut_pieces(bufs: Vec<Bytes>) -> Vec<Vec<Bytes>> {
+    let mut pieces = Vec::new();
+    let mut piece = Vec::new();
+    let mut piece_bytes = 0;
+    for mut buf in bufs {
+        loop {
+            let part = if buf.len() > 2 * REPLY_PIECE_BYTES {
+                buf.split_to(REPLY_PIECE_BYTES)
+            } else {
+                std::mem::take(&mut buf)
+            };
+            piece_bytes += part.len();
+            piece.push(part);
+            if piece_bytes >= REPLY_PIECE_BYTES || piece.len() == IOV_MAX {
+                piece_bytes = 0;
+                pieces.push(std::mem::take(&mut piece));
+            }
+            if buf.is_empty() {
+                break;
+            }
+        }
+    }
+    if !piece.is_empty() {
+        pieces.push(piece);
+    }
+    pieces
+}
+
+/// Write a server's replies, at most `IOV_MAX` buffers and about
+/// `REPLY_PIECE_BYTES` per write (`cut_pieces`), each write given `timeout`.
+/// A peer that stops reading would hold the replies' buffers (the `Reply`
+/// budget, registered memory under UCX) for as long as we wait: past
+/// `timeout` the connection is closed (`WriteHalf::close_now`, which also
+/// ends its AM sends) and the write fails with `TimedOut`, so the caller's
+/// connection loop ends and drops the rest.
+pub async fn write_reply(writer: &mut WriteHalf, mut bufs: Vec<Bytes>, timeout: Duration) -> std::io::Result<()> {
+    if bufs.len() == 1 && bufs[0].len() <= 3 * REPLY_PIECE_BYTES {
+        let buf = bufs.pop().expect("one buffer");
+        return write_piece(writer, Piece::One(buf), timeout).await;
+    }
+    if bufs.len() <= IOV_MAX && bufs.iter().map(Bytes::len).sum::<usize>() <= 3 * REPLY_PIECE_BYTES {
+        return write_piece(writer, Piece::Many(bufs), timeout).await;
+    }
+    for piece in cut_pieces(bufs) {
+        write_piece(writer, Piece::Many(piece), timeout).await?;
+    }
+    Ok(())
+}
+
+enum Piece {
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+async fn write_piece(writer: &mut WriteHalf, piece: Piece, timeout: Duration) -> std::io::Result<()> {
+    let written = compio::time::timeout(timeout, async {
+        match piece {
+            Piece::One(buf) => writer.write_all(buf).await.0,
+            Piece::Many(bufs) => writer.write_vectored_all(bufs).await.0,
+        }
+    })
+    .await;
+    match written {
+        Ok(r) => r,
+        // Only the one that closes the connection reports a timeout: a value's
+        // AM send on the same frozen peer may have closed it first (and said
+        // so), and then this write ends as any write on a closed connection.
+        Err(_) if writer.close_now() => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("a reply piece was not taken in {timeout:?}; connection closed"),
+        )),
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "the connection was closed while a reply was being written",
+        )),
+    }
 }
 
 pub async fn write_vectored_chunked(
@@ -2735,5 +2833,38 @@ mod tests {
             "urgent and the keepalive ping first, then the window's worth; the small one waits its turn"
         );
         drop(replies);
+    }
+
+    /// The writes a reply is cut into: every byte in order, a head never
+    /// alone, nothing over the iovec count or about three pieces of bytes.
+    #[test]
+    fn a_reply_is_cut_into_writes_at_buffer_boundaries() {
+        const P: usize = REPLY_PIECE_BYTES;
+        let buf = |n: usize, b: u8| Bytes::from(vec![b; n]);
+        let check = |bufs: Vec<Bytes>| -> Vec<Vec<usize>> {
+            let whole: Vec<u8> = bufs.iter().flatten().copied().collect();
+            let pieces = cut_pieces(bufs);
+            let written: Vec<u8> = pieces.iter().flatten().flatten().copied().collect();
+            assert_eq!(written, whole, "every byte, in order");
+            for piece in &pieces {
+                assert!(piece.len() <= IOV_MAX, "{} buffers", piece.len());
+                let bytes: usize = piece.iter().map(Bytes::len).sum();
+                assert!(bytes < 3 * P, "{bytes} bytes in one write");
+            }
+            pieces.iter().map(|p| p.iter().map(Bytes::len).collect()).collect()
+        };
+
+        // A buffer of exactly twice the piece size is not cut; past it, in
+        // piece-sized slices with the remainder above one piece.
+        assert_eq!(check(vec![buf(2 * P, 1)]), vec![vec![2 * P]]);
+        assert_eq!(check(vec![buf(2 * P + 1, 1)]), vec![vec![P], vec![P + 1]]);
+        // A read reply: its head goes out with value bytes, never alone.
+        assert_eq!(check(vec![buf(30, 1), buf(8 * P, 2)]), vec![vec![30, P], vec![P], vec![P], vec![P], vec![P], vec![P], vec![2 * P]]);
+        // Many small buffers: one write per piece size, the rest in the last.
+        let many: Vec<Bytes> = (0..IOV_MAX + 1).map(|i| buf(64, i as u8)).collect();
+        assert_eq!(check(many), vec![vec![64; IOV_MAX], vec![64]]);
+        // Empty buffers travel with their neighbours and add no write.
+        assert_eq!(check(vec![buf(0, 0), buf(P, 1), buf(0, 0), buf(2 * P, 2)]), vec![vec![0, P], vec![0, 2 * P]]);
+        assert!(cut_pieces(Vec::new()).is_empty());
     }
 }

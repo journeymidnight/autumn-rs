@@ -280,7 +280,7 @@ async fn a_frame_value_append_whose_payload_misses_its_crc_is_refused() {
     let wrong = crc32c::crc32c(&value) ^ 1;
     let ctrl = vec![rkyv_encode(&AppendHeader { payload_crc: wrong, ..header(703, 0) })];
     let (bufs, am) = autumn_rpc::frame::encode_am_frame(1, MSG_APPEND, 0, ctrl, vec![value.clone()], || 77);
-    let sender = w.am_sender().unwrap();
+    let sender = w.am_sender(|| std::time::Duration::from_secs(60)).unwrap();
     for (tag, v) in am {
         sender.post_frame_value(tag, v);
     }

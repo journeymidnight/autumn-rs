@@ -84,6 +84,10 @@ crate::params! {
         inflight_cap: usize = 64, [1, 65_536];
         /// Per-connection read window.
         conn_read_buf_bytes: usize = 512 * KIB as usize, [4 * KIB as usize, 64 * MIB as usize];
+        /// Time a peer has to take each piece of a reply (4 MiB on the stream,
+        /// one active message over UCX); past it the connection is closed and
+        /// the reply buffers it held are freed.
+        [runtime] reply_send_timeout_secs: u64 = 30, [1, 3600];
         /// Buffer pool cap for the whole process (chunks, registered under UCX).
         ucx_regpool_cap_bytes: usize = 16 * GIB as usize, [64 * MIB as usize, 64 * GIB as usize];
         /// Log the buffer pool every this many seconds (0 = off).

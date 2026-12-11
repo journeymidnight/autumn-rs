@@ -180,3 +180,74 @@ async fn a_client_s_read_over_a_thread_s_share_is_refused() {
     assert_eq!(code, CODE_OK, "a member's read over the share is served");
     assert!(got == value);
 }
+
+/// The node's reply send timeout set to `secs` until dropped.
+struct ReplySendTimeout(u64);
+
+impl ReplySendTimeout {
+    fn set(secs: u64) -> Self {
+        let old = autumn_stream::en_params().reply_send_timeout_secs.get();
+        autumn_stream::en_params().reply_send_timeout_secs.set(secs);
+        Self(old)
+    }
+}
+
+impl Drop for ReplySendTimeout {
+    fn drop(&mut self) {
+        autumn_stream::en_params().reply_send_timeout_secs.set(self.0);
+    }
+}
+
+/// A client that stops reading its replies holds the node's reply buffers
+/// only until the node gives up on the write: the node closes the
+/// connection, and another client's read, refused while the buffers were
+/// held, is served again.
+#[compio::test]
+async fn a_client_that_stops_reading_is_cut_off_and_its_reply_buffers_freed() {
+    let _serial = serial();
+    const TIMEOUT: Duration = Duration::from_secs(6);
+    let _timeout = ReplySendTimeout::set(TIMEOUT.as_secs());
+    let (_dir, addr, _node, _peer, value) = node_with(914, 4 * MIB).await;
+    let (mut rd, mut wr) = open_client(&addr).await;
+    let mut burst = Vec::new();
+    for req_id in 1..=32u32 {
+        let req = ReadReq::new(914, 1, 0, value.len() as u64, READ_EXACT, PayloadRef::in_dat());
+        burst.extend_from_slice(&autumn_rpc::Frame::request(req_id, MSG_READ, rkyv_encode(&req)).encode());
+    }
+    use compio::io::AsyncWriteExt;
+    wr.write_all(burst).await.0.unwrap();
+    let sent = Instant::now();
+    compio::time::sleep(Duration::from_millis(1500)).await;
+
+    let other = ConnPool::with_role(Role::Client);
+    let refused = client_read(&other, &addr, 914, value.len(), false).await;
+    assert!(refused.as_ref().is_err_and(is_unavailable), "the stuck client holds the share: {:?}", refused.map(|(c, _)| c));
+    assert!(sent.elapsed() < TIMEOUT, "the refusal came after the timeout; nothing was shown held");
+    loop {
+        match client_read(&other, &addr, 914, value.len(), false).await {
+            Ok((code, got)) => {
+                assert_eq!(code, CODE_OK);
+                assert!(got == value);
+                break;
+            }
+            Err(e) if is_unavailable(&e) => {
+                let waited = sent.elapsed();
+                assert!(waited < TIMEOUT + Duration::from_secs(3), "a client that reads nothing still holds the reply buffers after {waited:?}");
+            }
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+
+    // The stuck connection was closed: what the node wrote before the
+    // timeout, then the end of the stream.
+    use compio::io::AsyncRead;
+    loop {
+        let compio::BufResult(r, _) = compio::time::timeout(Duration::from_secs(10), rd.read(Vec::with_capacity(4 * MIB)))
+            .await
+            .expect("the node closed the stuck connection");
+        match r {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+}

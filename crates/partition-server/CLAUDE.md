@@ -117,18 +117,26 @@ conn):
 │  Loop:                                                          │
 │    (A) drain ready completions via `.next().now_or_never()`     │
 │        → tx_bufs                                                │
-│    (B) flush tx_bufs with ONE `write_vectored_all` syscall      │
+│    (B) flush tx_bufs with `write_reply` (one writev < 12 MiB)   │
 │    (C) branch on (n_inflight, at_cap):                          │
-│       n_inflight == 0 → await read alone; then                  │
-│         d=1 FAST PATH: if the burst yielded exactly one          │
-│         complete frame AND inflight/tx_bufs empty, run           │
-│         request→response→write inline via write_all             │
-│         (no FU, no Box::pin, no write_vectored)                 │
+│       n_inflight == 0 → await read alone; a single complete     │
+│         frame is queued onto the FU like any other (a           │
+│         suspended handler must not block the next request)      │
 │       at_cap          → await completion alone (back-pressure)  │
 │       otherwise       → select(read, inflight.next())           │
 │    (D) on EOF: drain remaining inflight + final flush + return  │
 └─────────────────────────────────────────────────────────────────┘
 ```
+
+**Reply writes are bounded.** (B) and the EOF drain write with
+`autumn_rpc::client::write_reply` under `--reply-send-timeout-secs` (30 s,
+runtime), each write timed on its own; the connection's `AmOut` and its
+`MSG_GET_AM` sender give each value the same time to be taken. A client that
+takes nothing has its connection closed after that time, and the replies it
+held (pool buffers, registered under UCX) are freed (autumn-rpc "Server reply
+writes are bounded"). Test:
+`a_client_that_reads_no_replies_is_cut_off_after_the_timeout` (red without the
+timeout).
 
 At `--pipeline-depth ≥ N`, one TCP read delivers N frames → all N futures run
 concurrently → drain-all-ready collects up to N ready replies into `tx_bufs` →

@@ -374,7 +374,7 @@ they happen — not gated on a burst boundary.
 │    holds in-flight append/read batch + control-rpc futures       │
 │  Loop:                                                           │
 │    1. drain ready completions via `.next().now_or_never()`       │
-│    2. flush tx_bufs with ONE `write_vectored_all` syscall        │
+│    2. flush tx_bufs with `write_reply` (one writev < 12 MiB)     │
 │    3. branch on (n_inflight, at_cap):                            │
 │       n_inflight == 0 → await read alone                         │
 │       at_cap          → await completion alone (back-pressure)   │
@@ -398,6 +398,20 @@ they happen — not gated on a burst boundary.
 4. **Cross-extent concurrency** — batches for N different extents sit in FU
    simultaneously; the first completion's bytes flush immediately at the next
    loop top, not waiting for the slowest in-flight op.
+
+**The flush is bounded.** It is `autumn_rpc::client::write_reply` with
+`--reply-send-timeout-secs` (30 s, runtime), each write timed on its own, and
+the connection's `AmOut` gives every reply value it sends (frame values,
+landed reads) the same time to be taken. A peer that takes neither for that
+long has its connection closed by the node, and its reply buffers come back
+(autumn-rpc "Server reply writes are bounded"). Without it a Client
+connection that reads nothing holds its thread's `Reply` share until it
+disconnects, and every other direct reader on that thread is answered
+`Unavailable`. The EOF drain is bounded the same way. Tests:
+`client_read_budget.rs`
+`a_client_that_stops_reading_is_cut_off_and_its_reply_buffers_freed` (TCP),
+`unread_reply_values.rs` (UCX frame values under `AUTUMN_TEST_UCX_BIND`, TCP
+without), both red without the timeout.
 
 **Append receive — one copy per replica.** An append's payload is the frame's
 value (checked against the crc32c in ctrl), and on the stream it takes no pooled

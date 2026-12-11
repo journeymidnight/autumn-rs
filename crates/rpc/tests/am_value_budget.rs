@@ -62,7 +62,7 @@ async fn a_read_loop_takes_values_against_the_budget() {
     let server = accept.await.unwrap();
     let (reader, _server_w) = server.into_split();
     let (_client_r, mut writer) = client.into_split();
-    let sender = writer.am_sender().unwrap();
+    let sender = writer.am_sender(|| std::time::Duration::from_secs(60)).unwrap();
 
     // Too large for the budget: received, even by a loop that refuses.
     let big = pattern(16 * MIB, 1);

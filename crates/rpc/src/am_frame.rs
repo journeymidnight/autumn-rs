@@ -22,12 +22,18 @@ pub struct AmOut {
 }
 
 impl AmOut {
-    /// `Some` on a UCX connection to a peer that reads frame values.
-    pub fn for_connection(writer: &WriteHalf, peer_wire: u32) -> Option<Rc<Self>> {
+    /// `Some` on a UCX connection to a peer that reads frame values. Every
+    /// value it sends has `send_timeout()` to be taken; past it the
+    /// connection is closed (`am::Sender`).
+    pub fn for_connection(
+        writer: &WriteHalf,
+        peer_wire: u32,
+        send_timeout: fn() -> std::time::Duration,
+    ) -> Option<Rc<Self>> {
         if peer_wire < crate::WIRE_VERSION_WITH_AM_VALUES {
             return None;
         }
-        writer.am_sender().map(|sender| Rc::new(Self { sender, next_tag: Cell::new(1) }))
+        writer.am_sender(send_timeout).map(|sender| Rc::new(Self { sender, next_tag: Cell::new(1) }))
     }
 
     /// Whether a frame with these value parts goes with active messages.

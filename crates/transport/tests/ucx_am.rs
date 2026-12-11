@@ -39,7 +39,7 @@ pub async fn pair_with_rndv_thresh(thresh: &str) -> (am::Sender, impl Sized) {
     let client = UcxTransport.connect(bound).await.unwrap();
     let server = accept.await.unwrap();
     let (_r, w) = server.into_split();
-    (w.am_sender().expect("a UCX connection"), client)
+    (w.am_sender(|| std::time::Duration::from_secs(60)).expect("a UCX connection"), client)
 }
 
 #[compio::test]

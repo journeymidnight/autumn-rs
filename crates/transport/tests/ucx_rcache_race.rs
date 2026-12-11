@@ -119,7 +119,7 @@ fn rendezvous_sends_survive_concurrent_page_release() {
                     .block_on(async move {
                         let c = UcxTransport.connect(addr).await.unwrap();
                         let (_r, w) = c.into_split();
-                        let am = w.am_sender().expect("a UCX connection");
+                        let am = w.am_sender(|| std::time::Duration::from_secs(60)).expect("a UCX connection");
                         let mut seed = 0x9e37_79b9_7f4a_7c15 ^ (t as u64 + 1);
                         let mut tag = 0u64;
                         while !stop.load(Ordering::Relaxed) {

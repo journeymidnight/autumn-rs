@@ -252,7 +252,8 @@ lane. A netdev listed beside it would put the keepalive on tcp the same way
 each side's lanes (`rdmacm, rc_mlx5`) and fails on any lane but rc beside the
 CM (with `ud_mlx5` listed: `rdmacm, rc_mlx5, ud_mlx5`).
 
-The last drop of a `UcxEp` closes it with `UCP_EP_CLOSE_FLAG_FORCE` (refused
+The last drop of a `UcxEp` (or `close_now` before it, see "A value the
+receiver never takes") closes it with `UCP_EP_CLOSE_FLAG_FORCE` (refused
 without PEER mode): the requests still on it complete as cancelled — posted
 stream recvs inside the close call itself (`ucp_stream_ep_cleanup`), sends and
 rendezvous receives once UCX has discarded the lanes they use
@@ -501,6 +502,35 @@ Not handled (inferred, not tested): a sender whose spawned send fails while
 its connection stays up only logs `frame value send failed`, and the
 receiver's connection loop then waits for that value until the connection is
 replaced (keepalive, at the client).
+
+### A value the receiver never takes: the sender's timeout and `close_now`
+
+A send holds its memory until the receiver takes the value: a rendezvous
+pins registered memory until the peer's NIC reads it. A peer that stops
+progressing, or never asks for a frame value, would hold it for good, and
+dropping the connection's halves does not end it: every spawned send holds
+the `Rc<UcxEp>`, so the endpoint stays open behind them. So every
+`am::Sender` carries a timeout (`WriteHalf::am_sender(timeout)`, a
+`fn() -> Duration` read at each send, so a runtime parameter applies at
+once; there is no way to make one without it). A send not taken in time
+closes the connection: `UcxEp::close_now` closes the endpoint with FORCE
+whoever still holds it, the dropped send moves to the orphan list and
+completes as cancelled once UCX discards the lanes, and its memory goes back
+when the orphan is reaped; every other send on the connection ends the same
+way. After it every operation on the remaining handles fails `NotConnected`
+(`UcxEp::ptr` checks `closed`; `recv_data_with` on every poll, since it
+parks without a request), and the last drop closes nothing: the address may
+already be another endpoint's, whose frame-value bookkeeping `forget_ep`
+would wipe. `WriteHalf::close_now` does the same for a server whose stream
+write timed out (on TCP dropping the halves is enough, and it does nothing).
+Who sets the timeout: autumn-rpc's `AmOut::for_connection` (the PS and the
+extent node `--reply-send-timeout-secs`, `RpcClient` 30 s) and the PS's
+`MSG_GET_AM` sender. Test: `ucx_am_frame.rs`
+`a_value_never_taken_is_let_go_after_the_senders_timeout` (a 1 s sender, a
+receiver that keeps its connection and never asks: the staged copy is held,
+then returned after the timeout, a later send fails, and a value held for a
+connection made afterwards survives the old handles' drop; red when the
+timeout does not close the connection).
 
 ### Large values in pieces: staged a few at a time, received one buffer per piece
 
