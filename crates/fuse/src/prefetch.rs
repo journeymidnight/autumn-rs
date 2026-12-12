@@ -12,7 +12,8 @@
 //! falls inside fetched blocks is answered from there.
 //!
 //! How far ahead: a front prefetches as far as it has already read in sequence
-//! (at least one [`block_bytes`], at most [`window_bytes`]). A safetensors load first
+//! (at least one [`block_bytes`], at most [`window_bytes`] or its share of the
+//! budget, whichever is smaller — see [`Detector::share`]). A safetensors load first
 //! touches the head of every tensor — 2-4 MiB each, jumping 32-86 MiB — and
 //! only then copies the tensors in order. Fetching a full window ahead of every
 //! head fetched ~1.7x the file (3.3 GB fetched for 1.9 GB, 1.4 GB never read),
@@ -52,10 +53,16 @@ use futures::channel::oneshot;
 pub fn block_bytes() -> u64 {
     crate::params().prefetch_block_bytes.get()
 }
-/// The furthest ahead of a reader's front blocks are kept in flight
-/// (`--prefetch-window-bytes`).
+/// The furthest ahead of a reader's front blocks are kept in flight when the
+/// fronts are few (`--prefetch-window-bytes`); [`Detector::share`] lowers it to
+/// the front's share of the budget once they are many.
 fn window_bytes() -> u64 {
     crate::params().prefetch_window_bytes.get()
+}
+/// The bytes every front shares (`--prefetch-mem-mb`), as [`PrefetchCache`]
+/// charges them.
+fn budget_bytes() -> u64 {
+    crate::params().prefetch_mem_mb.get() << 20
 }
 /// A READ this close to a front continues it: the kernel sends the READs of a
 /// readahead window concurrently, so they arrive slightly out of order. One
@@ -80,11 +87,15 @@ fn min_run_bytes() -> u64 {
 fn max_fronts() -> usize {
     crate::params().prefetch_max_fronts.get()
 }
-/// A fetched block nobody has read for this long is dropped
+/// A fetched block nobody has read for this long is dropped, and a front
+/// nobody has read for this long no longer shares the budget
 /// (`--prefetch-idle-secs`).
 pub fn idle() -> Duration {
     Duration::from_secs(crate::params().prefetch_idle_secs.get())
 }
+
+/// How often at most the capped-window line is logged.
+const LOG_CAPPED_EVERY: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- detector
 
@@ -101,6 +112,8 @@ pub struct Fetch {
 #[derive(Default)]
 pub struct Detector {
     files: HashMap<u64, FileFronts>,
+    /// When the capped-window line was last logged.
+    capped_logged: Option<Instant>,
 }
 
 struct FileFronts {
@@ -110,7 +123,6 @@ struct FileFronts {
     /// block that was served sits in the kernel's page cache, and fetching it
     /// again would fetch bytes nobody reads.
     issued: BTreeSet<u64>,
-    clock: u64,
 }
 
 struct Front {
@@ -120,16 +132,29 @@ struct Front {
     next: u64,
     /// Bytes the run's READs actually asked for.
     read: u64,
-    used: u64,
+    /// When a READ last continued this run: the oldest front of a file is the
+    /// one evicted, and a front nobody has read for [`idle`] is not counted
+    /// among those sharing the budget.
+    used: Instant,
+}
+
+impl Front {
+    /// Dense and long enough to prefetch, so this front is one of those
+    /// holding — and sharing — the budget. A scattered reader's fronts are not:
+    /// they fetch nothing, and counting them would thin everybody's share.
+    fn prefetching(&self) -> bool {
+        self.read >= min_run_bytes() && self.read * 2 >= self.next - self.start
+    }
 }
 
 impl Detector {
     /// Record a READ of `[offset, offset + len)` of a `file_size`-byte file and
     /// return the blocks to fetch now: none until the READ continues a dense
-    /// enough run, then those up to `next + clamp(read, block, window)` not yet
+    /// enough run, then those up to `next + clamp(read, block, share)` not yet
     /// asked for.
     pub fn on_read(
         &mut self,
+        now: Instant,
         ino: u64,
         generation: u64,
         offset: u64,
@@ -143,14 +168,11 @@ impl Detector {
             generation,
             fronts: Vec::new(),
             issued: BTreeSet::new(),
-            clock: 0,
         });
         if f.generation != generation {
             f.generation = generation;
             f.issued.clear();
         }
-        f.clock += 1;
-        let clock = f.clock;
         let end = offset + len;
         let continued = f.fronts.iter().position(|fr| {
             offset + front_tolerance() >= fr.next && offset <= fr.next + front_tolerance()
@@ -161,7 +183,7 @@ impl Detector {
                 fr.read += len;
                 fr.start = fr.start.min(offset);
                 fr.next = fr.next.max(end);
-                fr.used = clock;
+                fr.used = now;
                 i
             }
             None => {
@@ -171,16 +193,18 @@ impl Detector {
                         .expect("max_fronts() > 0");
                     f.fronts.swap_remove(oldest);
                 }
-                f.fronts.push(Front { start: offset, next: end, read: len, used: clock });
+                f.fronts.push(Front { start: offset, next: end, read: len, used: now });
                 f.fronts.len() - 1
             }
         };
         let front = &f.fronts[idx];
-        if front.read < min_run_bytes() || front.read * 2 < front.next - front.start {
+        if !front.prefetching() {
             return Vec::new();
         }
-        let (start, next) = (front.start, front.next);
-        let ahead = front.read.clamp(block_bytes(), window_bytes());
+        let (start, next, read) = (front.start, front.next, front.read);
+        // Ends the borrow of `f` above: `share` walks every file's fronts.
+        let ahead = read.clamp(block_bytes(), self.share(now));
+        let f = self.files.get_mut(&ino).expect("just inserted");
         let first = next / block_bytes();
         let last = (next + ahead).min(file_size).div_ceil(block_bytes()); // exclusive
         (first..last)
@@ -193,6 +217,50 @@ impl Detector {
                 Fetch { block, already_read }
             })
             .collect()
+    }
+
+    /// Bytes one front may keep in flight: its even share of the budget, never
+    /// less than a block nor more than the window.
+    ///
+    /// The budget is the mount's while `max_fronts` is per file, and the
+    /// defaults put one file's full fan-out at the whole budget (16 x 64 MiB =
+    /// 1 GiB). First-come-first-served, the fronts that asked first took all of
+    /// it and every later front's blocks were refused, so those READs each paid
+    /// a round trip. The bytes in flight are the budget either way, so an
+    /// allocator only decides how many streams are pipelined, and one stream's
+    /// throughput is concave in its depth.
+    ///
+    /// Only admission is capped: a share shrinks whenever another reader
+    /// starts, and evicting down to the new one would throw away bytes already
+    /// fetched, so a front over its share just stops being admitted and drains.
+    /// Counted are the fronts that are [`Front::prefetching`] and that someone
+    /// has read within [`idle`] — the ones that hold budget. It binds only
+    /// above `budget / window` fronts (16 at the defaults) and cannot
+    /// manufacture bytes; the measurements are in `crates/fuse/CLAUDE.md`.
+    ///
+    /// Walked per planning READ, over those fronts (per file at most
+    /// `max_fronts`, so bounded by the open files being read in sequence).
+    fn share(&mut self, now: Instant) -> u64 {
+        let active = self
+            .files
+            .values()
+            .flat_map(|f| f.fronts.iter())
+            .filter(|fr| fr.prefetching() && now.duration_since(fr.used) < idle())
+            .count()
+            .max(1) as u64;
+        let (budget, window) = (budget_bytes(), window_bytes());
+        let share = (budget / active).clamp(block_bytes(), window);
+        if share < window && self.capped_logged.is_none_or(|t| now.duration_since(t) >= LOG_CAPPED_EVERY) {
+            self.capped_logged = Some(now);
+            tracing::info!(
+                active_fronts = active,
+                share_mib = share >> 20,
+                window_mib = window >> 20,
+                budget_mib = budget >> 20,
+                "daemon readahead: the budget caps how far each front reads ahead"
+            );
+        }
+        share
     }
 
     /// A planned block was not fetched after all (the budget refused it, or
@@ -580,14 +648,15 @@ mod tests {
 
     #[test]
     fn a_second_sequential_read_starts_with_one_block_and_the_window_grows_with_the_run() {
+        let now = Instant::now();
         let mut d = Detector::default();
-        assert!(d.on_read(1, 7, 0, MIB, FILE).is_empty(), "one READ is no pattern");
-        assert!(d.on_read(1, 7, MIB, MIB, FILE).is_empty(), "nor are two");
+        assert!(d.on_read(now, 1, 7, 0, MIB, FILE).is_empty(), "one READ is no pattern");
+        assert!(d.on_read(now, 1, 7, MIB, MIB, FILE).is_empty(), "nor are two");
         // 3 MiB read: one BLOCK ahead of `next`.
-        assert_eq!(blocks(&d.on_read(1, 7, 2 * MIB, MIB, FILE)), vec![0, BLOCK]);
+        assert_eq!(blocks(&d.on_read(now, 1, 7, 2 * MIB, MIB, FILE)), vec![0, BLOCK]);
         let mut furthest = 0;
         for i in 3..96 {
-            for f in d.on_read(1, 7, i * MIB, MIB, FILE) {
+            for f in d.on_read(now, 1, 7, i * MIB, MIB, FILE) {
                 furthest = furthest.max(f.block + BLOCK);
             }
         }
@@ -595,14 +664,87 @@ mod tests {
         assert_eq!(furthest, 96 * MIB + WINDOW);
     }
 
+    /// 63 fronts over 7 files, each a real 3 MiB run (only those share the
+    /// budget), so the front under test is one of 64.
+    fn crowd(d: &mut Detector, now: Instant) {
+        for ino in 2..9u64 {
+            for s in 0..9u64 {
+                for i in 0..3 {
+                    d.on_read(now, ino, 7, s * 64 * MIB + i * MIB, MIB, FILE);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_fronts_window_is_capped_by_its_share_of_the_budget() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        crowd(&mut d, now);
+        // This front reads 32 MiB in sequence. The ramp alone would plan
+        // 32 MiB ahead (still under the 64 MiB window), but 64 fronts share
+        // the 1024 MiB budget, so it may keep only 1024 / 64 = 16 MiB.
+        let mut reach = 0;
+        for i in 0..32u64 {
+            for f in d.on_read(now, 1, 7, i * MIB, MIB, FILE) {
+                reach = reach.max(f.block + BLOCK);
+            }
+        }
+        assert_eq!(reach, 32 * MIB + 16 * MIB, "the share, not the ramp, bounds it");
+    }
+
+    #[test]
+    fn a_front_nobody_has_read_for_the_idle_time_takes_no_share() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        crowd(&mut d, now);
+        // A file left open with fronts nobody reads must not thin the share of
+        // the readers that are live.
+        let later = now + IDLE;
+        let mut reach = 0;
+        for i in 0..96u64 {
+            for f in d.on_read(later, 1, 7, i * MIB, MIB, FILE) {
+                reach = reach.max(f.block + BLOCK);
+            }
+        }
+        assert_eq!(reach, 96 * MIB + WINDOW, "alone among live fronts: the whole window");
+    }
+
+    #[test]
+    fn fronts_that_are_not_prefetching_take_no_share() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        // Four files read at random 4 KiB offsets. Each keeps `max_fronts`
+        // fronts alive, none dense enough to fetch anything, so a sequential
+        // reader beside them must still get the whole window.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for ino in 2..6u64 {
+            for _ in 0..200 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let off = x % (FILE - 4096) / 4096 * 4096;
+                assert!(d.on_read(now, ino, 7, off, 4096, FILE).is_empty(), "scattered: no fetch");
+            }
+        }
+        let mut reach = 0;
+        for i in 0..96u64 {
+            for f in d.on_read(now, 1, 7, i * MIB, MIB, FILE) {
+                reach = reach.max(f.block + BLOCK);
+            }
+        }
+        assert_eq!(reach, 96 * MIB + WINDOW, "idle fronts hold no budget, so they take no share");
+    }
+
     #[test]
     fn touching_the_heads_of_far_apart_regions_fetches_little() {
         // The first pass of a safetensors load: a few MiB at each tensor head.
+        let now = Instant::now();
         let mut d = Detector::default();
         let mut fetched = 0;
         for head in (0..40u64).map(|t| t * 86 * MIB) {
             for i in 0..4 {
-                fetched += d.on_read(1, 7, head + i * MIB, MIB, 4096 * MIB).len() as u64;
+                fetched += d.on_read(now, 1, 7, head + i * MIB, MIB, 4096 * MIB).len() as u64;
             }
         }
         assert!(fetched <= 40 * 3, "fetched {} blocks for 40 heads", fetched);
@@ -610,16 +752,18 @@ mod tests {
 
     #[test]
     fn scattered_reads_prefetch_nothing() {
+        let now = Instant::now();
         let mut d = Detector::default();
         for i in 0..20u64 {
             let off = (i * 37 % 20) * 40 * MIB;
-            assert!(d.on_read(1, 7, off, 64 << 10, FILE).is_empty(), "read at {off}");
+            assert!(d.on_read(now, 1, 7, off, 64 << 10, FILE).is_empty(), "read at {off}");
         }
     }
 
     #[test]
     fn random_small_reads_of_a_large_file_never_prefetch() {
         // The shape whose p99 prefetch once ruined: 4 KiB reads at random.
+        let now = Instant::now();
         let mut d = Detector::default();
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut fetched = 0;
@@ -628,41 +772,44 @@ mod tests {
             x ^= x >> 7;
             x ^= x << 17;
             let off = x % (2048 * MIB) / 4096 * 4096;
-            fetched += d.on_read(1, 7, off, 4096, 2048 * MIB).len();
+            fetched += d.on_read(now, 1, 7, off, 4096, 2048 * MIB).len();
         }
         assert_eq!(fetched, 0);
     }
 
     #[test]
     fn interleaved_fronts_each_prefetch() {
+        let now = Instant::now();
         let mut d = Detector::default();
         let (a, b) = (0, 512 * MIB);
         for i in 0..2 {
-            assert!(d.on_read(1, 7, a + i * MIB, MIB, FILE).is_empty());
-            assert!(d.on_read(1, 7, b + i * MIB, MIB, FILE).is_empty());
+            assert!(d.on_read(now, 1, 7, a + i * MIB, MIB, FILE).is_empty());
+            assert!(d.on_read(now, 1, 7, b + i * MIB, MIB, FILE).is_empty());
         }
-        assert!(blocks(&d.on_read(1, 7, a + 2 * MIB, MIB, FILE)).contains(&a));
-        assert!(blocks(&d.on_read(1, 7, b + 2 * MIB, MIB, FILE)).contains(&b));
+        assert!(blocks(&d.on_read(now, 1, 7, a + 2 * MIB, MIB, FILE)).contains(&a));
+        assert!(blocks(&d.on_read(now, 1, 7, b + 2 * MIB, MIB, FILE)).contains(&b));
     }
 
     #[test]
     fn a_block_is_asked_for_once_per_generation() {
+        let now = Instant::now();
         let mut d = Detector::default();
-        d.on_read(1, 7, 0, MIB, FILE);
-        d.on_read(1, 7, MIB, MIB, FILE);
-        assert_eq!(blocks(&d.on_read(1, 7, 2 * MIB, MIB, FILE)), vec![0, BLOCK]);
-        assert!(!blocks(&d.on_read(1, 7, 3 * MIB, MIB, FILE)).contains(&BLOCK));
+        d.on_read(now, 1, 7, 0, MIB, FILE);
+        d.on_read(now, 1, 7, MIB, MIB, FILE);
+        assert_eq!(blocks(&d.on_read(now, 1, 7, 2 * MIB, MIB, FILE)), vec![0, BLOCK]);
+        assert!(!blocks(&d.on_read(now, 1, 7, 3 * MIB, MIB, FILE)).contains(&BLOCK));
         // Bytes of the old generation are stale: ahead of the reader, ask again.
-        assert!(blocks(&d.on_read(1, 8, 4 * MIB, MIB, FILE)).contains(&BLOCK));
+        assert!(blocks(&d.on_read(now, 1, 8, 4 * MIB, MIB, FILE)).contains(&BLOCK));
     }
 
     #[test]
     fn what_the_run_already_read_is_credited_to_its_first_block() {
+        let now = Instant::now();
         let mut d = Detector::default();
-        d.on_read(1, 7, BLOCK + MIB / 2, MIB / 2, FILE);
-        d.on_read(1, 7, BLOCK + MIB, MIB, FILE);
-        d.on_read(1, 7, BLOCK + 2 * MIB, MIB, FILE);
-        let plan = d.on_read(1, 7, BLOCK + 3 * MIB, MIB / 2, FILE);
+        d.on_read(now, 1, 7, BLOCK + MIB / 2, MIB / 2, FILE);
+        d.on_read(now, 1, 7, BLOCK + MIB, MIB, FILE);
+        d.on_read(now, 1, 7, BLOCK + 2 * MIB, MIB, FILE);
+        let plan = d.on_read(now, 1, 7, BLOCK + 3 * MIB, MIB / 2, FILE);
         // The run began half a MiB into block 1: only [start, next) was read.
         assert_eq!(plan[0], Fetch { block: BLOCK, already_read: 3 * MIB });
         assert!(plan[1..].iter().all(|f| f.already_read == 0));
@@ -670,12 +817,13 @@ mod tests {
 
     #[test]
     fn small_files_and_the_end_of_file_bound_the_window() {
+        let now = Instant::now();
         let mut d = Detector::default();
         for i in 0..4 {
-            assert!(d.on_read(1, 7, i * MIB, MIB, BLOCK).is_empty(), "too small to bother");
+            assert!(d.on_read(now, 1, 7, i * MIB, MIB, BLOCK).is_empty(), "too small to bother");
         }
         let size = 2 * BLOCK + MIB;
-        let all: Vec<u64> = (0..12).flat_map(|i| blocks(&d.on_read(2, 7, i * MIB, MIB, size))).collect();
+        let all: Vec<u64> = (0..12).flat_map(|i| blocks(&d.on_read(now, 2, 7, i * MIB, MIB, size))).collect();
         assert_eq!(all, vec![0, BLOCK, 2 * BLOCK], "every block once, none past the end");
     }
 
@@ -802,12 +950,13 @@ mod tests {
 
     #[test]
     fn an_unissued_block_is_asked_for_again() {
+        let now = Instant::now();
         let mut d = Detector::default();
-        d.on_read(1, 7, 0, MIB, FILE);
-        d.on_read(1, 7, MIB, MIB, FILE);
-        assert!(blocks(&d.on_read(1, 7, 2 * MIB, MIB, FILE)).contains(&BLOCK));
+        d.on_read(now, 1, 7, 0, MIB, FILE);
+        d.on_read(now, 1, 7, MIB, MIB, FILE);
+        assert!(blocks(&d.on_read(now, 1, 7, 2 * MIB, MIB, FILE)).contains(&BLOCK));
         d.unissue(1, BLOCK);
-        assert!(blocks(&d.on_read(1, 7, 3 * MIB, MIB, FILE)).contains(&BLOCK));
+        assert!(blocks(&d.on_read(now, 1, 7, 3 * MIB, MIB, FILE)).contains(&BLOCK));
     }
 
     #[test]

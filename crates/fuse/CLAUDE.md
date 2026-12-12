@@ -724,6 +724,26 @@ HEAD（direct-io、128 KiB）单核 1 ms 108 MiB/s；8 进程同时加载同一�
 - 窗口**随已读字节放大**，至少 1 块（4 MiB）最多 64 MiB。safetensors 加载先碰每个张量的头
   （每处 2–4 MiB、跳 32–86 MiB）再逐个拷贝：一上来就预取满窗口时取了 1.7 倍文件（1.4 GB 没人读）。
 - 每文件最多 16 条前沿（9 个线程缺页时 8 条会被反复挤掉）；同一代里一个块只要一次。
+  **`issued` 没有过期**（只在 generation 变、`unissue`、文件关闭时清），所以同一次 open 内、
+  页缓存被丢掉之后的重读拿不到任何预取——注释里"被服务过的块在页缓存里"的前提那时不成立。
+  生产里权重文件一个 open 顺序读一遍，碰不到；写基准时会（见下）。
+- **窗口还有第二个天花板：这条前沿的预算份额**（`Detector::share` = 预算 ÷ 活跃 front 数，
+  clamp 到 \[块, 窗口\]）。预算是**全挂载**一份而 `max_fronts` 是**每文件**的，默认值正好让一个
+  文件的满扇出吃掉全部预算（16 × 64 MiB = 1024 MiB = `--prefetch-mem-mb`）：先到先得时先问的
+  前沿占满，后来的一律 `refused`，那些 READ 逐个付一次往返。在途字节由预算定死，所以分配器只
+  决定**几条流被流水化**，而单流吞吐对深度是凹的 ⇒ 同样的字节摊开优于堆在前几条。
+  只在 admission 生效，**不回收已持有的块**（份额随开文件变小，按新份额驱逐已取回的块等于自造
+  `wasted_bytes`）；超额的前沿停止被 admit、自然流干。**"活跃"带时效**（`Front.used` 是 `Instant`，
+  阈值复用 `--prefetch-idle-secs`），否则一个开着陈旧前沿的文件会稀释所有活读者的份额。
+  份额只在**活跃前沿 > 预算 ÷ 窗口**（默认 16）时才低于窗口；压住时每 10 s 最多打一条
+  `daemon readahead: the budget caps how far each front reads ahead`（带 `active_fronts` /
+  `share_mib`），这是运维判断"预算配不上扇出"的信号。注意第一条打在**份额刚开始生效的那一刻**
+  （前沿还在陆续过门槛，实测一次是 `active_fronts=17 share_mib=60`），稳态值要看后面几条。`cross_check` 相应加了下界
+  `预算 ÷ max_fronts ≥ block`（满扇出时每条前沿至少装得下一个预取单位；这是一条有意选的**配置
+地板**，不是运行时不变式——两个文件同时满扇出照样超出预算，由缓存照常拒绝。代价：预算 1–63 MiB
+原来能启动，现在 exit 2）。**代价（推断，未测）**：份额的计数走的是所有在预取的前沿，开着几千个
+顺序读文件时每次规划 READ 要走十万量级的检查，落在那条单线程的派发线程上；先测再说，真要动就缓存
+几毫秒，不是重构。
 - **没有"读者都走过就释放"**：那条规则把第二遍（拷贝阶段）要回来读的块全放掉了。
 
 **内存**：块只活在"取回"到"内核读走"之间（之后页缓存里有），守护进程占的约等于每个活跃读者
@@ -775,9 +795,47 @@ generation（`get_inode` 在失效标记后会重读；本挂载写会抬 genera
 **mmap 单线程加载的上限在内核缺页路径**：零延迟不预取单核也只有约 945，页缓存全热约 1740——
 守护进程预读省掉的只是每次 READ 的网络往返，不是缺页本身。
 
-守卫：`prefetch.rs` 单测 20 条（判定、随机读不触发、窗口放大、已读记账、跨块拼接、等待与唤醒、
-失败、`Admitted` 丢弃释放、`unissue`、两层 generation、预算、短尾块、空闲清理）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
-两层 generation 检查一起消融时变红）。
+**预算份额的实测**（netns + veth 单向 1 ms = 2 ms RTT，64 条前沿 = 8 个 1 GiB 文件各 8 段，
+**只读一遍不重复的字节**，默认块/窗口，不动 sysfs）。同一 1 GiB 预算，先到先得 vs 公平分：
+
+| 计数器 | 先到先得 @ 1 GiB | 公平分 @ 1 GiB | 两者 @ 8 GiB（参考） |
+|---|---|---|---|
+| hits | 60763 | 63793 | 64000 |
+| 命中率 hits/(hits+misses) | 94.3% | **99.1%** | 99.4% |
+| misses | 3637 | **607** | 400–401 |
+| refused | 283821 | **40202** | 0 |
+| wasted | 164 MiB | **8 MiB** | 0 |
+| 8 条流的离散 | 33% | **7%** | 5% |
+| VmHWM | 1.26 GiB | 1.30 GiB | 4.28 GiB |
+
+同一对配置跑过两轮，**同向但不同值**（另一轮：先到先得 3316 / 286267 / 108 MiB，公平分
+594 / 42331 / 0）——所以可报的是倍数而不是单值：misses 少 5.6–6.0 倍、refused 少 6.8–7.1 倍、
+wasted 少 20 倍以上。`wasted` 的轮间波动最大（108 vs 164、0 vs 8），别说成"清零"。
+
+公平分把命中率从 94.3% 推到 99.1%，贴上了 8 倍预算的天花板（misses 607 对 401），**并且把浪费降了
+一个量级以上**。（"浪费来自跑完一段时的过冲、过冲量按窗口缩放"是**推断**，与两轮的 108 → 0、
+164 → 8 一致，但没有单独验证。）剩下的 4 万次 refused 推断是每条前沿手里那个尾块造成的过订
+（份额 × 前沿数 = 预算整好，当前块再加上去就超；这条归因没有单独测）。不为它做修正，依据是
+607 对 401 这个差距本身就小。
+**8 GiB 两格的计数器逐字相同**（64000/125–126/400–401/2048/0/0）——份额在那里不生效（8192/64 =
+128 MiB > 窗口），这是"新代码在不生效时中性"的对照。
+⚠️ **绝对吞吐在这台箱子上测不出来**：同一配置两轮摆动 67%（1077 vs 1795 MiB/s 聚合，宿主上有
+租户占满 192 核）。所以上表用计数器和**同一轮内的流间离散**作证据，不报聚合 MiB/s。
+现场那个区间也没复现：按现场报告的数字，它的数据集是预算的 164 倍（164 GiB / 1 GiB），被拒的块
+捞不回来；这里数据集 8 GiB，先到先得
+靠 `unissue` 重试 286267 次最终也把块都取回了（命中率还有 94%），测到的是较轻的"重试 churn"区间。
+
+**只数在预取的前沿**（`Front::prefetching()`，与 `on_read` 的门槛同一个谓词）是评审发现的：`Front`
+在门槛**之前**就建好了，所以 4K 随机读的文件会各维持 16 条不取任何块的前沿，旁边顺序读者的份额被
+它们摊薄（4 个这样的文件把整窗压到约 15 MiB），而改动前它拿整窗。
+
+守卫：`prefetch.rs` 单测 23 条（判定、随机读不触发、窗口放大、已读记账、跨块拼接、等待与唤醒、
+失败、`Admitted` 丢弃释放、`unissue`、两层 generation、预算、短尾块、空闲清理，以及预算份额压住
+窗口、陈旧前沿不占份额、不预取的前沿不占份额）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
+两层 generation 检查一起消融时变红）。份额那三条的消融各自独立，每次只红自己那条：把上界换回
+`window_bytes()` → `a_fronts_window_is_capped_by_its_share_of_the_budget` 红（64 MiB 对期望的
+48 MiB）；去掉时效过滤 → `a_front_nobody_has_read_for_the_idle_time_takes_no_share` 红（112 MiB
+对 160 MiB）；把 `prefetching()` 从计数里去掉 → `fronts_that_are_not_prefetching_take_no_share` 红。
 
 ### 新 inode 的属主（`meta::Creator`）
 
@@ -938,7 +996,9 @@ cluster 一致）、`--direct-read`（default true）、`--host`（租约身份�
 exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-io-threads`（4；`0` =
 全部读留在派发线程）、`--prefetch-mem-mb`（1024；`0` = 关预读，需要读线程池）、预读的
 `--prefetch-block-bytes` / `-window-bytes` / `-front-tolerance-bytes` / `-min-run-bytes` /
-`-max-fronts` / `-idle-secs`（4 MiB / 64 MiB / 2 MiB / 3 MiB / 16 / 5 s）、`--attr-ttl-secs`
+`-max-fronts` / `-idle-secs`（4 MiB / 64 MiB / 2 MiB / 3 MiB / 16 / 5 s；`-window-bytes` 只是
+前沿少时的上限，见「守护进程预读」的预算份额。`cross_check` 要求 `prefetch-mem-mb ÷ max-fronts
+≥ block`，默认 1024 ÷ 16 = 64 MiB ≥ 4 MiB；预算低于 64 MiB 时启动即 exit 2）、`--attr-ttl-secs`
 （内核 `attr_timeout` / `entry_timeout`，30 s；`negative_timeout` 5 s 不可调）、
 `--max-background`（64，拥塞阈值取其 3/4）、`--reply-timeout-secs`（每个请求的应答期限 30 s，
 到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性

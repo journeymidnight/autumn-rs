@@ -1926,6 +1926,34 @@ the vLLM-Omni load path on a bf16 DiT 1.05 → 1.44 GiB/s, **1.96 GiB/s with
 network latency, and for fp32 checkpoints converted on the CPU (a multi-threaded
 copy). Turn it off there.
 
+**When the budget is too small for the fan-out.** The budget is the mount's,
+while `--prefetch-max-fronts` (16) is per file, so a load with many concurrent
+readers can want far more than the default: 64 sequential fronts at the full
+64 MiB window ask for 4 GiB. Each front gets an even share of the budget
+(budget ÷ the fronts reading sequentially right now — a scattered reader's
+fronts fetch nothing and take no share — never below one block nor above the
+window), so a
+mount degrades by reading less far ahead rather than by starving the readers
+that asked last. The daemon says when the share is binding, at most once every
+10 s:
+
+```
+INFO daemon readahead: the budget caps how far each front reads ahead
+     active_fronts=64 share_mib=16 window_mib=64 budget_mib=1024
+```
+
+That line is the signal to raise `--prefetch-mem-mb`, and `share_mib` says by
+how much: raising it until `share_mib` reaches `window_mib` needs
+`active_fronts × window_mib`. It buys the last few percent of hit rate at a
+real cost in memory (measured, 64 fronts over 8 GiB: budget 1024 MiB → RSS peak
+1.3 GiB, 99.1% of READs answered from a block; budget 8192 MiB → RSS peak
+4.3 GiB, 99.4%), so
+raise it only when the counters in the 10 s `daemon readahead` line still show
+`misses` worth chasing. The daemon refuses to start if the budget cannot give a
+file at full fan-out one block per front (`prefetch-mem-mb ÷ prefetch-max-fronts
+≥ prefetch-block-bytes`, i.e. at least 64 MiB with the defaults); it exits 2
+with the three values named.
+
 **Loading weights for vLLM-Omni:** a bf16 checkpoint loads fastest with
 `vllm serve … --omni --disable-multithread-weight-load` (the daemon's readahead
 then sees one sequential stream). Measured on a large multimodal model on 4 GPUs

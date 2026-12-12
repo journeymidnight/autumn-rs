@@ -33,7 +33,8 @@ crate::params! {
         prefetch_mem_mb: u64 = 1024, [0, 1_048_576];
         /// Prefetch unit; blocks start at multiples of it.
         prefetch_block_bytes: u64 = 4 * MIB, [64 * 1024, 256 * MIB];
-        /// How far ahead of a reader's front blocks are kept in flight.
+        /// How far ahead of a reader's front blocks are kept in flight; a
+        /// front never gets more than its even share of prefetch-mem-mb.
         prefetch_window_bytes: u64 = 64 * MIB, [64 * 1024, 16 * 1024 * MIB];
         /// A READ this close to a front continues it (one kernel readahead
         /// window).
@@ -85,6 +86,23 @@ impl crate::CrossCheck for FuseParams {
             return Err(format!(
                 "prefetch-window-bytes {} is below prefetch-block-bytes {}",
                 self.prefetch_window_bytes.get(),
+                self.prefetch_block_bytes.get()
+            ));
+        }
+        // A floor on the configuration, chosen, not a runtime invariant: a
+        // front's share of the budget is clamped up to one block, so below this
+        // even a single file at full fan-out asks for more than the budget
+        // holds. Two such files exceed it anyway and the cache refuses the
+        // excess, which is why this is a floor and not an invariant. It refuses
+        // budgets of 1-63 MiB that used to start.
+        let budget = self.prefetch_mem_mb.get() << 20;
+        let per_front = budget / self.prefetch_max_fronts.get() as u64;
+        if budget > 0 && per_front < self.prefetch_block_bytes.get() {
+            return Err(format!(
+                "prefetch-mem-mb {} leaves {} bytes per front at prefetch-max-fronts {}, below prefetch-block-bytes {}",
+                self.prefetch_mem_mb.get(),
+                per_front,
+                self.prefetch_max_fronts.get(),
                 self.prefetch_block_bytes.get()
             ));
         }

@@ -1,6 +1,8 @@
 //! Compio-thread dispatch loop: receives FsRequests from the bridge and
 //! executes them using the filesystem state.
 
+use std::time::Instant;
+
 use anyhow::{anyhow, Result};
 
 use autumn_fs::ino_lease as lease;
@@ -203,7 +205,8 @@ async fn prefetch_ahead(state: &mut FsState, pool: &ReadPool, ino: u64, offset: 
         return;
     }
     let (generation, size) = (is.meta.generation, is.meta.size);
-    let fetches = pf.detector.borrow_mut().on_read(ino, generation, offset, len, size);
+    let fetches =
+        pf.detector.borrow_mut().on_read(Instant::now(), ino, generation, offset, len, size);
     let mut fetches = fetches.into_iter();
     while let Some(prefetch::Fetch { block, already_read }) = fetches.next() {
         let want = prefetch::block_bytes().min(size - block);
