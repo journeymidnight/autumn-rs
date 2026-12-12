@@ -769,12 +769,10 @@ static EC_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
 static DIRECT_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Stale-position heals, and how many of them paid the probe read. Process-wide
-/// and monotonic: how often a cached position outlived its extent's layout is a
-/// field question (a loader's batch can hit one extent many times over), and the
-/// probe count is what says whether the PS is being told or made to rediscover.
+/// Stale-position heals. Process-wide and monotonic: how often a cached
+/// position outlives its extent's layout is a field question, since a loader's
+/// batch can hit one extent many times over.
 static HEALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static HEAL_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Counts entries into the "the ENs may not be reachable" branch below — the
 /// one that spends the once-per-process warning. A stale position must not go
 /// there, and a log line is the one thing an assertion cannot reach. Counting
@@ -784,13 +782,11 @@ static REACHABILITY_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Heals that did not end in a direct read, so the caller read through the PS.
 static HEALS_GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// What the direct-read path has had to heal (`HEALS` / `HEAL_PROBES`).
+/// What the direct-read path has had to heal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HealStats {
     /// Positions found stale and healed (or attempted).
     pub stale_layout_heals: u64,
-    /// Reads issued only to make the PS refetch — zero once it is told instead.
-    pub heal_probe_reads: u64,
     /// Fallbacks classified as "the ENs may not be reachable".
     pub reachability_fallbacks: u64,
     /// Heals that gave up, leaving the caller to read through the PS.
@@ -802,7 +798,6 @@ pub fn heal_stats() -> HealStats {
     use std::sync::atomic::Ordering::Relaxed;
     HealStats {
         stale_layout_heals: HEALS.load(Relaxed),
-        heal_probe_reads: HEAL_PROBES.load(Relaxed),
         reachability_fallbacks: REACHABILITY_FALLBACKS.load(Relaxed),
         heals_gave_up: HEALS_GAVE_UP.load(Relaxed),
     }
@@ -3827,7 +3822,7 @@ impl ClusterClient {
         key: &[u8],
     ) -> std::result::Result<Option<bytes::Bytes>, AutumnError> {
         let key_v = self.binding.bind_key(key)?;
-        match self.get_direct_bound(&key_v, 0, 0).await? {
+        match self.get_direct_bound(&key_v, 0, 0, None).await? {
             None => Ok(None),
             Some(DirectGet::Value(v)) => Ok(Some(v.freeze().into_bytes())),
             Some(DirectGet::Position(pos)) => {
@@ -3852,7 +3847,7 @@ impl ClusterClient {
         length: u32,
     ) -> std::result::Result<Option<bytes::Bytes>, AutumnError> {
         let key_v = self.binding.bind_key(key)?;
-        match self.get_direct_bound(&key_v, offset, length).await? {
+        match self.get_direct_bound(&key_v, offset, length, None).await? {
             None => Ok(None),
             Some(DirectGet::Value(v)) => Ok(Some(v.freeze().into_bytes())),
             Some(DirectGet::Position(pos)) => {
@@ -3868,14 +3863,18 @@ impl ClusterClient {
     /// to read it. A position that does not decode is logged and the key read
     /// again without `direct`, so a reply this build cannot read costs a round
     /// trip, not the read.
+    /// `refused` names a position this client was given FOR THIS KEY and an
+    /// extent node then refused, so the partition server refreshes that layout
+    /// before it answers — if the key's value does live in that extent.
     async fn get_direct_bound(
         &self,
         key: &[u8],
         offset: u32,
         length: u32,
+        refused: Option<(u64, u64)>,
     ) -> std::result::Result<Option<DirectGet>, AutumnError> {
         let got = self
-            .get_bulk_bound(key, offset, length, true, "get_direct", |client, req, timeout| async move {
+            .get_bulk_bound(key, offset, length, true, refused, "get_direct", |client, req, timeout| async move {
                 // Urgent: the request is small and usually answered with a
                 // position, so it should not queue behind large puts.
                 let call = client.call_into_pooled_on(Lane::Urgent, partition_rpc::MSG_GET, rkyv_encode(&req));
@@ -3905,11 +3904,12 @@ impl ClusterClient {
     /// hands out a stale replicated position until something makes it
     /// refetch. A read through the PS heals itself (`read_bytes_from_extent`
     /// refetches on `EversionStale`); this gives the position path the same
-    /// cure, client-side: 1-byte read through the PS (it refetches as a side
-    /// effect) → ask for the position once more → read again. Any failure
-    /// returns `Ok(None)` and the caller reads through the PS; an extent node
-    /// refusing this client is `Err(PermissionDenied)`, with no fallback. One
-    /// heal per read. `key` is bound.
+    /// cure: ask for the position once more, naming the extent and the
+    /// eversion that was refused (`GetReq::refused_*`, wire 98), so the PS
+    /// refreshes that layout before it answers → read again. Any failure returns
+    /// `Ok(None)` and the caller reads through the PS; an extent node refusing
+    /// this client is `Err(PermissionDenied)`, with no fallback. One heal per
+    /// read. `key` is bound.
     async fn read_position_with_stale_heal(
         &self,
         key: &[u8],
@@ -3930,20 +3930,20 @@ impl ClusterClient {
                     tracing::info!(
                         extent_id = first.extent_id,
                         "direct read hit a pre-EC-conversion cached position; \
-                         healing with a 1-byte read through the PS + one more position"
+                         asking the PS for it again, saying which eversion was refused"
                     );
                 } else {
                     tracing::debug!(
                         extent_id = first.extent_id,
-                        "stale position; healing with a 1-byte read through the PS + one more position"
+                        "stale position; asking the PS again, saying which eversion was refused"
                     );
                 }
-                // Best-effort: the probe heals the PS cache as a side effect.
-                HEAL_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if let Err(e) = self.get_range_pooled_bound(key, offset, 1).await {
-                    tracing::debug!(error = %e, "stale-position heal probe failed");
-                }
-                let healed = match self.get_direct_bound(key, offset, length).await {
+                // Say which position was refused: the PS refreshes that
+                // layout before it answers (wire 98). It used to be told by a
+                // 1-byte read of its own, which made it rediscover the
+                // staleness by repeating the failed read.
+                let refused = Some((first.extent_id, first.eversion));
+                let healed = match self.get_direct_bound(key, offset, length, refused).await {
                     Ok(Some(DirectGet::Position(pos))) => match self.read_from_descriptor(&pos, land).await {
                         DirectReadOutcome::Value(v) => Some(v),
                         DirectReadOutcome::Denied(m) => return Err(AutumnError::PermissionDenied(m)),
@@ -4295,7 +4295,7 @@ impl ClusterClient {
         // D7: bind for the direct request; the fallback binds the user `key`
         // itself, so a key is bound exactly ONCE per wire request.
         let key_v = self.binding.bind_key(key)?;
-        match self.get_direct_bound(&key_v, offset, length).await? {
+        match self.get_direct_bound(&key_v, offset, length, None).await? {
             None => Ok(None),
             Some(DirectGet::Value(v)) => Ok(Some(copy_into(dest, &v))),
             Some(DirectGet::Position(pos)) => {
@@ -4477,7 +4477,7 @@ impl ClusterClient {
             return unsafe { self.get_range_into_raw(key, land.ptr, land.len, land.region) }.await;
         }
         let key_v = self.binding.bind_key(key)?;
-        match self.get_direct_bound(&key_v, 0, 0).await? {
+        match self.get_direct_bound(&key_v, 0, 0, None).await? {
             None => Ok(None),
             Some(DirectGet::Value(v)) => Ok(Some(unsafe { copy_into_raw(land.ptr, land.len, v.as_ref()) })),
             Some(DirectGet::Position(pos)) => unsafe { self.position_into_raw(key, &key_v, &pos, land) }.await,
@@ -4683,7 +4683,7 @@ impl ClusterClient {
         length: u32,
     ) -> std::result::Result<Option<ValueBuf>, AutumnError> {
         // A timed-out call's pool buffer returns to the pool via the read_loop.
-        self.get_bulk_bound(key, offset, length, false, "get_range_pooled", |client, req, timeout| async move {
+        self.get_bulk_bound(key, offset, length, false, None, "get_range_pooled", |client, req, timeout| async move {
             let call = client.call_into_pooled(partition_rpc::MSG_GET, rkyv_encode(&req));
             let z = match timeout {
                 None => call.await,
@@ -4703,6 +4703,7 @@ impl ClusterClient {
         offset: u32,
         length: u32,
         direct: bool,
+        refused: Option<(u64, u64)>,
         what: &str,
         mut call: F,
     ) -> std::result::Result<Option<T>, AutumnError>
@@ -4725,6 +4726,8 @@ impl ClusterClient {
                 length,
                 region_epoch,
                 direct,
+                refused_extent_id: refused.map_or(0, |r| r.0),
+                refused_eversion: refused.map_or(0, |r| r.1),
             };
             let timeout = self.first_attempt_effective_timeout(attempt);
             match self
@@ -4799,7 +4802,7 @@ impl ClusterClient {
         let am = autumn_rpc::runtime_transport_is_ucx()
             && self.negotiated_cluster_wire.get() >= autumn_rpc::WIRE_VERSION_WITH_GET_AM;
         let got = self
-            .get_bulk_bound(&key, 0, 0, false, "get_range_into_raw", |client, req, timeout| async move {
+            .get_bulk_bound(&key, 0, 0, false, None, "get_range_into_raw", |client, req, timeout| async move {
                 if am {
                     // SAFETY: as below.
                     if let Some(r) = unsafe { get_am_attempt(&client, &req, ptr, len, region, timeout) }.await? {

@@ -154,6 +154,7 @@ fn a_thawed_owner_cannot_write_into_a_tail_rolled_after_the_takeover() {
                     length: 0,
                     region_epoch: 0,
                     direct: false,
+                    refused_extent_id: 0, refused_eversion: 0,
                 });
                 reader.call_into_pooled(partition_rpc::MSG_GET, payload).await.map(|r| r.code)
             }

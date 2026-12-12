@@ -1685,6 +1685,7 @@ async fn reader_loop(
             length: 0,
             region_epoch: 0,
             direct: false,
+            refused_extent_id: 0, refused_eversion: 0,
         });
         // Bounded for the same reason as the writer (no forever-hang on a
         // wedged PS → shutdown-join stays responsive).
@@ -4284,6 +4285,7 @@ async fn verify_per_key(
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             // A chaos verify must never hang forever: a wedged PS that
             // accepts the connection but never replies would otherwise

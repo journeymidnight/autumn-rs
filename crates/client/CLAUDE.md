@@ -56,29 +56,25 @@ refuses the direct read in milliseconds and the read silently takes the slow
 path through the PS. The heal classifies that shape
 (`DirectReadOutcome::StaleLayout`: every replica failed, at least one of them
 refusing fast with an eversion-mismatch / payload-not-here text, and none timed
-out), runs a 1-byte read through the PS, asks for the position once more, and
-reads direct again (or takes the value, if the PS answers with it). Any failure
-returns `None` and the caller reads through the PS — the position stays an
-optimization, never a correctness dependency.
+out), then asks for the position again naming the extent and the eversion it
+was refused at (`GetReq::refused_*`, wire 98): the PS honours that where this
+key's value does live in that extent, refreshing the layout it would have
+answered from, so the answer is fresh and a heal is one PS round trip (which
+contains the PS's own manager call) plus the second extent-node read. Any failure returns
+`None` and the caller reads through the PS — the position stays an optimization,
+never a correctness dependency.
 
-What the probe relies on is not one mechanism but several, which is why no
-ablation of a single one reds the test: the PS's pooled read drops its cached
-layout on the first non-OK code and on any error that is not `Unavailable`
-(`stream/src/client.rs`), its copy path drops it again on a fast-failing error,
-and `read_retry_action` has arms for both refusals — a holder that has already
-dropped its `.dat` answers payload-not-here rather than eversion-mismatch,
-since `read_plan` checks the file before the eversion.
-
-**The probe is a SIDE CHANNEL, and nothing on the wire makes the PS honour it.**
-The client wants to say "the eversion you gave me was refused"; it has no field
-for that, so it performs an unrelated read chosen for its side effect. What it
-bets on is that an ordinary read makes the PS touch the extent itself. That
-holds today on every path serving a VP range, and nothing enforces it: any
-change that lets the PS answer a one-byte range without reading the extent (a
-short-circuit for small ranges) kills the heal SILENTLY: every stale position
-then costs a proxy read, correct and slow, with nothing in the log saying so.
-Not forever — that proxy read drops the cached layout itself, so it is one per
-stale (extent, PS), which is also why a dead heal is so hard to see.
+**It used to be a SIDE CHANNEL**, and the shape of what it cost is worth
+keeping. The client wanted to say "the eversion you gave me was refused" and had
+no field for it, so it read ONE BYTE through the PS — not for the byte, but
+because serving it made the PS touch the extent and rediscover the staleness by
+repeating the failed read. That held on every path serving a VP range and
+nothing enforced it: a PS that answered a small range without reading the extent
+would have killed the heal SILENTLY, every stale position costing a proxy read
+— correct, slow, nothing in the log. Not forever, because that proxy read drops
+the cached layout itself, which is also why a dead heal is so hard to see. The
+hint says what the client already knows instead of arranging for the PS to find
+it out.
 
 **A failed heal is indistinguishable from a healed one from outside**, which is
 why the counters exist (`heal_stats`): the caller falls back to a proxy read
@@ -86,7 +82,7 @@ whose bytes are identical, and that read refreshes the cache as its own side
 effect, so afterwards the PS answers the fresh position either way. So
 `heals_gave_up` is the only observable that separates them, and the test turns
 on it — without that assertion the suite passed with the heal removed
-entirely. `stale_layout_heals` / `heal_probe_reads` are the rate and the cost;
+entirely. `stale_layout_heals` is the rate;
 `reachability_fallbacks` counts the "the ENs may not be reachable" branch,
 which a stale position must never enter (it spends a once-per-process warning
 that exists for a real topology fault, and it sent one field diagnosis after
@@ -100,7 +96,10 @@ the code, not measured.
 Test: `crates/manager/tests/direct_read_stale_position.rs` — a 1 MiB value,
 force-EC, the holders' reconcile applying the flip, then a direct read against a
 PS whose cache predates it. Ablations red: the stale arm of the warning removed
-(`reachability_fallbacks` moves), and the probe removed (`heals_gave_up` moves).
+(`reachability_fallbacks` moves), the PS ignoring the refused position
+(`heals_gave_up` moves), and the PS applying it before the key is resolved (the
+scoping assertion moves — a report may reach no layout but the one the key being
+read lives in).
 A node without an identity gets no reconcile verdict, so it never learns the
 flip and never refuses the old position — the test starts its nodes with
 `start_extent_node_registered`, which is what the earlier attempt at this test

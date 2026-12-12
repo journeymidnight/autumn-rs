@@ -218,6 +218,77 @@ where
     }
 }
 
+/// The cached eversion a caller's "the position you gave me was refused at
+/// `refused`" report is worth a manager call for, if any. Pure, and separate
+/// from the map, because the two rules it encodes are worth testing without a
+/// cluster: a layout we do not hold needs no refresh (the lookup behind it
+/// fetches anyway), and one we hold above the refused version has already been
+/// refreshed. The second makes an honest report idempotent only while the
+/// refetch MOVES the eversion, which is the case it exists for; a caller that
+/// repeats a report we have already acted on pays one manager call per request,
+/// and nothing here stops it (`refresh_extent_info_if_at_or_below`).
+fn hint_sample(cached: Option<u64>, refused: u64) -> Option<u64> {
+    cached.filter(|&eversion| eversion <= refused)
+}
+
+#[cfg(test)]
+mod stale_hint_tests {
+    use super::hint_sample;
+
+    #[test]
+    fn a_report_is_acted_on_only_for_a_layout_at_or_below_the_version_refused() {
+        assert_eq!(hint_sample(Some(4), 4), Some(4), "the version we handed out");
+        assert_eq!(hint_sample(Some(3), 4), Some(3), "older still");
+        assert_eq!(hint_sample(Some(5), 4), None, "already refreshed past it");
+        assert_eq!(hint_sample(None, 4), None, "nothing cached to refresh");
+        assert_eq!(hint_sample(None, 0), None, "an unset report names nothing");
+    }
+
+    /// A report the manager cannot answer must leave the layout we hold where
+    /// it is. An eviction would be a client's unverifiable word DELETING what
+    /// we own: `fetch_extent_info` fails on a miss, so every read of this
+    /// extent would then error until the manager came back, where what we
+    /// already held would have served them.
+    #[compio::test]
+    async fn a_report_the_manager_cannot_answer_keeps_the_layout_we_hold() {
+        // One manager, at 127.0.0.1:1, where the connect is refused at once —
+        // so the test does not wait out a connect timeout.
+        let sc = super::manager_retry_tests::test_client(1);
+        sc.extent_info_cache.insert(4242, ex_at(4));
+        assert!(!sc.refresh_extent_info_if_at_or_below(4242, 4).await, "no manager answered, so nothing moved");
+        let kept = sc.extent_info_cache.get(&4242).map(|ex| ex.eversion);
+        assert_eq!(kept, Some(4), "the layout we hold must still be here to serve reads");
+    }
+
+    fn ex_at(eversion: u64) -> super::ExtentInfo {
+        super::ExtentInfo { extent_id: 4242, eversion, ..Default::default() }
+    }
+
+    /// The write-back: only onto the entry we sampled, and never backwards.
+    #[compio::test]
+    async fn a_refreshed_layout_is_written_only_over_the_one_it_was_read_from() {
+        let sc = super::manager_retry_tests::test_client(1);
+        // Evicted while we waited (a roll seals the tail and drops it): the
+        // answer is dropped, and the lookup behind us fetches fresh.
+        assert!(!sc.store_refreshed(4242, 4, ex_at(5)));
+        assert!(sc.extent_info_cache.get(&4242).is_none(), "nothing may be put back");
+        // Refreshed by someone else while we waited: theirs stands.
+        sc.extent_info_cache.insert(4242, ex_at(6));
+        assert!(!sc.store_refreshed(4242, 4, ex_at(5)));
+        assert_eq!(sc.extent_info_cache.get(&4242).map(|ex| ex.eversion), Some(6));
+        // Older than what we hold — a manager still serving a lost term:
+        // refused, this write only moves the entry forward.
+        sc.extent_info_cache.insert(4242, ex_at(5));
+        assert!(!sc.store_refreshed(4242, 5, ex_at(4)));
+        assert_eq!(sc.extent_info_cache.get(&4242).map(|ex| ex.eversion), Some(5));
+        // The same eversion the manager already gave us: written, nothing moved.
+        assert!(sc.store_refreshed(4242, 5, ex_at(5)));
+        // Untouched and newer: written.
+        assert!(sc.store_refreshed(4242, 5, ex_at(6)));
+        assert_eq!(sc.extent_info_cache.get(&4242).map(|ex| ex.eversion), Some(6));
+    }
+}
+
 /// Retry policy for `read_bytes_from_extent`: `None` means give the error to the
 /// caller.
 ///
@@ -3934,6 +4005,13 @@ impl StreamClient {
         if let Some(ex) = self.extent_info_cache.get(&extent_id) {
             return Ok(ex.clone());
         }
+        let ex = self.extent_info_from_manager(extent_id).await?;
+        self.extent_info_cache.insert(extent_id, ex.clone());
+        Ok(ex)
+    }
+
+    /// The manager's answer, cache untouched.
+    async fn extent_info_from_manager(&self, extent_id: u64) -> Result<ExtentInfo> {
         let req = manager_rpc::rkyv_encode(&ExtentInfoReq { extent_id });
         // 5 s — read-only manager call. Hot in the EC stale-cache
         // refetch path; bounded so that path doesn't wedge.
@@ -3943,12 +4021,9 @@ impl StreamClient {
         let resp: ExtentInfoResp =
             manager_rpc::rkyv_decode(&resp_data).map_err(|e| anyhow!("{e}"))?;
         self.check_manager_resp(resp.code, &resp.message, "extent_info")?;
-        let ex = resp
-            .extent
+        resp.extent
             .map(|e| Self::mgr_to_extent_info(&e, resp.payload_location))
-            .ok_or_else(|| anyhow!("extent {} not found", extent_id))?;
-        self.extent_info_cache.insert(extent_id, ex.clone());
-        Ok(ex)
+            .ok_or_else(|| anyhow!("extent {} not found", extent_id))
     }
 
     /// Evict cached ExtentInfo so next read fetches fresh metadata.
@@ -3959,6 +4034,82 @@ impl StreamClient {
 
     pub fn has_cached_extent_info(&self, extent_id: u64) -> bool {
         self.extent_info_cache.contains_key(&extent_id)
+    }
+
+    /// Refresh the cached ExtentInfo from the manager if what we hold is at or
+    /// below `eversion` — a caller telling us the position we gave it was
+    /// refused at that version.
+    ///
+    /// **It refreshes in place; it must never EVICT.** The report cannot be
+    /// verified — only the caller saw the refusal — so an eviction would let
+    /// one unverifiable word DELETE a layout we own, and `fetch_extent_info`
+    /// fails on a miss: with the manager unreachable, every read of this extent
+    /// would then error where the layout we already had would have served them.
+    /// Keeping what we have when the refetch fails degrades to what happens
+    /// without the report at all — the caller reads through us. Refreshing also
+    /// leaves no window where the entry is absent, so concurrent readers of the
+    /// same extent are not sent to the manager with us (`fetch_extent_info` has
+    /// no single-flight).
+    ///
+    /// **In place means IN PLACE** — see `store_refreshed`.
+    ///
+    /// Answers whether THIS call moved the cache past `eversion`.
+    pub async fn refresh_extent_info_if_at_or_below(&self, extent_id: u64, eversion: u64) -> bool {
+        let cached = self.extent_info_cache.get(&extent_id).map(|ex| ex.eversion);
+        let Some(sampled) = hint_sample(cached, eversion) else { return false };
+        let ex = match self.extent_info_from_manager(extent_id).await {
+            Ok(ex) => ex,
+            Err(e) => {
+                tracing::debug!(extent_id, error = %e, "a refused position was reported; the manager did not answer, keeping the layout we have");
+                return false;
+            }
+        };
+        if ex.eversion <= eversion {
+            // Three ways here: the caller is lying (it chooses this number),
+            // something refused a position that was never stale, or the manager
+            // that answered has lost its term and is serving an older view than
+            // the extent node that did the refusing. Debug level: it is here to
+            // be found when one of those is suspected, not to be seen in a
+            // production log.
+            tracing::debug!(extent_id, refused_eversion = eversion, eversion = ex.eversion, "a reported refusal the manager does not confirm");
+        }
+        // `moved` is read before `ex` goes into the cache, which is also why
+        // `store_refreshed` does not take the refused version: it answers only
+        // whether it wrote, so there are no two same-typed versions to swap.
+        let moved = ex.eversion > eversion;
+        self.store_refreshed(extent_id, sampled, ex) && moved
+    }
+
+    /// Write a refreshed layout back only where it belongs. Two conditions, and
+    /// each closes a way of putting a STALER view in than the one we hold:
+    ///
+    /// - the entry must still carry `sampled`, the eversion read before the
+    ///   manager call. A roll evicts the tail it sealed
+    ///   (`alloc_new_extent_once`) precisely so no cached OPEN view of a sealed
+    ///   extent survives, and an
+    ///   answer predating that seal would put one back; another reader may also
+    ///   have refreshed it already.
+    /// - the answer must not be older than what we hold. `MSG_EXTENT_INFO` is
+    ///   the unconfirmed form, which a manager that has lost leadership keeps
+    ///   serving from memory for `--routable-stale-ttl-secs`, and `manager_call`
+    ///   rotates onto one on any error. This write only ever moves the entry
+    ///   forward (the cache as a whole does not: a miss inserts whatever a
+    ///   manager returns).
+    ///
+    /// A dropped answer leaves the read to find out the ordinary way: on the
+    /// first condition whoever moved the entry holds the newer layout, or it is
+    /// gone and the lookup behind us fetches; on the second the position goes
+    /// out at the eversion that was already refused, is refused again, and the
+    /// caller reads through us — the same outcome as a manager that did not
+    /// answer. Either way the manager call is already spent. Answers whether it
+    /// wrote.
+    fn store_refreshed(&self, extent_id: u64, sampled: u64, ex: ExtentInfo) -> bool {
+        let Some(mut cur) = self.extent_info_cache.get_mut(&extent_id) else { return false };
+        if cur.eversion != sampled || ex.eversion < sampled {
+            return false;
+        }
+        *cur = ex;
+        true
     }
 
     /// Forget the cached ADDRESS of a node we could not reach.

@@ -369,6 +369,7 @@ fn fence_flush_invariant() {
                         length: 0,
                         region_epoch: 0,
                         direct: false,
+                        refused_extent_id: 0, refused_eversion: 0,
                     }),
                 )
                 .await;

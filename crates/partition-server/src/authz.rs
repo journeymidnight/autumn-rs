@@ -631,6 +631,7 @@ mod tests {
             length: 0,
             region_epoch: 0,
             direct: false,
+            refused_extent_id: 0, refused_eversion: 0,
         });
         assert!(authz_check(MSG_GET, &g, Some(&p), &inner, now).is_none());
         // GET outside the grant denied
@@ -641,6 +642,7 @@ mod tests {
             length: 0,
             region_epoch: 0,
             direct: false,
+            refused_extent_id: 0, refused_eversion: 0,
         });
         assert!(authz_check(MSG_GET, &g2, Some(&p), &inner, now).is_some());
         // PUT outside the grant denied (value not copied into the assertion path)
@@ -936,6 +938,7 @@ mod tests {
             length: 0,
             region_epoch: 0,
             direct: false,
+            refused_extent_id: 0, refused_eversion: 0,
         })
         .to_vec();
         assert!(check_layer_a(MSG_GET, &get, &inner).is_none());

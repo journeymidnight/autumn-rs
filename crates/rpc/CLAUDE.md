@@ -792,10 +792,10 @@ overflows the frame.
 
 ## Wire version, and the two checks over it
 
-`WIRE_VERSION` (currently **97**: directory lease modes) is the schema this binary speaks.
-`MIN_CLIENT_WIRE_VERSION` (**97**: that change was made in place on lease messages no released
-client speaks, so every client is rebuilt; `client_surface_freeze.rs` re-recorded those three forms)
-is the oldest CLIENT it serves. Both are maintained
+`WIRE_VERSION` (currently **98**: a refused position reported on the next read) is the schema this
+binary speaks. `MIN_CLIENT_WIRE_VERSION` (**98**: the fields were added in place to `GetReq`, a form
+every client sends, so there is no client it could have left behind;
+`client_surface_freeze.rs` re-recorded it) is the oldest CLIENT it serves. Both are maintained
 **BY HAND**. There is no schema fingerprint — hashing the sources byte for byte cost
 more than it caught (a translated comment once split a rolling cluster, and each false
 alarm taught the reflex of refreshing the recorded value without looking).
@@ -820,7 +820,7 @@ is routine rather than exotic — a client built from newer sources often runs
 ahead of a cluster nobody has upgraded yet. The refusal says which way round it is,
 because the fix differs (deploy the cluster vs rebuild the client).
 
-**The window is `[97, 97]`.** It was open from 43 to 78, widened by raising
+**The window is `[98, 98]`.** It was open from 43 to 78, widened by raising
 the CEILING; wire 79 replaced the read messages every older client sends
 (`GET_BULK`, `GET_REDIRECT`, `GET_REDIRECT_MANY`, `BATCH_GET_BULK`, the extent
 node's `READ_BYTES_BULK`) with `MSG_GET`, `MSG_BATCH_GET` and `MSG_READ`, and
@@ -829,7 +829,8 @@ wire 81 deleted the inline write forms (rkyv `PUT`, `BATCH_PUT`,
 small values, wire 82 made the put ctrl rkyv, wire 83 added block crcs to the
 read, wire 87 added `evict_rank` to the puts in place, and wire 96 replaced
 every write's `inode_hint` with `lease_name`, and wire 97 added the directory
-lease fields to the lease messages; the floor rose with each and every
+lease fields to the lease messages, and wire 98 added the refused-position
+fields to `GetReq`; the floor rose with each and every
 embedded client was rebuilt with the cluster. Wire 88 (internal
 only) raised the ceiling.
 
@@ -1101,7 +1102,7 @@ an unknown opcode.
 Manager opcodes 0x46-0x49 (the inode leases) and 0x53 (the inode-number grant),
 and manager code 6 (`CODE_REVOKE_PENDING`), are retired the same way and stay
 reserved: the partition servers issue leases (`lease_rpc`) and the fs tree keeps
-its own inode counter. No released client inside the window [97, 97] sends
+its own inode counter. No released client inside the window [98, 98] sends
 them (0.4.x is below it; the unreleased build of the switch commit still asked
 for inode numbers; refused now, it cannot hand out numbers the tree's counter
 also hands out), so WIRE_VERSION was not bumped.
@@ -1201,6 +1202,81 @@ the bytes of the bulk forms they replace (`client_surface_freeze.rs` records
 `CompareWriteReq` and `BatchPutReq` with the bytes of `CompareWriteBulkReq` and
 `BatchPutBulkReq`), so only names changed on them; the floor rose because a
 wire-80 client sends the deleted forms for small values.
+
+## A refused position reported on the next read (wire 98)
+
+`GetReq.refused_extent_id` / `refused_eversion`: the position this caller was
+given FOR THIS KEY and was then refused at, zero on every read but a re-request
+after such a refusal. The PS honours it only where the key's own value turns out
+to live in that extent, at the moment it would build the position from its
+cached layout — so it refreshes the layout the caller was refused at, in place,
+before it answers (partition-server CLAUDE.md, "Values or positions";
+client CLAUDE.md, "Direct-read stale-position heal").
+
+It replaced a SIDE CHANNEL. The client used to heal by reading one byte through
+the PS — not for the byte, but because serving it made the PS touch the extent
+and so rediscover the staleness by repeating the failed read. Nothing on the
+wire made the PS honour that, so a PS that short-circuited small ranges would
+have killed the heal silently.
+
+**Two properties bound it, and a review found the claim false without each.**
+
+*Scoped to the key.* A report reaches one cached layout: the one this read is
+about to answer from. It costs the manager call that refreshes it, which the
+read itself would not have made (the entry is cached — that is the condition for
+acting on a report at all). An earlier draft took a `Vec<StaleExtent>` and applied it
+before the keys were resolved: that cache is the PARTITION's P-log
+`StreamClient` and holds the log, row and meta layouts, so any client authorized
+for any key in the partition could evict any of them and leave the refetches to
+be paid by other readers. That is a forget opcode with a decorative key, which
+is exactly what this shape was chosen over. Pinned by
+`direct_read_stale_position.rs`, which goes red under a pre-pass.
+
+*Refreshed in place, never evicted* (`refresh_extent_info_if_at_or_below`,
+stream CLAUDE.md). The report cannot be verified — only the caller saw the
+refusal — and `fetch_extent_info` fails on a miss, so an eviction let one
+unverifiable word turn a manager outage into a read outage for that extent,
+where the layout the PS already had would have served it. A refetch that fails
+keeps what we hold, which is what happens without the report at all.
+
+What is left is one manager call per reporting request, which a caller can
+repeat: the `<=` makes an honest repeat free (after a refetch that moved the
+eversion the report stops applying) but does not bound a dishonest one, since
+the caller legitimately learns the eversion from the position it was given.
+That is the accepted cost, and it is the same order as the PS round trip the
+1-byte read used to make.
+
+**Cost.** `GetReq` 48 → 64 bytes, reporting or not; `BatchGetReq` unchanged — a
+batch carries nothing, because a refused item is re-asked with its own `MSG_GET`
+(`read_position_with_stale_heal`). The heal itself loses a whole PS round trip
+(the 1-byte read) and the refused EN read the PS made inside it.
+
+4K TCP p8 d8 on one disk, cluster cpuset-isolated, five legs in run order:
+
+| # | shape | write ops/s | write p95 | read ops/s |
+|---|---|---|---|---|
+| 1 | the `Vec` draft | 66.1K | **6.6 ms** | 284.2K |
+| 2 | HEAD | 73.7K | 1.5 ms | 238.3K |
+| 3 | HEAD | 75.0K | 1.3 ms | 250.5K |
+| 4 | the `Vec` draft | 73.2K | 1.4 ms | 253.6K |
+| 5 | this shape | 76.6K | 1.7 ms | 251.0K |
+
+1-4 are the interleaved B-A-A-B pair; 5 was run after them, so n = 1 for the
+shape that shipped. Leg 1 is DISCARDED, on its write p95 rather than on its
+throughput: 6.6 ms against 1.3-1.7 ms everywhere else, on a path this change
+does not touch at all. Its read being the highest of the five is what writing
+10% fewer bytes before the read phase does, which was not measured here.
+
+Of the rest, the two same-code HEAD legs differ by 1.9% on write and 5.1% on
+read, and every other cell sits inside that: leg 5's write is 2.1% above the
+faster HEAD leg and its read 0.2% above. So no effect is resolvable either way —
+leg 4 came out 0.6% BELOW the slower HEAD leg on write, which is the same
+statement. **The 4K bench holds inline values, so it never reaches the position
+path**: it measures the 16 encode bytes and says nothing about the heal, which
+has no bench.
+
+In place on the client surface: the floor rose to 98 and
+`client_surface_freeze.rs` re-recorded `GetReq`.
 
 ## Directory leases (wire 97)
 

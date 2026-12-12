@@ -551,6 +551,7 @@ pub async fn try_ps_get(
                 length: 0,
                 region_epoch: 0, // test helper: skip epoch check,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             }),
         )
         .await?;

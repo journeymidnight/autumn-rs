@@ -112,7 +112,7 @@ pub fn shard_for_extent(extent_id: u64, shard_count: u32) -> u32 {
 /// Bump it on every wire change. There is no separate "oldest cluster peer"
 /// constant: peers compare for EQUALITY, so a floor pinned to this value would
 /// say nothing.
-pub const WIRE_VERSION: u32 = 97;
+pub const WIRE_VERSION: u32 = 98;
 
 /// The oldest CLIENT this binary serves — the floor of the client window
 /// `[MIN_CLIENT_WIRE_VERSION, WIRE_VERSION]`.
@@ -126,7 +126,9 @@ pub const WIRE_VERSION: u32 = 97;
 /// client sends; wire 96 replaced every write's `inode_hint` with
 /// `lease_name` (leases are issued by partition servers); wire 97 added the
 /// directory lease modes and fields to the lease messages in place (no
-/// released client speaks them).
+/// released client speaks them); wire 98 added the refused-position fields to
+/// `GetReq`, which a direct-reading client sends to tell the partition server
+/// that the position it was given for this key was refused.
 /// Every embedded client (Python wheels, fuse, s3 gateway) is rebuilt
 /// with the cluster. Never lower it below
 /// `FIRST_WIRE_VERSION_WITH_PEER_EQUALITY`.
@@ -142,7 +144,7 @@ pub const WIRE_VERSION: u32 = 97;
 /// can be made), so the field name outlives the constant it carries; the
 /// mismatch is deliberate and noted at both ends.
 ///
-pub const MIN_CLIENT_WIRE_VERSION: u32 = 97;
+pub const MIN_CLIENT_WIRE_VERSION: u32 = 98;
 
 /// An inverted window would refuse every client while every server came up
 /// happy — `cluster_peer_compat_check` never looks at the floor, so nothing
@@ -439,9 +441,10 @@ mod wire_version_tests {
         assert!(client_compat_check(3, 2).is_err());
     }
 
-    /// The window is `[97, 97]`. Wire 97 added the directory lease modes and
-    /// fields to the lease messages in place (they were never released), so
-    /// the floor rose with it. Before 96 it was `[87, 95]`: wire 87 added `evict_rank` to `PutReq` and
+    /// The window is `[98, 98]`. Wire 98 added the refused-position fields to
+    /// `GetReq` in place, a form every client sends, and wire 97 added the
+    /// directory lease modes and fields to the lease messages in place (they
+    /// were never released), so the floor rose with each. Before 96 it was `[87, 95]`: wire 87 added `evict_rank` to `PutReq` and
     /// `BatchPutOp` in place, which every client sends (a deliberate choice:
     /// a stop-world upgrade with every embedded client rebuilt rather than a
     /// second form of each write); wire 88 dropped a retired count from
@@ -462,8 +465,8 @@ mod wire_version_tests {
     /// a change that breaks the client-facing surface.
     #[test]
     fn the_client_window_and_its_floor_are_where_they_belong() {
-        assert_eq!(MIN_CLIENT_WIRE_VERSION, 97, "read this test's comment");
-        assert_eq!(WIRE_VERSION, 97, "read this test's comment");
+        assert_eq!(MIN_CLIENT_WIRE_VERSION, 98, "read this test's comment");
+        assert_eq!(WIRE_VERSION, 98, "read this test's comment");
     }
 
     /// The check that actually decides whether a stale SERVER joins is the one

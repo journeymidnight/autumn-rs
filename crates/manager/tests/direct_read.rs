@@ -25,7 +25,7 @@ fn val(len: usize, seed: u8) -> Vec<u8> {
 
 /// One raw `MSG_GET`: code, ctrl after the code, value.
 async fn raw_get(ps_rpc: &RpcClient, key: &[u8], offset: u32, length: u32, direct: bool) -> (u8, Bytes, Vec<u8>) {
-    let req = GetReq { part_id: PART, key: key.to_vec(), offset, length, region_epoch: 0, direct };
+    let req = GetReq { part_id: PART, key: key.to_vec(), offset, length, region_epoch: 0, direct, refused_extent_id: 0, refused_eversion: 0 };
     let z = ps_rpc.call_into_pooled(ps::MSG_GET, ps::rkyv_encode(&req)).await.unwrap();
     (z.code, z.ctrl, z.buf.as_ref().to_vec())
 }

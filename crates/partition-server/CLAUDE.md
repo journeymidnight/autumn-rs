@@ -1426,13 +1426,29 @@ exact `MSG_READ` and reads through the PS on ANY failure. Invariants:
   one frame; the client reads each declined item with its own `MSG_GET`,
   concurrently. Declining is per ITEM: failing a whole batch on one decline was
   measured 3.5x slower than not attempting direct reads.
+- A caller refused the position it was given re-asks with `GetReq::refused_*`
+  (wire 98), and `get_value_inner` refreshes that cached layout from the
+  manager right where it would otherwise build the position from it, so this
+  same request answers fresh. `extent_info_cache` is pull-invalidated
+  — the manager's EC layout flip notifies nobody — so otherwise the PS learns
+  only by making the same failed read itself. Two properties bound it, and a
+  review found the claim false without each: it is honoured ONLY where this
+  key's own value lives in the named extent, so a report reaches no layout but
+  the one this read is about to use (test: `direct_read_stale_position.rs`, red
+  under a pre-pass over the request); and it REFRESHES in place rather than
+  evicting, so a manager that cannot answer leaves the layout we had serving
+  instead of failing every read of that extent. What it still costs is one
+  manager call per reporting request, which a caller can repeat. A batch
+  carries no such field — a refused item is re-asked with its own `MSG_GET`.
 - Short reads under CODE_OK are FAILURES in `read_extent_value_direct` (an
   exact `MSG_READ` never answers one).
 - Inline values / small VPs / sub-64 KiB ranges / an offset past the value's
   end: the value; a memory-tier value: the value from `MSG_GET`, declined in a
   batch if 64 KiB or more. Without `direct`: always the value.
 - Served on the ps-conn task (`serve_get_local`) like every read.
-Test: `crates/manager/tests/direct_read.rs`.
+Tests: `crates/manager/tests/direct_read.rs`;
+`crates/manager/tests/direct_read_stale_position.rs` for the hint (a position
+cached before an EC conversion, healed by the next read).
 
 ### Bulk read without application copies (`MSG_GET`)
 

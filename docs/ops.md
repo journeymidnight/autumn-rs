@@ -6112,7 +6112,7 @@ autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F [--parallel
 autumn-convert checkpoint --manager MGR:9001 --cluster-secret-file F   # → 0 converted
 # 3. Start the 0.5.0 PS; rebalance (below); restore the policy.
 # 4. Every client on 0.5.0 (fuse, S3 gateway, autumnfs, the Python wheel,
-#    autumn-client): a 0.4.x one is refused at connect (client wire floor 97).
+#    autumn-client): a 0.4.x one is refused at connect (client wire floor 98).
 ```
 
 Per partition it takes the owner lock, fences and seals the meta tail, appends

@@ -247,7 +247,7 @@ async fn acquire_one(part: &Rc<RefCell<PartitionData>>, client: ClientKey, item:
     }
     // Read after the grant: a change committed after it reaches this holder
     // as an event, one before it is in the value.
-    let read = KeyRead { key: item.name.clone(), offset: 0, length: 0, region_epoch: 0, direct: false, resolve_large: true };
+    let read = KeyRead { key: item.name.clone(), offset: 0, length: 0, region_epoch: 0, direct: false, resolve_large: true, refused: None };
     match get_value(read, part).await {
         Ok(GetOutcome::Value(v)) => AcquireResult { value: Some(v.to_vec()), ..granted },
         Ok(GetOutcome::NotFound) => {
@@ -277,7 +277,7 @@ async fn read_pending(part: &Rc<RefCell<PartitionData>>, name: &[u8], suffix: &[
     // A range answers keys only.
     let mut found = Vec::with_capacity(resp.entries.len());
     for e in resp.entries {
-        let read = KeyRead { key: e.key.clone(), offset: 0, length: 0, region_epoch: 0, direct: false, resolve_large: true };
+        let read = KeyRead { key: e.key.clone(), offset: 0, length: 0, region_epoch: 0, direct: false, resolve_large: true, refused: None };
         match get_value(read, part).await.map_err(|(_, m)| format!("read pending key: {m}"))? {
             GetOutcome::Value(v) => found.push((e.key, v.to_vec())),
             // Deleted since the range read it.

@@ -79,6 +79,7 @@ async fn read(ps_addr: SocketAddr, key: &[u8]) -> Option<Vec<u8>> {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             if let Ok(got) = ps.call_into_pooled(partition_rpc::MSG_GET, req).await {
                 match got.code {
@@ -103,6 +104,7 @@ async fn get_once(ps_addr: SocketAddr, key: &[u8]) -> Result<Option<Vec<u8>>, St
         length: 0,
         region_epoch: 0,
         direct: false,
+        refused_extent_id: 0, refused_eversion: 0,
     });
     let got = ps
         .call_into_pooled(partition_rpc::MSG_GET, req)

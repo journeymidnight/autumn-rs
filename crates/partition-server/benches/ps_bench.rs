@@ -274,6 +274,8 @@ fn run_scenario(
                                     length: 0,
                                     region_epoch: 0,
                                     direct: false,
+                                    refused_extent_id: 0,
+                                    refused_eversion: 0,
                                 };
                                 (MSG_GET, rkyv_encode(&req), Bytes::new())
                             }
@@ -487,6 +489,8 @@ fn run_read_scenario(
                             length: 0,
                             region_epoch: 0,
                             direct: false,
+                            refused_extent_id: 0,
+                            refused_eversion: 0,
                         };
                         let payload = rkyv_encode(&req);
                         let ps_clone = ps.clone();

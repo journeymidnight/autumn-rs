@@ -14964,6 +14964,7 @@ mod authz_enforcement_tests {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             let f = round_trip(&mut wr, &mut rd, &mut dec, 2, MSG_GET, g).await;
             assert!(!f.is_error(), "authorized GET should pass");
@@ -14976,6 +14977,7 @@ mod authz_enforcement_tests {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             let f = round_trip(&mut wr, &mut rd, &mut dec, 3, MSG_GET, g2).await;
             assert!(f.is_error(), "out-of-grant GET must be denied");
@@ -15018,6 +15020,7 @@ mod authz_enforcement_tests {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             let f = round_trip(&mut wr, &mut rd, &mut dec, 6, MSG_GET, g3).await;
             assert!(f.is_error(), "a key in another namespace must be denied");
@@ -15071,6 +15074,7 @@ mod authz_enforcement_tests {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             });
             let f = round_trip(&mut wr, &mut rd, &mut dec, 1, MSG_GET, g).await;
             assert!(f.is_error(), "anonymous protected GET must be denied");

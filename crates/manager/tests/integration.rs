@@ -115,6 +115,7 @@ async fn ps_get(ps: &RpcClient, part_id: u64, key: &[u8]) -> GetResult {
                 length: 0,
                 region_epoch: 0,
                 direct: false,
+                refused_extent_id: 0, refused_eversion: 0,
             }),
         )
         .await

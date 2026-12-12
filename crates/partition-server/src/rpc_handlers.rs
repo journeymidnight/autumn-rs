@@ -207,6 +207,14 @@ pub(crate) async fn dispatch_partition_rpc(
     }
 }
 
+/// A position this caller was given for the key it is asking about, and was
+/// then refused by the extent nodes it named (`GetReq::refused_*`).
+#[derive(Clone, Copy)]
+pub(crate) struct RefusedPosition {
+    pub(crate) extent_id: u64,
+    pub(crate) eversion: u64,
+}
+
 /// One key's read: a `GetReq`, a `BatchGetReq` item or a `GetAmReq`.
 pub(crate) struct KeyRead {
     pub(crate) key: Vec<u8>,
@@ -219,6 +227,9 @@ pub(crate) struct KeyRead {
     /// A `direct` range of `BULK_MIN_BYTES` or more with no position is read
     /// here; when false it is `Declined` (a batch leaves it to the client).
     pub(crate) resolve_large: bool,
+    /// What the caller was refused, if it is re-asking. Honoured only if this
+    /// key's value turns out to live in that extent (`get_value_inner`).
+    pub(crate) refused: Option<RefusedPosition>,
 }
 
 /// Outcome of the shared GET resolve core. `Value` is a `RegBytes` that, for a
@@ -298,6 +309,9 @@ pub(crate) async fn handle_batch_get(
             region_epoch: req.region_epoch,
             direct: req.direct,
             resolve_large: !req.direct,
+            // A batch item does not carry one: a refused position is re-asked
+            // with its own `MSG_GET` (`read_position_with_stale_heal`).
+            refused: None,
         };
         let (status, value) = match get_value(read, part).await {
             // A held value has no position; its caller reads it on its own.
@@ -517,6 +531,10 @@ pub(crate) async fn handle_get(
                 region_epoch: req.region_epoch,
                 direct: req.direct,
                 resolve_large: true,
+                refused: (req.refused_extent_id != 0).then_some(RefusedPosition {
+                    extent_id: req.refused_extent_id,
+                    eversion: req.refused_eversion,
+                }),
             };
             get_value(read, part).await
         }
@@ -565,6 +583,7 @@ pub(crate) async fn handle_get_am(
         region_epoch: req.region_epoch,
         direct: false,
         resolve_large: true,
+        refused: None,
     };
     match get_value(read, part).await {
         Ok(GetOutcome::Value(v)) if v.len() as u64 > req.max_len => reply(CODE_VALUE_TOO_LARGE, String::new(), v.len()),
@@ -713,7 +732,7 @@ async fn compare(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result
         Some(expected) => {
             let current = get_value(KeyRead {
                 key: req.key.clone(), offset: 0, length: MAX_COMPARE_PUT_BYTES as u32 + 1,
-                region_epoch: req.region_epoch, direct: false, resolve_large: true,
+                region_epoch: req.region_epoch, direct: false, resolve_large: true, refused: None,
             }, part).await?;
             match current {
                 GetOutcome::NotFound => false,
@@ -955,6 +974,22 @@ async fn get_value_inner(
             ec_data_shards,
             ec_sealed_length,
         };
+        // This key's value lives in the extent whose position the caller was
+        // refused, so the layout we would answer from is the one it was refused
+        // at: refresh it from the manager before we answer. Scoped to the
+        // extent the KEY resolves to, so a report reaches no layout but the one
+        // this read is about to use; what it costs is one manager call per
+        // reporting request, and `refresh_extent_info_if_at_or_below` keeps
+        // what we have if the manager does not answer (it must never evict).
+        if let Some(r) = req.refused.filter(|r| r.extent_id == extent_id) {
+            if sc.refresh_extent_info_if_at_or_below(extent_id, r.eversion).await {
+                tracing::debug!(
+                    extent_id,
+                    refused_eversion = r.eversion,
+                    "a caller was refused the position we gave it; refreshed this extent's layout"
+                );
+            }
+        }
         match sc.extent_read_descriptor(extent_id).await {
             Ok(ReadDescriptor::Direct { eversion, replica_addrs }) => {
                 record_read(source, false, 0);

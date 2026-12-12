@@ -27,7 +27,25 @@ fn val(len: usize, seed: u8) -> Vec<u8> {
 
 /// The PS's answer to a direct `MSG_GET` of the whole value: its position.
 async fn position(ps_rpc: &RpcClient, key: &[u8]) -> ValuePosition {
-    let req = GetReq { part_id: PART, key: key.to_vec(), offset: 0, length: 0, region_epoch: 0, direct: true };
+    let req =
+        GetReq { part_id: PART, key: key.to_vec(), offset: 0, length: 0, region_epoch: 0, direct: true, refused_extent_id: 0, refused_eversion: 0 };
+    let z = ps_rpc.call_into_pooled(ps::MSG_GET, ps::rkyv_encode(&req)).await.unwrap();
+    assert_eq!(z.code, ps::CODE_POSITION, "a large value read directly is answered with its position");
+    ps::rkyv_decode(&z.ctrl).unwrap()
+}
+
+/// Read `key` reporting a refused position on `refused_extent_id`, whatever the
+/// answer: used to report an extent the key being read does not live in.
+async fn report_on_key(ps_rpc: &RpcClient, key: &[u8], refused_extent_id: u64, refused_eversion: u64) {
+    let req =
+        GetReq { part_id: PART, key: key.to_vec(), offset: 0, length: 0, region_epoch: 0, direct: true, refused_extent_id, refused_eversion };
+    ps_rpc.call_into_pooled(ps::MSG_GET, ps::rkyv_encode(&req)).await.unwrap();
+}
+
+/// A position read while reporting a refused one.
+async fn position_reporting(ps_rpc: &RpcClient, key: &[u8], refused_extent_id: u64, refused_eversion: u64) -> ValuePosition {
+    let req =
+        GetReq { part_id: PART, key: key.to_vec(), offset: 0, length: 0, region_epoch: 0, direct: true, refused_extent_id, refused_eversion };
     let z = ps_rpc.call_into_pooled(ps::MSG_GET, ps::rkyv_encode(&req)).await.unwrap();
     assert_eq!(z.code, ps::CODE_POSITION, "a large value read directly is answered with its position");
     ps::rkyv_decode(&z.ctrl).unwrap()
@@ -161,6 +179,31 @@ fn a_position_cached_before_an_ec_conversion_is_refreshed_by_the_next_read() {
         assert!(refused, "the extent nodes never refused the pre-conversion position");
         let still = position(&ps_rpc, b"t/big").await;
         assert_eq!((still.ec_data_shards, still.eversion), (0, sealed.eversion), "nothing but the read below may refresh it");
+        // A report is honoured only for the extent the key being read lives in,
+        // which is the whole bound on what one can cost. So reporting THIS
+        // extent while reading a key whose value is not in it must do nothing:
+        // `t/after` is a small inline value, which never reaches the position
+        // path at all. Applied before the key was resolved — the shape this
+        // replaced — the report would land and the position below would come
+        // back fresh.
+        report_on_key(&ps_rpc, b"t/after", extent, u64::MAX).await;
+        let unscoped = position(&ps_rpc, b"t/big").await;
+        assert_eq!(
+            (unscoped.ec_data_shards, unscoped.eversion),
+            (0, sealed.eversion),
+            "a report sent while reading another key refreshed this extent's layout"
+        );
+        // The other half of the same property, and the one that pins the
+        // equality check itself: reading THIS key while naming another extent
+        // must refresh nothing either. Without the check the PS would refresh
+        // whatever extent the key resolves to whenever any report is set, and
+        // this position would come back fresh.
+        let misnamed = position_reporting(&ps_rpc, b"t/big", extent + 4096, u64::MAX).await;
+        assert_eq!(
+            (misnamed.ec_data_shards, misnamed.eversion),
+            (0, sealed.eversion),
+            "a report naming another extent refreshed this key's layout"
+        );
 
         // One direct read: the right bytes, and the PS answers the EC position after it.
         let before_stats = autumn_client::heal_stats();
@@ -182,18 +225,14 @@ fn a_position_cached_before_an_ec_conversion_is_refreshed_by_the_next_read() {
             s.reachability_fallbacks, before_stats.reachability_fallbacks,
             "a stale position must not be reported as unreachable extent nodes"
         );
-        // The discriminating assertion: the bytes are the same whether the heal
-        // worked or the caller fell back to the PS, and the proxy read refreshes
-        // the cache itself — so without this the test passes with the heal
-        // removed entirely.
-        assert_eq!(
-            s.heal_probe_reads - before_stats.heal_probe_reads,
-            1,
-            "the heal pays one probe read, which is what telling the PS instead would save"
-        );
+        // The discriminating assertion, and now the one that pins the hint:
+        // nothing else can refresh the PS on this path any more, so a hint the
+        // PS ignored leaves the re-request answering the same stale position.
+        // The bytes alone prove nothing — the caller's fallback through the PS
+        // returns the same ones and refreshes the cache itself.
         assert_eq!(
             s.heals_gave_up, before_stats.heals_gave_up,
-            "the stale position must be healed, not left to the caller's read through the PS"
+            "the stale position must be healed and read from an extent node"
         );
 
         ps_stop.shutdown();

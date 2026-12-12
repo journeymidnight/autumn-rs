@@ -596,6 +596,18 @@ pub struct GetReq {
     /// The caller can read an extent node itself: a large ValuePointer range
     /// may be answered with its position (`CODE_POSITION`).
     pub direct: bool,
+    /// A position for THIS key that the caller was given and an extent node
+    /// then refused: the extent that position named, and the eversion it
+    /// carried. Zero on every read but a re-request after such a refusal.
+    ///
+    /// The partition server's `extent_info_cache` is pull-invalidated — the
+    /// manager's EC layout flip notifies nobody — so this is how it finds out
+    /// without having to make the same failed read itself. It is honoured only
+    /// where this key's own value turns out to live in `refused_extent_id`, and
+    /// then it refreshes that one layout in place; it costs one manager call,
+    /// which a caller can repeat.
+    pub refused_extent_id: u64,
+    pub refused_eversion: u64,
 }
 
 #[derive(Archive, Serialize, Deserialize, Clone, Debug)]
