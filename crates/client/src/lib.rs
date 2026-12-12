@@ -769,6 +769,45 @@ static EC_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
 static DIRECT_FALLBACK_WARNED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Stale-position heals, and how many of them paid the probe read. Process-wide
+/// and monotonic: how often a cached position outlived its extent's layout is a
+/// field question (a loader's batch can hit one extent many times over), and the
+/// probe count is what says whether the PS is being told or made to rediscover.
+static HEALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HEAL_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Counts entries into the "the ENs may not be reachable" branch below — the
+/// one that spends the once-per-process warning. A stale position must not go
+/// there, and a log line is the one thing an assertion cannot reach. Counting
+/// the branch rather than the line also catches the second such fallback, when
+/// the warning itself has already been spent.
+static REACHABILITY_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Heals that did not end in a direct read, so the caller read through the PS.
+static HEALS_GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What the direct-read path has had to heal (`HEALS` / `HEAL_PROBES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HealStats {
+    /// Positions found stale and healed (or attempted).
+    pub stale_layout_heals: u64,
+    /// Reads issued only to make the PS refetch — zero once it is told instead.
+    pub heal_probe_reads: u64,
+    /// Fallbacks classified as "the ENs may not be reachable".
+    pub reachability_fallbacks: u64,
+    /// Heals that gave up, leaving the caller to read through the PS.
+    pub heals_gave_up: u64,
+}
+
+/// A snapshot of the heal counters.
+pub fn heal_stats() -> HealStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    HealStats {
+        stale_layout_heals: HEALS.load(Relaxed),
+        heal_probe_reads: HEAL_PROBES.load(Relaxed),
+        reachability_fallbacks: REACHABILITY_FALLBACKS.load(Relaxed),
+        heals_gave_up: HEALS_GAVE_UP.load(Relaxed),
+    }
+}
+
 /// A value read from extent nodes: its bytes, or its length when it landed
 /// in the caller's memory (`LandAt`).
 enum DirectValue {
@@ -3884,6 +3923,7 @@ impl ClusterClient {
             DirectReadOutcome::Failed => None,
             DirectReadOutcome::Denied(m) => return Err(AutumnError::PermissionDenied(m)),
             DirectReadOutcome::StaleLayout => {
+                HEALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static HEAL_ANNOUNCED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
                 if !HEAL_ANNOUNCED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -3899,10 +3939,11 @@ impl ClusterClient {
                     );
                 }
                 // Best-effort: the probe heals the PS cache as a side effect.
+                HEAL_PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if let Err(e) = self.get_range_pooled_bound(key, offset, 1).await {
                     tracing::debug!(error = %e, "stale-position heal probe failed");
                 }
-                match self.get_direct_bound(key, offset, length).await {
+                let healed = match self.get_direct_bound(key, offset, length).await {
                     Ok(Some(DirectGet::Position(pos))) => match self.read_from_descriptor(&pos, land).await {
                         DirectReadOutcome::Value(v) => Some(v),
                         DirectReadOutcome::Denied(m) => return Err(AutumnError::PermissionDenied(m)),
@@ -3911,7 +3952,14 @@ impl ClusterClient {
                     // The PS answered with the value itself this time.
                     Ok(Some(DirectGet::Value(v))) => Some(DirectValue::Bytes(v.freeze().into_bytes())),
                     _ => None,
+                };
+                // The caller reads through the PS instead. Same bytes, and
+                // that read refreshes the cache itself, so this count is the
+                // only thing telling a failed heal from a healed one.
+                if healed.is_none() {
+                    HEALS_GAVE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                healed
             }
         })
     }
@@ -3997,12 +4045,22 @@ impl ClusterClient {
                         return DirectReadOutcome::Denied(m);
                     }
                     let msg = format!("{e:#}");
-                    // Loud once, then debug — the same shape as the replicated
-                    // path's fallback warning, and for the same reason: falling
-                    // back is correct but SLOW, and on an EC-armed cluster this
-                    // is the path that carries the large reads. Without it the
-                    // degradation is invisible again, which is the state this
-                    // whole change exists to leave behind.
+                    // A stale position is healed by the caller and says nothing
+                    // about reachability, so it must not spend the warning —
+                    // the same rule as the replicated path above.
+                    if is_stale_layout_refusal(&msg) {
+                        tracing::debug!(
+                            extent_id = resp.extent_id,
+                            shard = plan[i].0,
+                            error = %e,
+                            "EC direct read refused as a stale position; healing"
+                        );
+                        return DirectReadOutcome::StaleLayout;
+                    }
+                    // Loud once, then debug: falling back is correct but SLOW,
+                    // and on an EC-armed cluster this path carries the large
+                    // reads.
+                    REACHABILITY_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if !EC_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         tracing::warn!(
                             extent_id = resp.extent_id,
@@ -4018,9 +4076,6 @@ impl ClusterClient {
                             error = %e,
                             "EC direct read failed on a shard — falling back to the PS proxy"
                         );
-                    }
-                    if is_stale_layout_refusal(&msg) {
-                        return DirectReadOutcome::StaleLayout;
                     }
                     return DirectReadOutcome::Failed;
                 }
@@ -4176,12 +4231,23 @@ impl ClusterClient {
                 replicas = n,
                 "direct read failed on ALL replicas (incl. timeout); falling back to PS proxy"
             );
+        } else if saw_stale {
+            // A replica refused a position the PS cached before this extent's
+            // layout changed. The caller heals it and reads direct again, so it
+            // must not spend the once-per-process warning, which exists for a
+            // topology where the ENs cannot be reached at all.
+            tracing::debug!(
+                extent_id = resp.extent_id,
+                replicas = n,
+                "direct read refused a stale position; healing"
+            );
         } else {
             // default-ON: the FIRST proxy fallback WARNS (surfaces
             // a topology where the ENs aren't client-reachable → direct-read is
             // silently on the slow proxy path); later ones stay debug to avoid
             // per-read spam. Correctness is unaffected — the proxy read is
             // authoritative; this is a perf/topology signal only.
+            REACHABILITY_FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !DIRECT_FALLBACK_WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 tracing::warn!(
                     extent_id = resp.extent_id,

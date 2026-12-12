@@ -155,6 +155,34 @@ pub fn start_extent_node(addr: SocketAddr, dir: std::path::PathBuf, disk_id: u64
     wait_accepting(addr, "extent node");
 }
 
+/// An extent node that knows its own identity — what a real one gets from
+/// `--advertise`. Needed by anything that depends on the reconcile sweep: that
+/// answer is relative to one node ("you are not a member of this", "your
+/// payload is in that file"), so a node reporting no uuid is given NO verdict
+/// at all, and then it never learns a layout flip — its `.dat` is never
+/// reclaimed and its eversion never moves.
+pub fn start_extent_node_registered(
+    addr: SocketAddr,
+    dir: std::path::PathBuf,
+    disk_id: u64,
+    mgr_addr: SocketAddr,
+    node_uuid: &str,
+) {
+    let (mgr, uuid) = (mgr_addr.to_string(), node_uuid.to_string());
+    std::thread::spawn(move || {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let cfg = ExtentNodeConfig::new(dir, disk_id)
+                .with_manager_endpoint(mgr)
+                .with_registration(&uuid, addr.to_string(), vec![]);
+            let n = ExtentNode::new(cfg).await.expect("extent node");
+            if let Err(e) = n.serve(addr).await {
+                panic!("extent node serve: {e:#}");
+            }
+        });
+    });
+    wait_accepting(addr, "extent node");
+}
+
 /// Like `start_extent_node`, but STOPPABLE: `.shutdown()` + join makes the
 /// EN's compio runtime drop (listener + every live connection torn down) —
 /// a real node death as seen by clients (connection refused / closed), used
