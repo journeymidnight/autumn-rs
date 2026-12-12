@@ -1981,8 +1981,20 @@ real cost in memory (measured, 64 fronts over 8 GiB: budget 1024 MiB → RSS pea
 raise it only when the counters in the 10 s `daemon readahead` line still show
 `misses` worth chasing. The daemon refuses to start if the budget cannot give a
 file at full fan-out one block per front (`prefetch-mem-mb ÷ prefetch-max-fronts
-≥ prefetch-block-bytes`, i.e. at least 64 MiB with the defaults); it exits 2
-with the three values named.
+≥ prefetch-block-bytes`, i.e. at least 64 MiB with the defaults). It exits 2
+naming the values and what to change — the smallest budget that would pass, the
+largest fan-out this budget would carry (left out when the budget cannot hold
+even one block, where no fan-out helps), and `--prefetch-mem-mb 0` to turn the
+daemon's readahead off:
+
+```
+error: prefetch-mem-mb 32 is 2097152 bytes per front at prefetch-max-fronts 16,
+under one prefetch-block-bytes (4194304): a single file reading on all 16 of its
+fronts cannot be given one block each, so the cache refuses the excess. Pass
+--prefetch-mem-mb 64 or more, or --prefetch-max-fronts 8 or fewer, or
+--prefetch-mem-mb 0 to turn the daemon's readahead off
+(see --help)
+```
 
 **Loading weights for vLLM-Omni:** a bf16 checkpoint loads fastest with
 `vllm serve … --omni --disable-multithread-weight-load` (the daemon's readahead

@@ -97,20 +97,65 @@ impl crate::CrossCheck for FuseParams {
         // front's share of the budget is clamped up to one block, so below this
         // even a single file at full fan-out asks for more than the budget
         // holds. Two such files exceed it anyway and the cache refuses the
-        // excess, which is why this is a floor and not an invariant. It refuses
-        // budgets of 1-63 MiB that used to start.
-        let budget = self.prefetch_mem_mb.get() << 20;
-        let per_front = budget / self.prefetch_max_fronts.get() as u64;
-        if budget > 0 && per_front < self.prefetch_block_bytes.get() {
+        // excess, which is why this is a floor and not an invariant. Kept as a
+        // refusal by decision, so the message has to say what to change: it
+        // turns budgets of 1-63 MiB that used to start into an exit.
+        let (budget, block) = (self.prefetch_mem_mb.get() * MIB, self.prefetch_block_bytes.get());
+        let fronts = self.prefetch_max_fronts.get() as u64;
+        let per_front = budget / fronts;
+        if budget > 0 && per_front < block {
+            let (least_mb, fits) = budget_floor_advice(budget, block, fronts);
+            let fewer = fits.map_or(String::new(), |f| format!(", or --prefetch-max-fronts {f} or fewer"));
             return Err(format!(
-                "prefetch-mem-mb {} leaves {} bytes per front at prefetch-max-fronts {}, below prefetch-block-bytes {}",
+                "prefetch-mem-mb {} is {per_front} bytes per front at prefetch-max-fronts {fronts}, under one prefetch-block-bytes ({block}): \
+                 a single file reading on all {fronts} of its fronts cannot be given one block each, so the cache refuses the excess. \
+                 Pass --prefetch-mem-mb {least_mb} or more{fewer}, or --prefetch-mem-mb 0 to turn the daemon's readahead off",
                 self.prefetch_mem_mb.get(),
-                per_front,
-                self.prefetch_max_fronts.get(),
-                self.prefetch_block_bytes.get()
             ));
         }
         Ok(())
+    }
+}
+
+/// What the budget floor's message tells an operator to do: the smallest
+/// `prefetch-mem-mb` that would pass, and the largest `prefetch-max-fronts`
+/// this budget would carry (`None` when it cannot hold even one block, where
+/// lowering the fan-out cannot help). Both have to pass the check that just
+/// refused them, which is what the test pins — advice that does not work is
+/// invisible to every other test.
+fn budget_floor_advice(budget: u64, block: u64, fronts: u64) -> (u64, Option<u64>) {
+    let fits = budget / block;
+    ((fronts * block).div_ceil(MIB), (fits > 0).then_some(fits))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_floors_advice_passes_the_check_that_refused_it() {
+        for block in [64 * 1024, MIB, 4 * MIB, 7 * MIB + 1, 256 * MIB] {
+            for fronts in [1u64, 2, 15, 16, 1023, 1024] {
+                for mem_mb in [1u64, 2, 31, 32, 63, 64, 1000, 1_048_576] {
+                    let budget = mem_mb * MIB;
+                    if budget / fronts >= block {
+                        continue; // taken as it is
+                    }
+                    let (least_mb, fits) = budget_floor_advice(budget, block, fronts);
+                    let at = format!("block {block}, fronts {fronts}, mem_mb {mem_mb}");
+                    assert!((1..=1_048_576).contains(&least_mb), "mem-mb {least_mb} out of range at {at}");
+                    assert!(least_mb * MIB / fronts >= block, "advised mem-mb {least_mb} still refused at {at}");
+                    match fits {
+                        Some(f) => {
+                            assert!((1..=1024).contains(&f), "max-fronts {f} out of range at {at}");
+                            assert!(f < fronts, "advised max-fronts {f} is not a lowering at {at}");
+                            assert!(budget / f >= block, "advised max-fronts {f} still refused at {at}");
+                        }
+                        None => assert!(budget < block, "fan-out advice withheld though a block fits at {at}"),
+                    }
+                }
+            }
+        }
     }
 }
 
