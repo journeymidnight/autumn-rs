@@ -1885,10 +1885,49 @@ WARN  readahead: the bdi window is not writable (a container's /sys is read-only
       unless privileged) bdi=0:335 error=Read-only file system (os error 30) requested_kb=2048
 ```
 
-A container that wants the window set must mount **`/sys/devices/virtual/bdi`**.
-That is the only path the daemon uses: every `/sys/class/bdi/<dev>` is a symlink
-into it, so bind-mounting only the `class` path yields dangling links and the
-daemon reports the number as missing.
+**A container whose `/sys` is read-only** (every non-privileged one) has three
+ways out, in order of how little they ask for:
+
+1. **Bind `/sys/devices/virtual/bdi` in read-write**, nothing else. The
+   container's own `/sys` is a *separate* sysfs superblock mounted read-only,
+   and a read-write bind of the host's bdi directory over it is writable all the
+   same — measured, in a mount and network namespace of its own. The container
+   must run as uid 0: the attributes are `0644 root:root`, so under a user
+   namespace that maps root elsewhere the write fails with `EACCES` even
+   through a read-write mount. `hostPath` also has to be allowed by admission
+   (both the `baseline` and `restricted` pod-security levels forbid it).
+
+   ```yaml
+   volumes:
+     - name: bdi                       # hostPath is read-write unless
+       hostPath:                       # readOnly: true is set
+         path: /sys/devices/virtual/bdi
+         type: Directory
+   volumeMounts:
+     - name: bdi
+       mountPath: /sys/devices/virtual/bdi
+   ```
+   ```bash
+   docker run -v /sys/devices/virtual/bdi:/sys/devices/virtual/bdi …
+   ```
+
+2. **Set it from the node once the mount is up**, leaving the container alone —
+   a node-level DaemonSet or a privileged sidecar. The write needs no namespace
+   of the daemon's, only the bdi number (the recipe below); the bdi is one
+   kernel object whichever namespace made the mount.
+
+3. **Run the daemon privileged.** It works, and it buys a readahead window with
+   every capability on the node.
+
+`/sys/devices/virtual/bdi` is the only path the daemon writes: every
+`/sys/class/bdi/<dev>` is a symlink into it, so bind-mounting the `class` path
+alone yields dangling links and the daemon reports the number as missing.
+
+Doing none of them costs the window, not the mount: a mount left at 128 KiB
+serves everything and gives up about a third of the throughput the window is
+worth (measured below). The 5x in the field report — 1132 s → 214 s — was
+measured before the daemon prefetched at all, so it is not what a mount at
+128 KiB loses today.
 
 An mmap loader (safetensors `load_file`) has about one window in flight per
 faulting thread, so on a network path the window is most of its throughput.
