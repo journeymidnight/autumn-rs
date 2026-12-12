@@ -655,17 +655,47 @@ lease；不持 lease 的写只有测试和 Python 裸接口。重读后 size 与
 （真挂载，SHARED/KEEP/REOPEN/HELD/TAIL/PREFETCH/CLOSED/LOCAL/MMAPW；没持 lease 仍用缓存的构建上 CLOSED 变红；不校验 generation 的构建上 REOPEN 与
 MMAPW 变红，`get_inode` 无视标记的构建上 TAIL 变红）。
 
-### 预读窗口（守护进程不碰）与 `max_background`
+### 预读窗口（守护进程挂载后写一次）与 `max_background`
 
 mmap 缺页按页缓存预读窗口（bdi `read_ahead_kb`）以缺页处为中心读一窗，外加异步预读标记
 提前取下一窗；每个缺页线程在飞的量由窗口决定，高延迟下它就是加载器能拿到的大部分吞吐（不是
 简单的 窗口 ÷ 延迟：单核 2 MiB、每读 4 ms 实测 735，高于 2 MiB ÷ 4 ms ≈ 512）。**INIT 只能把它调小**（内核给出 128 KiB，取 min），
-抬高只能写 sysfs。**守护进程不写 sysfs**：容器里 `/sys` 除非 privileged 否则只读，以前默认
-`--readahead-kb 2048` 在 INIT 里打开 sysfs 文件、打不开就让 INIT 失败，非特权容器（如 Kubernetes
-pod）因此整个挂载不可用（每个操作 ECONNREFUSED；只读 bind `/sys` 复现过）。现在参数和
-`readahead.rs` 都删了，挂载一律从内核默认 128 KiB 起步；要 2 MiB 由运维在挂载完成**之后**
-（先 stat 一下挂载点，INIT 应答会覆盖更早的写）自己写 bdi —— 步骤在 `docs/ops.md`
-"Readahead window"，实测写 2048 后 create/read 不会被改回。
+抬高只能写 sysfs，而只有守护进程知道哪个 bdi 是自己的。
+
+**守护进程写一次（`--readahead-kb`，默认 2048，`0` = 不写；`readahead.rs`）**，形状是从一次事故
+里长出来的：以前它在 **INIT 里**打开 sysfs、打不开就让 INIT 失败，非特权容器（如 Kubernetes pod）
+因此整个挂载不可用（每个操作 ECONNREFUSED；只读 bind `/sys` 复现过），于是参数和模块都被删掉、
+改由运维手写。教训是"**别让挂载依赖 sysfs**"，不是"别写 sysfs"——窗口每次挂载都被内核重置回
+128 KiB，Pod 一重建就静默回到慢路径，没有任何报错，所以手写这步会被忘掉。现在：
+- **时机 = 第一个非 INIT 请求到达时**（`ops.rs::submit` 里一个 `Once`）。内核**处理 INIT 应答时**
+  会设 bdi 的 `ra_pages`，所以在 INIT 里写必被覆盖——消融实测：写进 INIT 后真挂载读回 **128**。
+- **失败只一条 WARN，挂载照常**。五种原因分开（各需不同的处置）：`mountinfo` 读不出、本挂载不在
+  `mountinfo` 里、没有 bdi 目录（容器要挂 `/sys/devices/virtual/bdi`）、目录在但本挂载的 bdi 号不在
+  其下、文件不可写。只读 `/sys` 的真挂载实测：挂载成功、`ls` 与读文件正常，WARN 报
+  `error=Read-only file system (os error 30)`。
+- **不用 `stat` 取设备号**：那会从会话线程发一个 GETATTR，而只有这条线程能应答它——就是
+  `inval.rs` 那个自己等自己的死锁形状。改读 `/proc/self/mountinfo`，`major:minor` 是现成字符串，
+  也绕掉了 `st_dev` 解码（fuse 的 minor 会超过 255，实测挂载是 `0:334`，`dev/256` 算错）。路径按
+  **字节**比：mountinfo 只转义空格/制表/换行/反斜杠，其余原样，把每个字节放大成 `char` 会把多字节
+  路径重编码成匹配不上任何东西（`/mnt/数据` 永远找不到；消融红）。`main.rs` 里在挂载前就
+  `canonicalize` 一次——mountinfo 报的是解析过符号链接的绝对路径，而挂载之后再 canonicalize 就会
+  踩进上面那个 GETATTR。真挂载 A/B（`--mountpoint autumn-ra`，cwd 在 `/mnt`）：不 canonicalize 时
+  挂载照样成功、但 WARN「不在 mountinfo 里」且窗口留 128，canonicalize 后 2048。顺带发现
+  **符号链接挂载点原本根本挂不上**（fusermount3 只 `realpath` 父目录、保留 basename，`mount` 报
+  `ENOTCONN`），canonicalize 一并修好。
+- **只用 `/sys/devices/virtual/bdi/<id>/`**：每个 `/sys/class/bdi/<id>` 都是指进它的符号链接（本机
+  核实过，无例外），所以 class 路径在 devices 路径失败时不可能成功，退路是死代码；容器只挂 class
+  得到悬空链接，照上面的分类落到"没有 bdi 目录"，而那条话术说的正是"要挂
+  `/sys/devices/virtual/bdi`"。探测就是那次写：`exists()` 把"进不去的目录"和"号不存在"报成同一种。
+  写完读回一次、把 `requested_kb` 与 `effective_kb` 打进 INFO，读回失败时 `effective_kb=unknown`
+  而不是回显请求值（读回本身才是这行的意义）。
+- **没有自适应回路**（用户 2026-12-12 定）：最优点尖且非单调（见下表，4 MiB 单核最好、九核崩掉），
+  拐点落在单核与多核之间，而控制器唯一能用的信号（吞吐）在真实节点上被 JIT、别人的 I/O、页缓存
+  污染。一次性写还可消融，"它在别人的节点上收敛对了"不可测。
+守卫：`readahead.rs` 单测 3 条（mountinfo 解析含八进制转义、多字节路径、叠加挂载；三种 sysfs 原因
+各自可分含悬空链接；可写时真的写进去且读回）；真挂载两项（bdi 读回 2048；只读 `/sys` 下挂载可用 +
+WARN）；三处消融（时机挪进 INIT → 读回 128；字节解码改回 `char` → 多字节那条断言红；去掉
+`canonicalize` → 相对挂载点下窗口留 128）。
 
 `max_background` 64 / 拥塞阈值 48：一窗按 ≤1 MiB 的后台 READ 发出，fuser 默认 16/12 时
 超过 12 个在途内核就不再发异步预读。同为 16 MiB 窗口，HEAD（16/12）655–659 vs 本构建
@@ -707,6 +737,22 @@ HEAD（direct-io、128 KiB）单核 1 ms 108 MiB/s；8 进程同时加载同一�
 32.45 s → 4.34–4.70 s（4 MiB 时测）；第二次加载：HEAD 17.9 s（全部重读）→ 1.1 s（守护进程读
 0 字节）。注意 8 进程**同时**起步时 HEAD 也只从远端读一遍（私有映射共用页缓存），收益来自
 窗口，不是字节数。
+
+**守护进程预取开着时复测**（同台、单向 1 ms、预算 1 GiB、mmap 读 1 GiB 文件，每个窗口新起一个
+守护进程、页缓存靠重挂载清掉；每趟后等计数行发出再取累计值，平均 READ = 字节 ÷
+hits+waits+misses）。上一段那句"守护进程自己预取后内核窗口的影响就小了"**被证伪**：窗口仍值
++39% / +50%，两种形状都是 2 MiB 赢。
+
+| 窗口 | 单核 1 GiB | 九流合计 | 单核平均 READ | 九流平均 READ | 派发 CPU 单核 / 九流 |
+|---|---|---|---|---|---|
+| 128 KiB | 1277 | 2277 | 128 KiB | 130 KiB | 80 / 70 ms |
+| 2048 KiB | 1772 | 3415 | 1006 KiB | 858 KiB | 0 / 30 ms |
+
+九流下平均 READ 是 **858 KiB，不是 4 MiB 那档的约 36 KiB**——2 MiB 在这个形状下不碎批。平均
+READ 停在约 1 MiB 是内核单个 FUSE READ 的上限（256 页），所以 **2 MiB 已经把每字节的请求数压到
+底**，再往上只增加在飞深度、不再增大请求：这就是不去碰 4 MiB（上表的崩塌点）的理由。派发 CPU
+随请求数掉约 8 倍。局限：这九条流相距 113 MiB，**不是相邻线程**，没有复现上表 4 MiB 那个读环
+重叠的形状；它证明的是 2 MiB 在独立多流下不碎，不是"4 MiB 已平反"。
 
 ### 守护进程预读（`prefetch.rs`，`--prefetch-mem-mb`，默认 1024，默认开）
 
@@ -1004,7 +1050,8 @@ exit 2。fuse 自己的一组（进程级 `autumn_fuse::params()`）：`--read-i
 到点答 EIO）、`--meta-shards`（16，请求分片数，见「请求分片」）、`--dir-attr-ttl-ms`（1000，目录属性
 缓存，0 = 每次读，见「每个小文件的串行往返」）、`--write-behind`（关）及其 `-files` / `-bytes` /
 `-delay-ms`（64 / 64 MiB / 2 ms，见「write-behind」）、`--dir-delegation`（开，见「目录委托」）、
-`--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）。
+`--dirty-sync-secs`（周期脏 inode sync，30 s）、`--cluster-ready-timeout-secs`（60 s）、`--readahead-kb`（2048，挂载后写一次内核预读窗口，
+`0` = 不写，失败只 WARN，见「预读窗口」）。
 预读块大小只在启动时定：块号 = 偏移 / 块大小，运行中改会让已发出的块错位，故不是
 runtime 参数。
 

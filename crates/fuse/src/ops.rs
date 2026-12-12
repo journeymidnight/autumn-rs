@@ -31,11 +31,22 @@ fn max_background() -> u16 {
 pub struct AutumnFs {
     tx: futures::channel::mpsc::UnboundedSender<FsRequest>,
     deadlines: Deadlines,
+    mountpoint: std::path::PathBuf,
+    /// The kernel readahead window is set on the first request after INIT.
+    readahead: std::sync::Once,
 }
 
 impl AutumnFs {
-    pub fn new(tx: futures::channel::mpsc::UnboundedSender<FsRequest>) -> Self {
-        Self { tx, deadlines: Deadlines::start(reply_timeout()) }
+    pub fn new(
+        tx: futures::channel::mpsc::UnboundedSender<FsRequest>,
+        mountpoint: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            tx,
+            deadlines: Deadlines::start(reply_timeout()),
+            mountpoint,
+            readahead: std::sync::Once::new(),
+        }
     }
 
     /// A reply that `answer` turns into the kernel's answer.
@@ -46,6 +57,15 @@ impl AutumnFs {
     /// Hand `req` to the compio side. A closed channel hands it back, and
     /// dropping it answers its reply with EIO.
     fn submit(&self, req: FsRequest) {
+        // The kernel overwrites the bdi window while it processes the INIT
+        // reply, so the write waits for proof that it has: a request that is
+        // not INIT. `Once` is an acquire load once it has run, and the one
+        // request that does run it pays a /proc read and a sysfs write — both
+        // plain kernel calls, nothing that waits on this thread (a `stat` of
+        // the mount point would, which is why it is not used; `readahead.rs`).
+        // The mountinfo read grows with the namespace's mount count, so on a
+        // node with thousands of them that one request can cost milliseconds.
+        self.readahead.call_once(|| crate::readahead::set_window(&self.mountpoint));
         if self.tx.unbounded_send(req).is_err() {
             tracing::error!("fs bridge channel closed — replying EIO");
         }
@@ -76,11 +96,12 @@ impl Filesystem for AutumnFs {
         // for 4 GiB either way. (Linux 6.10+ makes that clamp a sysctl, so it
         // is the ceiling on this kernel, not a constant of the protocol.)
         //
-        // Readahead is NOT negotiated here, and the daemon never touches it:
-        // INIT can only lower it (the kernel offers its bdi default, 128 KiB,
-        // and takes the min), and raising it means writing sysfs, which a
-        // container's read-only /sys refuses. Raising it is the operator's
-        // step after the mount is up (docs/ops.md, "Readahead window").
+        // Readahead is NOT negotiated here: INIT can only lower it (the kernel
+        // offers its bdi default, 128 KiB, and takes the min), and raising it
+        // means writing sysfs. The daemon does write it (`--readahead-kb`), but
+        // from the first request AFTER this reply — the kernel sets the bdi's
+        // ra_pages while processing it, so a write from in here is overwritten.
+        // See `readahead.rs`; failure there is a WARN, never a failed mount.
         let _ = config.set_max_write(1024 * 1024);
         // A readahead window is sent as background READs of up to 1 MiB each,
         // and the kernel stops issuing async readahead once the background

@@ -17,6 +17,7 @@ pub mod local;
 pub mod ops;
 pub mod prefetch;
 pub mod read_pool;
+pub mod readahead;
 pub mod shard;
 
 /// Every FUSE daemon tunable (`autumn_params::fuse`), one per process.

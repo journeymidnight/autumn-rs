@@ -1867,11 +1867,29 @@ generation from the PS and keeps them only if it is the one seen last time. So a
 second load of the same weights is served from memory, and `MAP_SHARED` mmaps
 (Python's `mmap.mmap(fd, 0)`) work.
 
-**Readahead window.** The daemon never touches it: the mount starts with the
-kernel default, 128 KiB, and raising it is an operator step. FUSE INIT can only
-lower the window, so the one way up is the mount's
-`/sys/class/bdi/<dev>/read_ahead_kb` — which a container's `/sys` refuses unless
-the pod is privileged, so the daemon leaves it alone rather than fail or guess.
+**Readahead window (`--readahead-kb`, default 2048).** The daemon sets it
+itself, once, on the mount's first request after INIT — so a mount nobody has
+touched yet is still at 128 KiB and has logged nothing either way. FUSE INIT can
+only lower the window, so the one way up is the mount's `read_ahead_kb` under
+`/sys/devices/virtual/bdi/<dev>/`, and only the daemon knows which bdi is its
+own. The write is best effort and **the mount never fails over it**: anything in
+the way leaves the kernel default in place and logs one WARN naming which of
+five things it was — `/proc/self/mountinfo` unreadable, this mount not found in
+it, the bdi directory not mounted, this mount's number not under it, or the file
+not writable. Pass `--readahead-kb 0` to leave the kernel default alone.
+
+```
+INFO  readahead: kernel window set for this mount
+      path=/sys/devices/virtual/bdi/0:334/read_ahead_kb requested_kb=2048 effective_kb=2048
+WARN  readahead: the bdi window is not writable (a container's /sys is read-only
+      unless privileged) bdi=0:335 error=Read-only file system (os error 30) requested_kb=2048
+```
+
+A container that wants the window set must mount **`/sys/devices/virtual/bdi`**.
+That is the only path the daemon uses: every `/sys/class/bdi/<dev>` is a symlink
+into it, so bind-mounting only the `class` path yields dangling links and the
+daemon reports the number as missing.
+
 An mmap loader (safetensors `load_file`) has about one window in flight per
 faulting thread, so on a network path the window is most of its throughput.
 Measured at 4 ms per read: a loader pinned to one core got 108 MiB/s at 128 KiB,
@@ -1883,10 +1901,20 @@ is far slower than expected, compare the daemon's READ count against the file
 size. With no network latency 2 MiB costs 12-22% on nine cores against
 128 KiB-1 MiB.
 
-Set it after the mount is up, from wherever `/sys` is writable — the host, or a
-privileged pod (`kubectl exec <pod> -- grep ' /sys ' /proc/mounts` says `rw` or
-`ro`). Touch the mountpoint first: the kernel sets the window from the INIT
-reply, which overwrites anything written before the daemon answered.
+The window still earns its keep now that the daemon prefetches: at 1 ms one way,
+2048 against 128 KiB is 1277 -> 1772 MiB/s for one mmap stream and 2277 -> 3415
+aggregate for nine, and the daemon's READs arrive at ~1 MiB instead of 128 KiB
+(so about eight times fewer of them, and the dispatcher thread's CPU falls with
+them). ~1 MiB is the largest READ the kernel sends, so a window above 2 MiB
+cannot make them bigger — it only adds depth, which is where 4 MiB broke.
+
+**If the daemon logged a WARN**, set it by hand from wherever `/sys` is writable
+— the host, or a privileged pod (`kubectl exec <pod> -- grep ' /sys ' /proc/mounts`
+says `rw` or `ro`). Touch the mountpoint first: the kernel sets the window from
+the INIT reply, which overwrites anything written before the daemon answered
+(that is also why the daemon writes it on its first request after INIT rather
+than inside it — writing inside INIT leaves the window at 128 KiB, which is the
+ablation guarding the timing).
 
 ```bash
 MP=/mnt/autumn
@@ -1896,10 +1924,12 @@ echo 2048 > /sys/class/bdi/$DEV/read_ahead_kb
 cat /sys/class/bdi/$DEV/read_ahead_kb                    # 2048
 ```
 
-It lasts as long as that mount: a restarted daemon is a new mount with a new
-`<dev>` back at 128 KiB, so the step belongs wherever the mount is (re)made. Run
-it in the daemon's container, or from the host through the daemon's own mount
-namespace (a different container, or the host, may not see the mount at all):
+A hand-set window lasts as long as that mount: a restarted daemon is a new mount
+with a new `<dev>` back at 128 KiB — which is what the daemon writing it for
+itself fixes, since a rebuilt pod otherwise returns silently to the slow path.
+Run it in the daemon's container, or from the host through the daemon's own
+mount namespace (a different container, or the host, may not see the mount at
+all):
 
 ```bash
 PID=<autumn-fuse pid>                  # one per mount; pgrep -x autumn-fuse lists them all

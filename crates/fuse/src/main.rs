@@ -41,7 +41,14 @@ fn main() -> Result<()> {
     // Select the transport process-wide before the compio thread connects.
     autumn_transport::init_with(p.transport.get().into());
 
+    // Resolved here, while the mount point is still an ordinary directory:
+    // mountinfo reports the path with symlinks resolved and relative paths made
+    // absolute, and `readahead.rs` matches the mount against it. Resolving it
+    // after the mount would cross into the mount's own root and issue a GETATTR
+    // that only the session thread can answer (`inval.rs`). If it cannot be
+    // resolved the mount below fails on the same path, with a better message.
     let mountpoint = p.mountpoint.get();
+    let mountpoint = std::fs::canonicalize(&mountpoint).unwrap_or(mountpoint);
 
     // read the authz credential up front (fail-loud on a
     // bad path) so the compio thread just carries (principal, bytes). The
@@ -131,7 +138,7 @@ fn main() -> Result<()> {
     // thread; its fusermount3 helper blocks every signal on its own.)
     let term_signals = block_term_signals().context("block SIGTERM/SIGINT")?;
     let shutdown_tx = tx.clone();
-    let fs = AutumnFs::new(tx);
+    let fs = AutumnFs::new(tx, mountpoint.clone());
     tracing::info!(mountpoint = %mountpoint.display(), "mounting filesystem");
     let mut session = fuser::Session::new(fs, &mountpoint, &options)?;
     let notifier = session.notifier();

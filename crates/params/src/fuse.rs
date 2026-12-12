@@ -45,6 +45,10 @@ crate::params! {
         prefetch_max_fronts: usize = 16, [1, 1024];
         /// A prefetched block nobody read is freed after this long.
         prefetch_idle_secs: u64 = 5, [1, 3600];
+        /// Kernel readahead window for this mount, KiB, written to the bdi on
+        /// the first request after INIT (0 = leave the kernel's 128 KiB). Best
+        /// effort: a /sys that is absent or read-only only logs a warning.
+        readahead_kb: u64 = 2048, [0, 1_048_576];
         /// Answer a close before its data is durable: the shard writes closed
         /// files in batches, and fsync waits. A file closed but not yet
         /// written is lost if the daemon or host dies.
