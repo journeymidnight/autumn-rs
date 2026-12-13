@@ -2075,6 +2075,18 @@ care:
   denominator is what the daemon fetched, not what the mount read — reads the
   budget refused went to the cluster and are in neither — so the ratio a mount
   prints is at or above the waste as a fraction of what it read.
+- **If you turn a knob down to cut the waste, judge it by `waits` and `misses`,
+  not by throughput on a fast link.** Measured with the budget as the only
+  difference (8 readers, 1 GiB each, three interleaved rounds per arm): a 64 MiB
+  share wasted 3.2–4.8% and a 8 MiB share 1.0–1.4%, and the aggregate throughput
+  was the same within the noise of the box (medians 3779 vs 3628 MiB/s, with one
+  arm's own three rounds spanning 1964–4249). What did change is where the reads
+  landed: waits on an in-flight block roughly 4× more, reads that missed
+  entirely 8 → ~500, and ~6000 admissions refused by the budget. On loopback a
+  miss costs tens of microseconds and hides; at a millisecond of round trip it
+  is the throughput — the same depth is worth 0.41 → 1.6 GB/s on one stream
+  there. The smaller share also cost less memory: `VmHWM` 752 MB against
+  196 MB.
 - **`held_mib` is a gauge** — the blocks held at that instant, not bytes anyone
   used. It reads 0 whenever the readers have drained, which is also what it
   reads when nothing was ever prefetched.
