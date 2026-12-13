@@ -2035,6 +2035,57 @@ fronts cannot be given one block each, so the cache refuses the excess. Pass
 (see --help)
 ```
 
+**Reading the counter line.** Every 10 s, if a counter moved, the daemon logs
+what its readahead did:
+
+```
+INFO daemon readahead hits=4088 waits=753 misses=8 admitted=1160 refused=0
+     failed=0 fetched_mib=4484 wasted_mib=372 wasted_pct=8.2 held_mib=0
+```
+
+`hits`/`waits`/`misses` are READs answered from a block, waiting on one being
+fetched, and not covered; `refused` counts blocks the budget would not hold
+(those READs go to the cluster, nothing waits on the budget). Two fields need
+care:
+
+- **`wasted_pct`, not `wasted_mib`, is the number to judge by.** The absolute
+  waste scales with the bytes read and with how far ahead each front reads, so
+  two mounts, two windows or two datasets cannot be compared by it — one field
+  report of "2.2 GiB wasted per load" was 1.3% of the bytes that load read.
+  Waste is what a reader that stops in the middle of a file leaves behind: the
+  bytes it was reading ahead, which is its share of the budget, or the length of
+  its own run when that is shorter, and never less than one block. So the ratio
+  is about `min(run, share) ÷ run`: a reader taking long runs wastes a few
+  percent, one taking runs shorter than its share wastes most of what it
+  prefetched, and a reader that takes a whole file wastes nothing, because the
+  plan stops at the end of the file (measured: 8.2% at a 64 MiB share with
+  readers taking half a file, 2.7% at an 8 MiB share, 0.0% taking whole files).
+  **A high ratio means short runs, not a bug.** The direct knob is
+  `--prefetch-window-bytes`; `--prefetch-mem-mb` and the number of concurrent
+  readers only change the share once `budget ÷ active fronts` falls under the
+  window (more than 16 fronts at the defaults). Either way the cost is depth,
+  which is what the prefetch buys. Readers whose runs are a few MiB each (the
+  first pass of a safetensors load touches the head of every tensor) sit at the
+  one-block floor, where neither knob helps.
+  The ratio also reads low for three reasons worth knowing: `0.0` means under a
+  tenth of a percent; it is cumulative since the mount started; and waste is
+  counted up to 5 s after the fetch (at the sweep, the close, or a content
+  change), so a line printed mid-load has a full numerator only later. Blocks
+  still in flight when a file closes are in neither counter, and this counter's
+  denominator is what the daemon fetched, not what the mount read — reads the
+  budget refused went to the cluster and are in neither — so the ratio a mount
+  prints is at or above the waste as a fraction of what it read.
+- **`held_mib` is a gauge** — the blocks held at that instant, not bytes anyone
+  used. It reads 0 whenever the readers have drained, which is also what it
+  reads when nothing was ever prefetched.
+
+The daemon leaves its log uncoloured unless its output is a terminal, so
+`grep 'daemon readahead' fuse.log` works on a redirected log (it did not before:
+the colour codes wrapped every field name, and `grep hits=` matched nothing,
+which looks exactly like a mount that never prefetched). The other daemons
+(manager, extent node, partition server) still colour a redirected log; strip it
+with `sed 's/\x1b\[[0-9;]*m//g'` before grepping their fields.
+
 **Loading weights for vLLM-Omni:** a bf16 checkpoint loads fastest with
 `vllm serve … --omni --disable-multithread-weight-load` (the daemon's readahead
 then sees one sequential stream). Measured on a large multimodal model on 4 GPUs

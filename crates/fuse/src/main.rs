@@ -21,11 +21,20 @@ use autumn_params::{Positional, Section};
 const USAGE: &str = "usage: autumn-fuse --mountpoint <DIR> [options]\nMount autumn-rs KV store as a POSIX filesystem.";
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
+    let log = tracing_subscriber::fmt().with_env_filter(
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    );
+    // Do not colour a redirected log. The daemon's log is read with grep, and
+    // tracing's colours wrap every field NAME, so `grep 'daemon readahead
+    // hits='` on such a file matches nothing — which looks exactly like a mount
+    // that never prefetched (it cost one field measurement). The stream to test
+    // is stdout, which is where `fmt()` writes. Only the negative case is
+    // forced: on a terminal the default decides, so NO_COLOR is still honoured.
+    if std::io::IsTerminal::is_terminal(&std::io::stdout()) {
+        log.init();
+    } else {
+        log.with_ansi(false).init();
+    }
 
     let p = autumn_fuse::params();
     autumn_params::parse_or_exit(

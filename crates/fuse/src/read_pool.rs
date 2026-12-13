@@ -242,6 +242,14 @@ impl ReadPool {
 
 /// Drop idle prefetched blocks once a second; every ten seconds, log the
 /// counters if they moved. Runs on the dispatcher runtime.
+///
+/// `wasted_pct` is there because the absolute `wasted_mib` answers nothing on
+/// its own: it scales with the bytes read and with how far ahead each front
+/// reads, so one mount's 2 GiB and another's 8 MiB say nothing about which
+/// wastes more (one field report of 2.2 GiB was 1.3% of the bytes that load
+/// read). `held_mib` is a gauge — the blocks held right now, not bytes anyone
+/// used; it reads 0 whenever the readers have drained, which is also what it
+/// reads when nothing was ever prefetched.
 fn spawn_prefetch_sweeper(cache: Arc<PrefetchCache>) {
     compio::runtime::spawn(async move {
         let mut logged = Stats::default();
@@ -259,8 +267,10 @@ fn spawn_prefetch_sweeper(cache: Arc<PrefetchCache>) {
                     admitted = s.admitted,
                     refused = s.refused,
                     failed = s.failed,
+                    fetched_mib = s.fetched_bytes >> 20,
                     wasted_mib = s.wasted_bytes >> 20,
-                    used_mib = cache.used() >> 20,
+                    wasted_pct = s.wasted_pct(),
+                    held_mib = cache.used() >> 20,
                     "daemon readahead"
                 );
                 logged = s;

@@ -296,6 +296,35 @@ pub struct Stats {
     pub failed: u64,
     /// Fetched bytes dropped before the kernel read them.
     pub wasted_bytes: u64,
+    /// Bytes of blocks fetched into memory: what `wasted_bytes` is a fraction
+    /// of. The absolute waste scales with the bytes read and with how far
+    /// ahead each front reads, so two mounts, two windows or two datasets are
+    /// comparable only as the ratio — see [`Stats::wasted_pct`].
+    ///
+    /// Both counters undercount what the cluster sent, three ways: a block
+    /// still in flight when its file closes is in neither (its bytes are
+    /// discarded on arrival); the bytes a front had already read from the
+    /// cluster are credited as served at admission, so a block fetched for
+    /// them and freed on that credit reports no waste; and a range read twice
+    /// adds to `served` twice, which can free a block before all of it was
+    /// served. The first is pinned by a test, the other two are the
+    /// bookkeeping that keeps a front's first block from living for ever.
+    pub fetched_bytes: u64,
+}
+
+impl Stats {
+    /// `wasted_bytes` as a percentage of `fetched_bytes`, truncated to one
+    /// decimal, and 0 before anything was fetched — so `0.0` means "under a
+    /// tenth of a percent", not "none". Cumulative since the mount started:
+    /// one bad load after a long clean history shows up diluted.
+    pub fn wasted_pct(&self) -> f64 {
+        if self.fetched_bytes == 0 {
+            return 0.0;
+        }
+        // u128: the product passes u64 at ~16 PiB of cumulative waste, and a
+        // release build would wrap there rather than say so.
+        ((self.wasted_bytes as u128 * 1000 / self.fetched_bytes as u128) as f64) / 10.0
+    }
 }
 
 /// Blocks fetched ahead of readers, shared by every read worker. The lock is
@@ -494,8 +523,10 @@ impl PrefetchCache {
             let waiters = std::mem::take(waiters);
             match data {
                 Some(bytes) => {
+                    let len = b.len;
                     b.state = BlockState::Ready(Arc::new(bytes));
                     b.touched = Instant::now();
+                    inner.stats.fetched_bytes += len;
                 }
                 None => {
                     let len = b.len;
@@ -957,6 +988,131 @@ mod tests {
         assert!(blocks(&d.on_read(now, 1, 7, 2 * MIB, MIB, FILE)).contains(&BLOCK));
         d.unissue(1, BLOCK);
         assert!(blocks(&d.on_read(now, 1, 7, 3 * MIB, MIB, FILE)).contains(&BLOCK));
+    }
+
+    /// Walks a reader over `[from, to)` of `ino` in 1 MiB READs and returns how
+    /// many were answered from a block: the dispatcher's side of the loop in
+    /// its order — the READ is answered first, then the blocks ahead are
+    /// planned and fetched (`dispatch.rs::prefetch_ahead` runs after the read
+    /// is issued). What it does NOT model is the read worker: there the lookup
+    /// is asynchronous, so it can land after the admit and wait on the block
+    /// this very READ was credited against.
+    fn read_run(
+        d: &mut Detector,
+        c: &PrefetchCache,
+        now: Instant,
+        ino: u64,
+        from: u64,
+        to: u64,
+        file: u64,
+    ) -> u64 {
+        let (mut off, mut hits) = (from, 0);
+        while off < to {
+            if matches!(c.lookup(ino, 7, off, MIB), Lookup::Hit(_)) {
+                hits += 1;
+            }
+            for f in d.on_read(now, ino, 7, off, MIB, file) {
+                // The length `prefetch_ahead` asks for, and the subtraction it
+                // does: a plan reaching past the end of the file would panic
+                // there, which is what clamps it to `file_size`.
+                let len = BLOCK.min(file - f.block);
+                if c.admit(ino, 7, f.block, len, f.already_read) {
+                    c.complete(ino, 7, f.block, Some(filled(f.block, len)));
+                } else {
+                    d.unissue(ino, f.block);
+                }
+            }
+            off += MIB;
+        }
+        hits
+    }
+
+    /// The waste this requirement is about: a reader that stops before the end
+    /// of the file leaves exactly what was in flight ahead of it — one window —
+    /// and nothing it read is wasted. The claim was inferred from two e2e runs
+    /// before this test; the next two pin what it scales with.
+    #[test]
+    fn a_run_that_stops_mid_file_wastes_what_it_read_ahead_and_no_more() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        let c = PrefetchCache::new(1024 * MIB);
+        let hits = read_run(&mut d, &c, now, 1, 0, 96 * MIB, FILE);
+        assert!(hits > 80, "the reader was served from blocks ({hits} of 96 READs)");
+        // Still reading: the window ahead is held, all of it fetched, none of
+        // it wasted yet.
+        assert_eq!((c.used(), c.stats().wasted_bytes), (WINDOW, 0));
+        assert_eq!(c.stats().fetched_bytes, 96 * MIB + WINDOW, "every block it read and read ahead");
+        // The reader went elsewhere; 5 s later the sweep drops what it left.
+        // (Blocks are touched by the real clock, so the sweep walks from it.)
+        c.sweep(Instant::now() + IDLE);
+        assert_eq!(c.stats().wasted_bytes, WINDOW, "the overshoot is the window it was reading ahead");
+        assert_eq!(c.used(), 0);
+    }
+
+    #[test]
+    fn the_overshoot_of_a_crowded_front_is_its_share_not_the_window() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        let c = PrefetchCache::new(1024 * MIB);
+        // 64 fronts share the 1024 MiB budget: 16 MiB each, so the front under
+        // test reads 16 MiB ahead instead of the 64 MiB window — and wastes
+        // that much when it stops. Fair shares cost a quarter of the waste
+        // first-come-first-served leaves.
+        crowd(&mut d, now);
+        read_run(&mut d, &c, now, 1, 0, 32 * MIB, FILE);
+        c.sweep(Instant::now() + IDLE);
+        assert_eq!(c.stats().wasted_bytes, 16 * MIB);
+    }
+
+    #[test]
+    fn a_reader_that_reaches_the_end_of_the_file_wastes_nothing() {
+        let now = Instant::now();
+        let mut d = Detector::default();
+        let c = PrefetchCache::new(1024 * MIB);
+        // Reading a whole file is not what wastes bytes: the plan is clamped to
+        // the file's end, so a reader that takes all of it leaves nothing. The
+        // waste above comes from the run ending early — a reader taking its own
+        // slice of a file, or touching the head of each tensor and moving on.
+        let file = 30 * MIB; // not a multiple of BLOCK: the last block is short
+        read_run(&mut d, &c, now, 1, 0, file, file);
+        c.sweep(Instant::now() + IDLE);
+        assert_eq!((c.stats().wasted_bytes, c.used()), (0, 0));
+        assert_eq!(c.stats().fetched_bytes, file, "the plan stops at the end of the file");
+    }
+
+    #[test]
+    fn a_block_still_in_flight_when_its_file_closes_is_in_neither_counter() {
+        // So both counters undercount what the cluster sent: these bytes are on
+        // their way and will be discarded on arrival.
+        let c = PrefetchCache::new(64 * MIB);
+        assert!(c.admit(1, 7, 0, BLOCK, 0));
+        c.drop_file(1);
+        assert_eq!((c.stats().fetched_bytes, c.stats().wasted_bytes), (0, 0));
+        c.complete(1, 7, 0, Some(filled(0, BLOCK)));
+        assert_eq!((c.stats().fetched_bytes, c.stats().wasted_bytes), (0, 0));
+        // Nor is a fetch that failed, and a block that arrives twice counts once.
+        assert!(c.admit(2, 7, 0, BLOCK, 0));
+        c.complete(2, 7, 0, None);
+        assert_eq!(c.stats().fetched_bytes, 0);
+        assert!(c.admit(2, 7, 0, BLOCK, 0));
+        c.complete(2, 7, 0, Some(filled(0, BLOCK)));
+        c.complete(2, 7, 0, Some(filled(0, BLOCK)));
+        assert_eq!(c.stats().fetched_bytes, BLOCK);
+    }
+
+    #[test]
+    fn waste_is_reported_as_a_fraction_of_what_was_fetched() {
+        let pct = |wasted, fetched| Stats { wasted_bytes: wasted, fetched_bytes: fetched, ..Stats::default() }.wasted_pct();
+        assert_eq!(pct(0, 0), 0.0, "nothing fetched yet");
+        assert_eq!(pct(0, 1 << 30), 0.0);
+        assert_eq!(pct(1 << 30, 1 << 30), 100.0);
+        // The field's report was 2.2 GiB against the 164 GiB that load READ.
+        // This counter divides by what was FETCHED, which is smaller wherever
+        // READs missed, so such a mount would print at least this much.
+        assert_eq!(pct(2237 << 20, 164 << 30), 1.3);
+        // Truncated, never rounded up: a tenth of a percent is the resolution.
+        assert_eq!(pct(199, 100_000), 0.1);
+        assert_eq!(pct(1, 100_000), 0.0);
     }
 
     #[test]

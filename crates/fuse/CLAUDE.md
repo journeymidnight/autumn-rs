@@ -862,9 +862,14 @@ generation（`get_inode` 在失效标记后会重读；本挂载写会抬 genera
 594 / 42331 / 0）——所以可报的是倍数而不是单值：misses 少 5.6–6.0 倍、refused 少 6.8–7.1 倍、
 wasted 少 20 倍以上。`wasted` 的轮间波动最大（108 vs 164、0 vs 8），别说成"清零"。
 
-公平分把命中率从 94.3% 推到 99.1%，贴上了 8 倍预算的天花板（misses 607 对 401），**并且把浪费降了
-一个量级以上**。（"浪费来自跑完一段时的过冲、过冲量按窗口缩放"是**推断**，与两轮的 108 → 0、
-164 → 8 一致，但没有单独验证。）剩下的 4 万次 refused 推断是每条前沿手里那个尾块造成的过订
+公平分把命中率从 94.3% 推到 99.1%，贴上了 8 倍预算的天花板（misses 607 对 401）。**上表 `wasted` 那一行
+不是过冲机制的干净读数**：这个形状里一个文件的 8 段相邻，而 `issued` 是每文件一份、从不过期，所以前一段
+的过冲落在后一段读者早已 `issued` 过的块上 —— **根本没发出**（而不是"发出了被邻居读走"），剩下的那点
+落在邻居还会读的范围里。数字因此既小又在轮间摆动（108↔164、0↔8）。那 1–2 亿字节的来源是**推断**：
+先到先得那腿有 28 万次 refused，被拒的块会 `unissue`、其 READ 转去集群，之后再被前一段的过冲取回来时
+已经没人读了（公平分只有 4 万次 refused，这也对得上它浪费更少）。过冲本身见下一小节，那里的形状让它
+无处可去。
+剩下的 4 万次 refused 推断是每条前沿手里那个尾块造成的过订
 （份额 × 前沿数 = 预算整好，当前块再加上去就超；这条归因没有单独测）。不为它做修正，依据是
 607 对 401 这个差距本身就小。
 **8 GiB 两格的计数器逐字相同**（64000/125–126/400–401/2048/0/0）——份额在那里不生效（8192/64 =
@@ -875,17 +880,61 @@ wasted 少 20 倍以上。`wasted` 的轮间波动最大（108 vs 164、0 vs 8�
 捞不回来；这里数据集 8 GiB，先到先得
 靠 `unissue` 重试 286267 次最终也把块都取回了（命中率还有 94%），测到的是较轻的"重试 churn"区间。
 
+**没被服务的预取**（`wasted_bytes`；现场报的"每轮加载浪费约 2.2 GiB"就是它）。"过冲量按窗口缩放"
+原来是推断，现在由单测钉住：
+
+- 一条前沿**停在文件中间**时，浪费 = 它当时正在读的前方，也就是 `read.clamp(块, 份额)`：run 比份额长时
+  就是**份额**（流少时份额 = 窗口），run 比份额短时就是**它自己读过的那么多**，而且**下界是一块**。
+  `a_run_that_stops_mid_file_wastes_what_it_read_ahead_and_no_more`（读了 96 MiB，独占 → 整窗 64 MiB）、
+  `the_overshoot_of_a_crowded_front_is_its_share_not_the_window`（64 条前沿、这条只读 32 MiB → 16 MiB
+  份额；同一条测试在"上界换回窗口"的消融下是 32 MiB，正是 run 长度而不是整窗，这就是 ramp）。
+  **头触碰那种形状落在下界上**：safetensors 第一遍每个张量头读 2–4 MiB 就跳走，过冲约一块（4 MiB），
+  降份额救不了它 —— 只有块大小和 `--prefetch-min-run-bytes` 的门槛管得着。
+- **读到 EOF 不浪费**：计划被 `file_size` 夹住（`a_reader_that_reaches_the_end_of_the_file_wastes_nothing`；
+  去掉那个 clamp 连 `dispatch.rs:212` 的 `size - block` 都会下溢）。所以浪费来自"读者只取自己那一段"
+  （TP rank 读自己的切片、safetensors 先碰每个张量的头），不是顺序读本身。
+- 于是比例 ≈ min(run, 份额) ÷ run：run ≥ 份额 时是 份额 ÷ run（下面两腿就在这个区间），run < 份额 时
+  趋近 100%、并被"至少一块"顶住 —— 所以**比例高只说明读者取的段短**。实测（本机 loopback、无注入延迟、
+  8 个 1 GiB 文件各一个读者、每条 run 读完即关、每腿新起守护进程、同一份数据）：
+
+| 腿 | 预算 | 份额 | 每条 run | fetched | wasted | wasted_pct |
+|---|---|---|---|---|---|---|
+| A | 1024 MiB | 64 MiB（= 窗口） | 512 MiB（半个文件） | 4484 MiB | 372 MiB | **8.2%** |
+| B | 64 MiB | 8 MiB | 512 MiB | 4116 MiB | 114 MiB | **2.7%** |
+| C | 64 MiB | 8 MiB | 1024 MiB（整个文件） | 7748 MiB | 0 | **0.0%** |
+
+  **绝对量预测不了，只有比例可比**：① 份额随别的读者来去变（`forget` 在 close 时就把前沿撤掉，8 个 dd
+  不同时结束，最后收尾那条的份额又回到整窗，错开的上界 64 × H₈ ≈ 174 MiB 正好框住 B 的 114 MiB）；
+  ② 文件关闭时仍在取的块两个计数器都不计（`a_block_still_in_flight_when_its_file_closes_is_in_neither_counter`），
+  这是 A 的 372 MiB 低于 8 × 64 的**推断**（机制确实如此，每个读者约 17 MiB 这个量没单独测）。
+  C 这一腿同时说明空闲清扫在这些形状里不是浪费的来源（refused 6488、misses 689，wasted 仍是 0）。
+- 计数器因此有了分母：10 s 那行加 `fetched_mib` 与 `wasted_pct`（= wasted ÷ fetched，截到一位小数），
+  `used_mib` 改名 `held_mib`。绝对 `wasted_mib` 随窗口、随读的总字节等比变化，跨口径不可比 —— 现场那
+  2.2 GiB 是**占它读的 164 GiB** 的 1.3%，而这个计数器的分母是 fetched，被拒的块走集群、不计 fetched，
+  所以同一个挂载打出来的 `wasted_pct` **只会 ≥ 1.3%**（现场数据集是预算的 164 倍、被拒很多，可能高不少）；
+  而"`used_mib=0` 说明计数器没接上"这个误读也是这一行的名字招来的（它是 gauge，读者散了就归零，和
+  "从没预取过"长得一样）。`wasted_pct` 自己的三条读法：`0.0` 是"不到千分之一"不是零；它是自挂载起的
+  累计量，一次坏加载会被长期干净的历史摊薄；分子分母的记账时刻不同（fetched 在完成时，wasted 在清扫、
+  关闭或换代时，最多晚 5 s），所以加载途中打出的那行偏低。
+- **结论：不为它改预取策略**（用户 2026-12-11 的需求四"先复核再决定"）。浪费就是深度的价格 —— 单流
+  0.69 → 1.7 GB/s 买的正是这个在途窗口；要降只有两条路：降份额（公平分已经在做：64 条前沿时 64 → 16 MiB）
+  或让读者读得更长，而把窗口压到份额以下是直接拿吞吐换。1.3% 不值得换。
+
 **只数在预取的前沿**（`Front::prefetching()`，与 `on_read` 的门槛同一个谓词）是评审发现的：`Front`
 在门槛**之前**就建好了，所以 4K 随机读的文件会各维持 16 条不取任何块的前沿，旁边顺序读者的份额被
 它们摊薄（4 个这样的文件把整窗压到约 15 MiB），而改动前它拿整窗。
 
-守卫：`prefetch.rs` 单测 23 条（判定、随机读不触发、窗口放大、已读记账、跨块拼接、等待与唤醒、
+守卫：`prefetch.rs` 单测 28 条（判定、随机读不触发、窗口放大、已读记账、跨块拼接、等待与唤醒、
 失败、`Admitted` 丢弃释放、`unissue`、两层 generation、预算、短尾块、空闲清理，以及预算份额压住
-窗口、陈旧前沿不占份额、不预取的前沿不占份额）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
+窗口、陈旧前沿不占份额、不预取的前沿不占份额，和上一小节那四条浪费 + `wasted_pct` 的口径表）；`scripts/fuse_page_cache.sh` 的 PREFETCH（
 两层 generation 检查一起消融时变红）。份额那三条的消融各自独立，每次只红自己那条：把上界换回
 `window_bytes()` → `a_fronts_window_is_capped_by_its_share_of_the_budget` 红（64 MiB 对期望的
 48 MiB）；去掉时效过滤 → `a_front_nobody_has_read_for_the_idle_time_takes_no_share` 红（112 MiB
 对 160 MiB）；把 `prefetching()` 从计数里去掉 → `fronts_that_are_not_prefetching_take_no_share` 红。
+浪费那两条也各自可证伪：同一个"上界换回 `window_bytes()`"还红
+`the_overshoot_of_a_crowded_front_is_its_share_not_the_window`（32 MiB 对 16 MiB —— 那条前沿只读了
+32 MiB，所以过冲是 32 不是整窗），去掉 `.min(file_size)` 红 `a_reader_that_reaches_the_end_of_the_file_wastes_nothing`
+（计划越过 EOF，那个 `size - block` 直接下溢 panic）。
 
 ### 新 inode 的属主（`meta::Creator`）
 
