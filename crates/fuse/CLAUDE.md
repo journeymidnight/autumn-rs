@@ -692,10 +692,35 @@ mmap 缺页按页缓存预读窗口（bdi `read_ahead_kb`）以缺页处为中�
 - **没有自适应回路**（用户 2026-12-12 定）：最优点尖且非单调（见下表，4 MiB 单核最好、九核崩掉），
   拐点落在单核与多核之间，而控制器唯一能用的信号（吞吐）在真实节点上被 JIT、别人的 I/O、页缓存
   污染。一次性写还可消融，"它在别人的节点上收敛对了"不可测。
-守卫：`readahead.rs` 单测 3 条（mountinfo 解析含八进制转义、多字节路径、叠加挂载；三种 sysfs 原因
-各自可分含悬空链接；可写时真的写进去且读回）；真挂载两项（bdi 读回 2048；只读 `/sys` 下挂载可用 +
-WARN）；三处消融（时机挪进 INIT → 读回 128；字节解码改回 `char` → 多字节那条断言红；去掉
-`canonicalize` → 相对挂载点下窗口留 128）。
+- **挂载期间窗口可查**：`set_window` 解析出 bdi 号后把 `read_ahead_kb` 的路径记进进程级
+  `WINDOW_FILE`，`current_kb()` **每次现读**（不缓存写进去的值：同一个文件运维、节点侧
+  DaemonSet 都在写，ops.md 正是这么教的，而内核也可能没留下请求的值）。两处报它：10 s 的
+  `daemon readahead` 计数行多一个 `window_kb` 字段（那些计数基本是窗口的函数，128 KiB 的挂载和
+  慢集群在这行里长得一样），外加一个 600 s 的周期报告
+  `readahead: kernel window for this mount`，带 `path` / `requested_kb` / `effective_kb`，所以任何一段
+  较近的日志里都有当前值，而不是只有挂载那一瞬间打的那行。**没解析出 bdi 也照打**
+  （`path=unresolved effective_kb=unknown`：INIT 后还没来过请求，或本挂载不在 mountinfo 里）——这样
+  "一行都没有"才只剩旧二进制或进程已死两种解释，而那正是静默留在 128 KiB 的另一半。读不出来是
+  `unknown`，不是 0。
+  `--readahead-kb 0` 仍然解析并记下 bdi（**报告不是设置**），只是不写、且失败一声不吭。
+- **为什么不是 xattr**（挂载上 `getfattr` 是更顺手的查询口）：一实现 `getxattr`，内核就不再缓存
+  `no_getxattr`，写路径上的 `security.capability` 查询会变成每次写一个 FUSE 请求——而这条链正是
+  花了很多力气缩短的。日志行不花请求。
+守卫：`readahead.rs` 单测 4 条（mountinfo 解析含八进制转义、多字节路径、叠加挂载；三种 sysfs 原因
+各自可分含悬空链接；可写时真的写进去且读回；**报告跟着文件走**：写进 2048 后外部改成 512，读出 512，
+无法解析和文件没了都是 `unknown`）；真挂载 `crates/manager/tests/fuse_readahead_window.rs`（写一次
+再换一个挂载冷读 16 MiB——页缓存靠重挂载清掉，只有到得了守护进程的读才动预取计数；背着守护进程把
+bdi 改成 1024，下一条计数行必须报 1024；另一条腿 `--readahead-kb 0` 必须报内核的 128 且不打"window
+set"那行）；600 s 那行按手工核实（临时改 5 s 跑同一个测试，日志里 `requested_kb=2048
+effective_kb=1024`）。消融各自为红：报告回显请求值（报 2048）、计数行去掉字段、不记 bdi 路径
+（`unknown`）、`kb == 0` 提前返回（`unknown`）；以及更早的三处（时机挪进 INIT → 读回 128；字节解码
+改回 `char` → 多字节那条断言红；去掉 `canonicalize` → 相对挂载点下窗口留 128）。
+**客户端模板**：窗口要真到得了集群，还得容器里挂着 bdi 目录。`deploy/k8s/fuse-client.yaml` 是参考
+清单（不在 kustomization 里：客户端不是集群的一部分），`deploy/k8s/validate.sh` 查"跑 fuse 角色的容器
+必须把 `/sys/devices/virtual/bdi` 读写挂进来，privileged 的容器除外（它自己的 `/sys` 就是读写的）"
+——缺了它挂载照常跑，只多一条 WARN，却丢掉约三分之一的读吞吐（mmap 加载器更多）；`/dev/fuse` 和
+`SYS_ADMIN` 缺了是响亮失败，所以不查。检测认两种形状：`args: ["fuse"]`，以及起一个 shell 在 app 旁边
+拉起 `autumn-fuse`（ops.md 两种都给了）。
 
 `max_background` 64 / 拥塞阈值 48：一窗按 ≤1 MiB 的后台 READ 发出，fuser 默认 16/12 时
 超过 12 个在途内核就不再发异步预读。同为 16 MiB 窗口，HEAD（16/12）655–659 vs 本构建

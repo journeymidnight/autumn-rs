@@ -1718,10 +1718,61 @@ containers:
       privileged: true            # or capabilities.add:[SYS_ADMIN] + /dev/fuse device
     volumeMounts:
       - { name: cred, mountPath: /etc/autumn/cred, readOnly: true }
+      - { name: bdi, mountPath: /sys/devices/virtual/bdi }   # the readahead window
+volumes:
+  - { name: bdi, hostPath: { path: /sys/devices/virtual/bdi, type: Directory } }
 ```
 
 It costs privileged on the whole container; prefer the S3 gateway for clients
 that already speak S3.
+
+**`deploy/k8s/fuse-client.yaml` is the reference client**, and
+`deploy/k8s/validate.sh` checks the one thing in it whose absence is silent: a
+container running the fuse role must have `/sys/devices/virtual/bdi` mounted
+read-write. Without it the mount comes up, serves everything, logs one WARN and
+gives up about a third of its read throughput — six client pods in one
+deployment ran a day that way. `/dev/fuse` and `SYS_ADMIN` are not checked because a template
+missing those fails outright. Run the same rule against your own template:
+
+```bash
+python3 - your-client.yaml <<'PY'
+import sys, yaml
+BDI, seen, bad = "/sys/devices/virtual/bdi", 0, False
+for d in (d for d in yaml.safe_load_all(open(sys.argv[1])) if d):
+    spec = ((d.get("spec") or {}).get("template") or {}).get("spec") or d.get("spec") or {}
+    vols = {v["name"]: v for v in (spec.get("volumes") or [])}
+    for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+        # Both shapes above: the role, and a shell that launches the binary.
+        words = " ".join((c.get("command") or []) + (c.get("args") or []))
+        if (c.get("args") or [None])[0] != "fuse" and "autumn-fuse" not in words:
+            continue
+        seen += 1
+        m = next((m for m in (c.get("volumeMounts") or []) if m.get("mountPath") == BDI), None)
+        ok = (m and not m.get("readOnly")
+              and (vols.get(m["name"], {}).get("hostPath") or {}).get("path") == BDI) \
+             or ((c.get("securityContext") or {}).get("privileged") is True and not m)
+        bad = bad or not ok
+        print(("OK   " if ok else "FAIL ") + f"{c.get('name')}: {BDI}")
+if not seen:
+    print("FAIL no container runs autumn-fuse — the check matched nothing")
+sys.exit(1 if bad or not seen else 0)
+PY
+```
+
+**What the container needs before any of that matters.** A mount needs
+`CAP_SYS_ADMIN` and a usable `/dev/fuse`, and a `hostPath` of the device is not
+by itself enough: runc's default device allowlist for a NON-privileged container
+does not include char 10:229, so `open("/dev/fuse")` returns `EPERM`, and the
+default AppArmor profile denies `mount` (runc's documented defaults — not
+measured here). So either the cluster hands the device and the mount syscall out
+— a device plugin, a RuntimeClass or a profile that allows them, which is what a
+cluster already running FUSE clients has — or the pod runs `privileged: true`.
+Privileged also gives the container a read-write `/sys`, so the bdi volume above
+becomes unnecessary, and the rule above skips a privileged container for exactly
+that reason. A cluster that permits neither has no mount at all: use the S3
+gateway or the client SDK there. **All of these fail loudly** — the daemon exits,
+or the mountpoint never appears — which is why the one thing worth a template
+check is the window.
 
 **The sidecar form needs something from the NODE that many clusters do not
 give you.** Check before designing around it — from a privileged pod:
@@ -1748,11 +1799,13 @@ containers:
     volumeMounts:
       - { name: mnt, mountPath: /mnt/autumn, mountPropagation: Bidirectional }
       - { name: cred, mountPath: /etc/autumn/cred, readOnly: true }
+      - { name: bdi, mountPath: /sys/devices/virtual/bdi }   # the readahead window
   - name: app
     volumeMounts:
       - { name: mnt, mountPath: /mnt/autumn, mountPropagation: HostToContainer }
 volumes:
   - { name: mnt, emptyDir: {} }
+  - { name: bdi, hostPath: { path: /sys/devices/virtual/bdi, type: Directory } }
 ```
 
 The propagation pair is what makes the sidecar's mount visible to the app
@@ -1857,7 +1910,8 @@ to hang on a stale FUSE mount, so the recovery check would itself wedge the
 replacement container. It reads `/proc/mounts` (pure VFS metadata, never blocks)
 and unmounts lazily (`fusermount3 -uz`). Env → flag: `AUTUMN_MANAGER`, `AUTUMN_FUSE_MOUNTPOINT`,
 `AUTUMN_CREDENTIAL_FILE`, `AUTUMN_FUSE_DIRECT_READ`, `AUTUMN_FUSE_ALLOW_OTHER`,
-`AUTUMN_FUSE_READ_IO_THREADS`, `AUTUMN_FUSE_DIR_DELEGATION`.
+`AUTUMN_FUSE_READ_IO_THREADS`, `AUTUMN_FUSE_DIR_DELEGATION`,
+`AUTUMN_FUSE_READAHEAD_KB`.
 
 **Reads go through the kernel page cache, and cached pages survive a reopen**
 (`FOPEN_KEEP_CACHE`) unless the file may have changed: an open that finds this
@@ -1884,6 +1938,30 @@ INFO  readahead: kernel window set for this mount
 WARN  readahead: the bdi window is not writable (a container's /sys is read-only
       unless privileged) bdi=0:335 error=Read-only file system (os error 30) requested_kb=2048
 ```
+
+**What a running mount's window IS** — the daemon reads the attribute back every
+time it reports it, so both of these are the current value and not what the
+daemon once asked for (an operator, a node-side DaemonSet or the kernel itself
+can have left something else):
+
+```
+# every 10 s, while reads are moving (needs the daemon's own readahead on)
+INFO daemon readahead hits=4088 waits=753 … held_mib=0 window_kb=2048
+# every 10 minutes, on every mount
+INFO readahead: kernel window for this mount
+     path=/sys/devices/virtual/bdi/0:334/read_ahead_kb requested_kb=2048 effective_kb=2048
+```
+
+So a fleet check is one grep — `grep -h 'kernel window for this mount' */fuse.log
+| grep -v 'effective_kb=2048'` — and because that line is printed whatever the
+daemon knows, a mount missing it altogether is younger than ten minutes, dead, or
+running a build from before the line existed, which is the other half of how a
+pod ends up silently at 128 KiB. `effective_kb=unknown` means the daemon cannot
+read the attribute: `path=unresolved` with it says the bdi was never resolved (no
+request since INIT, or this mount is not in `/proc/self/mountinfo`), and a real
+path with it says the attribute is gone or unreadable. Either way the window is
+whatever the kernel set, 128 KiB. `--readahead-kb 0` writes nothing and still
+reports.
 
 **A container whose `/sys` is read-only** (every non-privileged one) has three
 ways out, in order of how little they ask for:
@@ -2041,12 +2119,14 @@ what its readahead did:
 ```
 INFO daemon readahead hits=4088 waits=753 misses=8 admitted=1160 refused=0
      failed=0 fetched_mib=4484 wasted_mib=372 wasted_pct=8.2 held_mib=0
+     window_kb=2048
 ```
 
 `hits`/`waits`/`misses` are READs answered from a block, waiting on one being
 fetched, and not covered; `refused` counts blocks the budget would not hold
-(those READs go to the cluster, nothing waits on the budget). Two fields need
-care:
+(those READs go to the cluster, nothing waits on the budget). `window_kb` is the
+kernel window these counters are mostly a function of, read back at print time
+(above). Two fields need care:
 
 - **`wasted_pct`, not `wasted_mib`, is the number to judge by.** The absolute
   waste scales with the bytes read and with how far ahead each front reads, so

@@ -271,6 +271,11 @@ fn spawn_prefetch_sweeper(cache: Arc<PrefetchCache>) {
                     wasted_mib = s.wasted_bytes >> 20,
                     wasted_pct = s.wasted_pct(),
                     held_mib = cache.used() >> 20,
+                    // The kernel's window, read now: these counters are mostly
+                    // a function of it, and a mount back at 128 KiB (an old
+                    // binary, a pod without the bdi mount) reads the same as a
+                    // slow cluster without it.
+                    window_kb = %crate::readahead::current_display(),
                     "daemon readahead"
                 );
                 logged = s;

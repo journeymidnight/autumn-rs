@@ -294,6 +294,9 @@ fn main() -> Result<()> {
                 // runtime and reference state.held_leases /
                 // state.invalidations via Rc<RefCell<…>>.
                 dispatch::spawn_lease_background_tasks(&state, Some(invalidator));
+                // Reports the kernel readahead window periodically; the mount
+                // sets it on its first request after INIT.
+                autumn_fuse::readahead::spawn_reporter();
 
                 let sync_interval =
                     Duration::from_secs(autumn_fuse::params().dirty_sync_secs.get());

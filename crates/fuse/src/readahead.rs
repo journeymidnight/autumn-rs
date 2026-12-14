@@ -48,30 +48,96 @@ enum NotSet {
     NotWritable(io::Error),
 }
 
+/// This mount's `read_ahead_kb`, remembered by `set_window` so the window can be
+/// reported later. Set even when the write failed: a read-only `/sys` stops the
+/// write and not the read.
+static WINDOW_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The window the kernel has for this mount NOW, or `None` while the daemon
+/// cannot read it (before the first request after INIT, or no bdi directory).
+///
+/// Read every time: what the daemon wrote at mount time is not evidence of what
+/// is in force now — an operator, a sidecar or a DaemonSet writes the same file.
+pub fn current_kb() -> Option<u64> {
+    read_kb(WINDOW_FILE.get()?)
+}
+
+/// The window for a log line: the number, or `unknown` — never the value the
+/// daemon asked for, which is what the line is there to be compared against.
+pub fn current_display() -> String {
+    current_kb().map_or_else(|| "unknown".to_string(), |kb| kb.to_string())
+}
+
+/// Report the window ten seconds in and every ten minutes after, so a mount's
+/// current value is in any recent slice of its log rather than only in the line
+/// it printed at mount time. Detached, like the prefetch sweeper: it ends with
+/// the runtime.
+///
+/// Not an xattr on the mount (the obvious query channel): implementing
+/// `getxattr` would un-cache the kernel's `no_getxattr`, after which the write
+/// path's `security.capability` lookup becomes a request per write — the chain
+/// this crate spent the most effort shortening. Not verified against the kernel
+/// source, which is why it is a reason not to try it rather than a measurement.
+/// A log line costs no request either way.
+pub fn spawn_reporter() {
+    compio::runtime::spawn(async {
+        // The first report comes early, so a pod that lives minutes still says
+        // what its window is, and the line is testable; then it is a slow
+        // heartbeat.
+        let mut next = std::time::Duration::from_secs(10);
+        loop {
+            compio::time::sleep(next).await;
+            next = std::time::Duration::from_secs(600);
+            // Printed even with no bdi resolved (no request since INIT, or this
+            // mount is not in mountinfo): a line saying `unresolved`/`unknown`
+            // is what makes "no line at all" mean an old build or a dead
+            // daemon, which is the other half of how a pod ends up at 128 KiB.
+            tracing::info!(
+                path = %WINDOW_FILE.get().map_or_else(|| "unresolved".to_string(), |f| f.display().to_string()),
+                requested_kb = crate::params().readahead_kb.get(),
+                effective_kb = %current_display(),
+                "readahead: kernel window for this mount"
+            );
+        }
+    })
+    .detach();
+}
+
 /// Set this mount's readahead window, or say why not. Called once, from the
 /// first request after INIT.
 pub fn set_window(mountpoint: &Path) {
     let kb = crate::params().readahead_kb.get();
-    if kb == 0 {
-        return;
-    }
+    // `0` leaves the window to the kernel and the operator. The bdi is still
+    // resolved and remembered — reporting the window is not setting it — and
+    // every failure below stays silent, because nothing was asked for.
+    let quiet = kb == 0;
     // Read as bytes: one mount elsewhere in the namespace whose path is not
     // UTF-8 would otherwise take the whole file down with it, and a lossy
     // conversion costs only the line it happens on.
     let mountinfo = match std::fs::read("/proc/self/mountinfo") {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => {
-            tracing::warn!(error = %e, "readahead: cannot read /proc/self/mountinfo; the window stays at the kernel default");
+            if !quiet {
+                tracing::warn!(error = %e, "readahead: cannot read /proc/self/mountinfo; the window stays at the kernel default");
+            }
             return;
         }
     };
     let Some(id) = bdi_id(&mountinfo, mountpoint) else {
-        tracing::warn!(
-            mountpoint = %mountpoint.display(),
-            "readahead: this mount is not in /proc/self/mountinfo; the window stays at the kernel default"
-        );
+        if !quiet {
+            tracing::warn!(
+                mountpoint = %mountpoint.display(),
+                "readahead: this mount is not in /proc/self/mountinfo; the window stays at the kernel default"
+            );
+        }
         return;
     };
+    if WINDOW_FILE.set(Path::new(BDI_DIR).join(&id).join("read_ahead_kb")).is_err() {
+        tracing::warn!("readahead: the bdi file is already remembered");
+    }
+    if quiet {
+        return;
+    }
     match apply(Path::new(BDI_DIR), &id, kb) {
         Ok((path, effective)) => {
             // Say "unknown" rather than echo the request: reading back what the
@@ -113,10 +179,14 @@ fn apply(dir: &Path, id: &str, kb: u64) -> Result<(PathBuf, Option<u64>), NotSet
             _ => NotSet::NotWritable(e),
         });
     }
-    let effective = std::fs::read_to_string(&file)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let effective = read_kb(&file);
     Ok((file, effective))
+}
+
+/// The number in a `read_ahead_kb` file, or `None` when it cannot be read or
+/// does not parse.
+fn read_kb(file: &Path) -> Option<u64> {
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
 }
 
 /// The `major:minor` of the mount at `path`, from the text of
@@ -245,5 +315,26 @@ mod tests {
         assert_eq!(path, f);
         assert_eq!(effective, Some(2048));
         assert_eq!(std::fs::read_to_string(&f).unwrap().trim(), "2048");
+    }
+
+    #[test]
+    fn the_window_is_read_from_the_file_every_time_it_is_reported() {
+        let s = Scratch::new("readback");
+        let bdi = s.0.join("bdi");
+        std::fs::create_dir_all(bdi.join("0:336")).unwrap();
+        let f = bdi.join("0:336").join("read_ahead_kb");
+        std::fs::write(&f, "128\n").unwrap();
+        assert_eq!(apply(&bdi, "0:336", 2048).expect("written").1, Some(2048));
+
+        // Somebody else writes the same file (an operator, a node-side
+        // DaemonSet — ops.md tells them to). What the daemon reports has to
+        // follow the file, not echo what it once asked for.
+        std::fs::write(&f, "512\n").unwrap();
+        assert_eq!(read_kb(&f), Some(512));
+
+        std::fs::write(&f, "garbage\n").unwrap();
+        assert_eq!(read_kb(&f), None, "unparsable reads as unknown, not as 0");
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(read_kb(&f), None, "gone");
     }
 }

@@ -79,6 +79,44 @@ for f, d in docs:
     if kind in ("StatefulSet", "Job", "Deployment"):
         workloads.append((kind, d))
 
+# A mount reaches a cluster through a client template, and the one volume whose
+# absence is SILENT is the bdi directory: without it the daemon's window write
+# fails with a WARN nobody reads and the mount serves every read at the kernel's
+# 128 KiB (about a third of the read throughput on a network path). A privileged
+# container needs no such volume — its own /sys is read-write. /dev/fuse and
+# CAP_SYS_ADMIN are not checked: a mount without those fails outright.
+#
+# Every kind, both container lists, and the script form as well as the role
+# form: the fuse role is run as `args: ["fuse"]`, and also as a shell that
+# launches `autumn-fuse` beside an app (docs/ops.md shows both).
+BDI = "/sys/devices/virtual/bdi"
+fuse_containers = 0
+for f, d in docs:
+    name = (d.get("metadata") or {}).get("name") or f
+    spec = ((d.get("spec") or {}).get("template") or {}).get("spec") or d.get("spec") or {}
+    vols = {v["name"]: v for v in (spec.get("volumes") or [])}
+    for c in (spec.get("containers") or []) + (spec.get("initContainers") or []):
+        words = " ".join((c.get("command") or []) + (c.get("args") or []))
+        if (c.get("args") or [None])[0] != "fuse" and "autumn-fuse" not in words:
+            continue
+        fuse_containers += 1
+        who = f"{name}/{c.get('name')}"
+        mount = next((m for m in (c.get("volumeMounts") or []) if m.get("mountPath") == BDI), None)
+        if (c.get("securityContext") or {}).get("privileged") is True and not mount:
+            ok(f"{who}: privileged, so its own /sys is read-write")
+        elif not mount:
+            bad(f"{who}: runs the fuse role without {BDI} mounted — the readahead window silently stays at the kernel default")
+        elif mount.get("readOnly"):
+            bad(f"{who}: {BDI} is mounted readOnly; the daemon writes read_ahead_kb under it")
+        elif (vols.get(mount["name"], {}).get("hostPath") or {}).get("path") != BDI:
+            bad(f"{who}: volume {mount['name']!r} is not a hostPath of {BDI}")
+        else:
+            ok(f"{who}: the fuse role mounts {BDI} read-write")
+# A check that matches no container passes everything. fuse-client.yaml is the
+# manifest it is meant to match.
+if fuse_containers == 0:
+    bad("no manifest runs the fuse role; fuse-client.yaml is the reference a field template is checked against")
+
 # volumeClaimTemplate storageClassName (when set) must resolve to a StorageClass
 # shipped in the base (an omitted class = cluster default, which is allowed).
 for kind, d in workloads:
@@ -235,10 +273,15 @@ echo "== role args match entrypoint dispatch =="
 python3 - "$HERE" <<'PY' || fail=1
 import sys, os, glob, yaml, re
 here = sys.argv[1]
-# roles the entrypoint dispatches on
+# The roles the entrypoint dispatches on, read out of the dispatch itself: a
+# list hardcoded here rejects a correct manifest as soon as the entrypoint grows
+# a role, so the only safe copy of it is the entrypoint's own.
 ep = open(os.path.join(here, "docker", "entrypoint.sh")).read()
-roles = set(re.findall(r'^\s*(manager|extent-node|ps|bootstrap)\)\s', ep, re.M))
+block = re.search(r'case "\$\{1:-\}" in(.*?)\nesac', ep, re.S)
+roles = set(re.findall(r'^\s+([a-z0-9-]+)\)', block.group(1), re.M)) if block else set()
 rc = 0
+if not {"manager", "extent-node", "ps", "bootstrap", "fuse"} <= roles:
+    print(f"  FAIL: could not read the entrypoint's roles from its dispatch (got {sorted(roles)})"); rc = 1
 for f in glob.glob(os.path.join(here, "*.yaml")):
     for d in yaml.safe_load_all(open(f)):
         if not d: continue

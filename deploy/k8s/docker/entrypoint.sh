@@ -437,6 +437,11 @@ run_fuse() {
     # (write-behind off, the default).
     [[ -n "${AUTUMN_FUSE_DIR_DELEGATION:-}" ]] \
         && args+=(--dir-delegation "$AUTUMN_FUSE_DIR_DELEGATION")
+    # The kernel readahead window in KiB (binary default 2048; 0 leaves the
+    # kernel's own). Needs /sys/devices/virtual/bdi mounted read-write — see
+    # fuse-client.yaml; without it the daemon logs one WARN and serves on.
+    [[ -n "${AUTUMN_FUSE_READAHEAD_KB:-}" ]] \
+        && args+=(--readahead-kb "$AUTUMN_FUSE_READAHEAD_KB")
 
     log "exec autumn-fuse ${args[*]}"
     exec autumn-fuse "${args[@]}"

@@ -68,6 +68,10 @@ name = "fuse_umount_exit"
 required-features = ["fuse-tests"]
 
 [[test]]
+name = "fuse_readahead_window"
+required-features = ["fuse-tests"]
+
+[[test]]
 name = "fuse_lease_loss"
 required-features = ["fuse-tests"]
 

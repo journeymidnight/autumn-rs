@@ -1,0 +1,110 @@
+# A CLIENT, not part of the cluster: this is the reference pod spec for a
+# POSIX mount of `fs/`, and it is deliberately NOT in kustomization.yaml —
+# `kubectl apply -k deploy/k8s` brings up the cluster, mounts are applied where
+# they are wanted (`kubectl apply -f deploy/k8s/fuse-client.yaml`).
+#
+# It exists because the daemon's own settings are not enough on their own: a
+# mount reaches the field through a template, and a template missing one volume
+# gives up about a third of its read throughput WITHOUT failing — six client pods
+# once ran a day at the kernel's 128 KiB default. `validate.sh` checks the one
+# that is silent (the bdi directory); the rest fail loudly.
+#
+# Before applying it: set the image to your registry (this file is outside the
+# kustomization, so nothing rewrites `autumn-rs:latest` for you), and fill in the
+# credential below if the cluster runs authz — the k8s default.
+#
+# To give an application container the mount instead of running it here, make
+# this container a sidecar of that pod, mount an `emptyDir` at the mountpoint
+# with `mountPropagation: Bidirectional` here and `HostToContainer` there, keep
+# the volumes below, and note that Bidirectional needs `privileged: true` (the
+# API server rejects it otherwise) and a node whose kubelet has a shared root
+# mount — docs/ops.md shows how to check for one.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: autumn-fuse-client
+  namespace: autumn
+  labels:
+    app.kubernetes.io/name: autumn
+    app.kubernetes.io/component: fuse-client
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: autumn
+      app.kubernetes.io/component: fuse-client
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: autumn
+        app.kubernetes.io/component: fuse-client
+    spec:
+      # On SIGTERM the daemon stops its invalidations, flushes dirty inodes and
+      # unmounts lazily; a SIGKILL in that window can leave a zombie whose
+      # mountpoint answers nothing, so give it room.
+      terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
+      containers:
+        - name: autumn-fuse
+          image: autumn-rs:latest
+          imagePullPolicy: IfNotPresent
+          args: ["fuse"]
+          envFrom:
+            - configMapRef: { name: autumn-config }   # AUTUMN_MANAGER, AUTUMN_TRANSPORT
+          env:
+            - name: AUTUMN_FUSE_MOUNTPOINT
+              value: /mnt/autumn
+            # The kernel readahead window, in KiB (default 2048, `0` leaves the
+            # kernel's own). On a network path it is worth about a third of
+            # this mount's read throughput, and most of an mmap loader's; the
+            # daemon writes it to the bdi volume below.
+            - name: AUTUMN_FUSE_READAHEAD_KB
+              value: "2048"
+            # REQUIRED once the cluster runs authz (the k8s default): a
+            # credential minted for a principal whose grants cover `fs/`
+            # (docs/ops.md, "Deployment"). The daemon exits at startup without
+            # one — loud, unlike a missing window.
+            # - name: AUTUMN_CREDENTIAL_FILE
+            #   value: /etc/autumn/fs/credential
+          securityContext:
+            # Mounting needs CAP_SYS_ADMIN, and the device below needs a
+            # runtime that lets a non-privileged container open it — many do
+            # not, and then this has to be `privileged: true` instead. Both
+            # failures are loud; docs/ops.md ("What the container needs")
+            # has the whole story.
+            capabilities:
+              add: ["SYS_ADMIN"]
+          resources:
+            # The daemon's own readahead budget (--prefetch-mem-mb, default
+            # 1024) plus one registered buffer per read thread live in here.
+            requests: { cpu: "1", memory: "2Gi" }
+          volumeMounts:
+            - name: dev-fuse
+              mountPath: /dev/fuse
+            # THE SILENT ONE. The kernel resets this mount's readahead window to
+            # 128 KiB on every mount and FUSE INIT can only lower it, so the
+            # daemon writes the bdi attribute itself — which it can only do if
+            # the directory is here, read-write (the container's own /sys is
+            # read-only, usually a sysfs superblock of its own; a read-write
+            # bind over it writes through either way). Without it the mount
+            # works and logs one WARN, and reads
+            # stay at the kernel default. `/sys/class/bdi` is NOT a substitute:
+            # its entries are symlinks into this directory.
+            - name: bdi
+              mountPath: /sys/devices/virtual/bdi
+            # - name: fs-credential
+            #   mountPath: /etc/autumn/fs
+            #   readOnly: true
+      volumes:
+        - name: dev-fuse
+          hostPath:
+            path: /dev/fuse
+            type: CharDevice
+        - name: bdi                       # the volumeMount above omits
+          hostPath:                       # readOnly, so the daemon can write
+            path: /sys/devices/virtual/bdi
+            type: Directory
+        # - name: fs-credential
+        #   secret:
+        #     secretName: autumn-fs-credential
+        #     defaultMode: 0400
