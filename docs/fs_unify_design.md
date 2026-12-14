@@ -42,7 +42,7 @@ tree — `FsState` connects with `scoped("fs")`).
 | `0x06` | `[0x06][meta_hash(parent)][0x02][parent_ino u64BE][name]` | `DirentValue { child_inode, file_type }` |
 | `0x03` | `[0x03][ino u64BE][logical_off u64BE]` | extent bytes, ≤ `MAX_EXTENT` = 8 MiB (non-striped file) |
 | `0x03` | `[0x03][lane u8][ino u64BE][logical_off u64BE]` | extent bytes of a lane-striped file |
-| `0x04` | `[0x04][field]` | superblock: `next_inode` (migration floor only), `schema_version`, `stripe_geom`, `rmtomb/[ino]` |
+| `0x04` | `[0x04][field]` | superblock: `next_inode` (the inode counter, §6), `schema_version`, `stripe_geom`, `rmtomb/[ino]` |
 
 Files: inline ≤ `INLINE_THRESHOLD` = 4 KiB in `InodeMeta.inline_data`; larger →
 variable extents keyed by logical offset (a range-scan of the extent prefix

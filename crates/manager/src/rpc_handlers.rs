@@ -165,41 +165,13 @@ impl AutumnManager {
         }
     }
 
-    /// Pipeline frame dispatch.
-    ///
-    /// **Pre-fix** this loop was sequential: `read frame → await
-    /// dispatch → write response → read next frame`. The await on
-    /// dispatch held off the next read. With long-poll handlers
-    /// (`handle_poll_invalidations` parks for `LONG_POLL_WAIT = 10 s`),
-    /// **every subsequent request on the same TCP conn waited for the
-    /// parked poll to return** — head-of-line blocking.
-    ///
-    /// The ioring daemon multiplexes all 8 sessions' lease RPCs
-    /// (8 × poll_invalidations + 8 × heartbeats) onto the single
-    /// `ClusterClient.mgr_conn`. The first poll parked for 10 s; the
-    /// 7 follow-up polls + every AcquireLease behind them stalled.
-    /// Daemon's 30 s client `--rpc-timeout-ms` fired, evicted the conn,
-    /// reconnected — but the 16 in-flight `mgr_call` futures still
-    /// each held an `Rc<RpcClient>` for their own 30 s wait. Daemon
-    /// accumulated **stale RpcClient instances (TCP fds) at ~0.15 conn/s**
-    /// (487 ESTABLISHED to manager observed after 90 min).
-    ///
-    /// **Post-fix**: every frame's dispatch runs in a detached task;
-    /// completed responses are funneled through an unbounded
-    /// `futures::channel::mpsc` to a dedicated writer task. Reader,
-    /// writer, and dispatchers all run concurrently on the same
-    /// compio runtime (thread-per-core, !Send is fine — no atomics
-    /// needed). Mirrors `partition-server::handle_ps_connection`
-    /// (Section 13.1) and `stream::extent_node::handle_connection`.
-    /// Response order is best-effort completion order (not request
-    /// order), which is correct: every frame carries its own
-    /// `req_id` and the client's `pending` map dispatches by id.
-    ///
-    /// Drop semantics: dropping `resp_tx` after the reader loop
-    /// exits signals the writer task to flush + exit. Detached
-    /// dispatch tasks for in-flight requests will silently fail
-    /// when they try to `unbounded_send` into the closed channel —
-    /// that's correct (client already gave up).
+    /// One task per frame; replies go through `resp_tx` to a single writer
+    /// task in completion order (the client matches them by `req_id`).
+    /// Handlers such as commit-length probes, extent allocation and merge
+    /// await etcd and extent nodes for seconds, and a sequential loop would
+    /// hold every later request on the connection behind them. When the
+    /// reader ends, dropping `resp_tx` lets the writer drain and exit; a
+    /// dispatch that finishes after that drops its reply.
     async fn handle_connection(conn: autumn_transport::Conn, mgr: AutumnManager) -> Result<()> {
         use futures::StreamExt;
         let peer = conn
