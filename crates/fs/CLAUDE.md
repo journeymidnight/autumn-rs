@@ -283,10 +283,12 @@ the metadata partitions by the inode's hash.
   (`write::buffer_cap`), so only a stream's first flush rewrites a unit and
   the rest pipeline (1 GiB appended to a 100-byte file: 555–616 MiB/s,
   aligned 603–626).
-  **Cost, open (user to decide)**: a unit is one value, so an append inside a
-  unit rewrites all of it — an fsync'd 100-byte append to a 7 MiB file 36 ms vs
-  0.28 ms in the single-partition layout; 300 `>>` appends to a 260 KB file
-  1.7 ms each on both. Unsynced appends pay it once per flush.
+  **Cost, accepted**: a unit is one value, so an append inside a unit rewrites
+  all of it — an fsync'd 100-byte append to a 7 MiB file 36 ms vs 0.28 ms in
+  the single-partition layout; 300 `>>` appends to a 260 KB file 1.7 ms each
+  on both. Unsynced appends pay it once per flush. Kept as is: the fs is not
+  meant to hold database files (small synced writes inside large files), and
+  splitting a unit into several extents or shrinking it was declined.
 - **The key bound** (`FileStripe.reach`): no extent key of the file lies at or
   past `max(size, reach)`. The keys are computed, so this bound is the only way
   to find what a crash leaves: extents of a shrink not yet deleted, and extents
