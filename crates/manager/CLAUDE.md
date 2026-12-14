@@ -155,7 +155,15 @@ Two bounds, the same ones the PS and the EN have, sized for the control plane:
 
 Both are needed because the manager runs NO CLIENT_AUTH: a Client connection
 carries no credential, and a frame asking for routing is answered with a whole
-routing table, so request bytes amplify into reply bytes. The cap is
+routing table, so request bytes amplify into reply bytes. A Client may send
+five opcodes (`version_hello.rs`, `client_hello::is_client_surface_mgr_msg`):
+`get_client_regions`, `get_regions`, `get_cluster_id`, `cluster_df` and
+`mint_token`. The first four answer with routing and capacity and ask nothing
+of the caller; `mint_token` carries its own principal and credential, checked
+in constant time against the principal DB. The surface reachable with no
+credential at all is therefore routing and capacity, and what limits it is
+these two bounds rather than an identity check — deliberately, so a client can
+find the cluster before it has one. The cap is
 `[runtime]` here and startup-only on the PS, because a cluster grows under a
 manager that is not restarted for it. Neither bounds a PEER's total: a peer may
 hold several connections and open more, as at the PS and the EN. What they
