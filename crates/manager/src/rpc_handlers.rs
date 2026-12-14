@@ -9,7 +9,7 @@ use autumn_common::AppError;
 use autumn_rpc::manager_rpc::*;
 use autumn_rpc::{Frame, FrameDecoder, HandlerResult, StatusCode};
 use bytes::Bytes;
-use compio::io::{AsyncRead, AsyncWriteExt};
+use compio::io::AsyncRead;
 use compio::BufResult;
 
 use std::rc::Rc;
@@ -20,6 +20,38 @@ use crate::persist::records::NodeRecord;
 use crate::persist::records::PartitionRecord;
 use crate::persist::records::StreamRecord;
 use crate::{AutumnManager, ConnPool, PendingDelete, PS_MEMBERS_PREFIX};
+
+/// What one read of a manager connection brought.
+enum MgrRead {
+    Data {
+        buf: Vec<u8>,
+        n: usize,
+        reader: autumn_transport::ReadHalf,
+    },
+    Eof,
+    Err {
+        e: std::io::Error,
+    },
+}
+
+/// One read of a connection, as a `'static` future: `handle_connection` races
+/// it against a reply and must be able to hold it across passes without
+/// dropping it, since io_uring keeps the buffer until the read completes.
+fn mgr_read(
+    mut reader: autumn_transport::ReadHalf,
+    buf: Vec<u8>,
+) -> futures::future::LocalBoxFuture<'static, MgrRead> {
+    use futures::FutureExt;
+    async move {
+        let BufResult(result, buf) = reader.read(buf).await;
+        match result {
+            Ok(0) => MgrRead::Eof,
+            Ok(n) => MgrRead::Data { buf, n, reader },
+            Err(e) => MgrRead::Err { e },
+        }
+    }
+    .boxed_local()
+}
 
 /// #6: RAII removal of a partition from `AutumnManager.split_inflight` on every
 /// exit path of `handle_multi_modify_split` (success + all early-return errors).
@@ -165,15 +197,29 @@ impl AutumnManager {
         }
     }
 
-    /// One task per frame; replies go through `resp_tx` to a single writer
-    /// task in completion order (the client matches them by `req_id`).
-    /// Handlers such as commit-length probes, extent allocation and merge
-    /// await etcd and extent nodes for seconds, and a sequential loop would
-    /// hold every later request on the connection behind them. When the
-    /// reader ends, dropping `resp_tx` lets the writer drain and exit; a
-    /// dispatch that finishes after that drops its reply.
+    /// One dispatch per frame, at most `--conn-inflight-cap` of them at once;
+    /// at the cap the loop stops reading, so a peer's frames wait in its own
+    /// transport instead of in this process. Handlers such as commit-length
+    /// probes, extent allocation and merge await etcd and extent nodes for
+    /// seconds, so they run concurrently rather than one after another, and
+    /// replies are written in completion order (the client matches them by
+    /// `req_id`).
+    ///
+    /// A dispatch runs in a DETACHED task and hands its reply back through a
+    /// oneshot; the queue holds the receivers. The cap is what bounds this
+    /// connection, not the task — a mutating handler (split, merge, an
+    /// allocation) writes etcd and then memory, and a future dropped between
+    /// the two would leave memory behind etcd until the next replay. So a
+    /// connection that goes away cancels nothing: its dispatches finish and
+    /// their replies are dropped.
+    ///
+    /// Replies are written with `write_reply`, which gives each write
+    /// `--reply-send-timeout-secs` to be taken; a peer that takes none has its
+    /// connection closed and the replies it held freed.
     async fn handle_connection(conn: autumn_transport::Conn, mgr: AutumnManager) -> Result<()> {
-        use futures::StreamExt;
+        use futures::future::{select, Either, LocalBoxFuture};
+        use futures::stream::FuturesUnordered;
+        use futures::{FutureExt, StreamExt};
         let peer = conn
             .peer_addr()
             .map(|a| a.to_string())
@@ -201,91 +247,167 @@ impl AutumnManager {
         if protocol.role == autumn_rpc::version_hello::Role::Client {
             decoder.set_max_payload(autumn_rpc::frame::CLIENT_CONTROL_MAX_PAYLOAD);
         }
-        let mut buf = vec![0u8; 64 * 1024];
-        let (resp_tx, mut resp_rx) = futures::channel::mpsc::unbounded::<Bytes>();
+        let mut inflight: FuturesUnordered<LocalBoxFuture<'static, Bytes>> = FuturesUnordered::new();
+        let mut tx_bufs: Vec<Bytes> = Vec::new();
+        let mut read_fut = Some(mgr_read(reader, vec![0u8; 64 * 1024]));
 
-        // Writer task: drain encoded responses, write to socket
-        // in completion order. Single writer = no concurrent
-        // `write_all` interleaving.
-        let writer_task = compio::runtime::spawn(async move {
-            while let Some(data) = resp_rx.next().await {
-                let BufResult(result, _) = writer.write_all(data).await;
-                if let Err(e) = result {
-                    tracing::warn!(error = %e, "manager writer task exit");
-                    break;
+        loop {
+            // (A) Take every reply that is ready.
+            loop {
+                match inflight.next().now_or_never() {
+                    // An empty reply is a dispatch whose task went away
+                    // without sending; an encoded frame is never empty.
+                    Some(Some(reply)) => {
+                        if !reply.is_empty() {
+                            tx_bufs.push(reply);
+                        }
+                    }
+                    // The queue is empty, or nothing is ready yet.
+                    Some(None) | None => break,
                 }
             }
-        });
 
-        let reader_result: Result<()> = async {
-            loop {
-                let BufResult(result, buf_back) = reader.read(buf).await;
-                buf = buf_back;
-                let n = result?;
-                if n == 0 {
-                    return Ok(());
+            // (B) Decode what has arrived, up to the cap. A frame left
+            // buffered here is decoded by a later pass, once a reply has
+            // freed a slot; the bytes behind it stay in the peer's transport.
+            let cap = mgr.params().conn_inflight_cap.get();
+            Self::push_frames(&mut decoder, &mgr, &protocol, &mut inflight, &mut tx_bufs, cap)?;
+
+            // (C) Write what is ready, one vectored write.
+            if !tx_bufs.is_empty() {
+                let bufs = std::mem::take(&mut tx_bufs);
+                let timeout = Duration::from_secs(mgr.params().reply_send_timeout_secs.get());
+                if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, timeout).await {
+                    if e.kind() == std::io::ErrorKind::TimedOut {
+                        tracing::warn!(peer = %peer, error = %e, "closed a connection that takes no replies");
+                    }
+                    return Err(e.into());
                 }
+            }
 
-                decoder.feed(&buf[..n]);
-
-                loop {
-                    match decoder.try_decode().map_err(|e| anyhow::anyhow!(e))? {
-                        Some(frame) if frame.req_id != 0 => {
-                            let req_id = frame.req_id;
-                            let msg_type = frame.msg_type;
-                            let payload = frame.payload;
-                            if let Err(e) = protocol.check_opcode(msg_type) {
-                                let reply = Frame::error(
-                                    req_id,
-                                    msg_type,
-                                    autumn_rpc::RpcError::encode_status(
-                                        StatusCode::PermissionDenied,
-                                        &e.to_string(),
-                                    ),
-                                );
-                                let _ = resp_tx.unbounded_send(reply.encode());
-                                continue;
+            // (D) Wait for what can make progress. At the cap only a reply
+            // can, and the decoder may still hold frames, so the read is not
+            // raced: reading more would only buffer bytes nothing may decode.
+            let at_cap = inflight.len() >= cap;
+            if inflight.is_empty() {
+                // Idle: `push_frames` stops early only at the cap, and the cap
+                // is at least 1 (the flag's range), so an empty queue means
+                // the decoder ran dry and only bytes help.
+                let rfut = read_fut.take().expect("the read future is held while idle");
+                match rfut.await {
+                    MgrRead::Eof => return Ok(()),
+                    MgrRead::Err { e } => return Err(e.into()),
+                    MgrRead::Data { buf, n, reader } => {
+                        decoder.feed(&buf[..n]);
+                        read_fut = Some(mgr_read(reader, buf));
+                    }
+                }
+                continue;
+            }
+            if at_cap {
+                if let Some(reply) = inflight.next().await {
+                    if !reply.is_empty() {
+                        tx_bufs.push(reply);
+                    }
+                }
+                continue;
+            }
+            let rfut = read_fut.take().expect("the read future is held while reading");
+            match select(rfut, Box::pin(inflight.next())).await {
+                Either::Left((read, _dropped)) => match read {
+                    MgrRead::Eof => {
+                        // Answer what is still in flight before going: the
+                        // peer may have closed its sending half alone.
+                        while let Some(reply) = inflight.next().await {
+                            if !reply.is_empty() {
+                                tx_bufs.push(reply);
                             }
-                            // Keepalive: answered in the decode loop, never
-                            // spawned, so it proves this loop is reading.
-                            if msg_type == autumn_rpc::MSG_TYPE_PING {
-                                let pong = Frame::response(req_id, msg_type, Bytes::new());
-                                // best-effort, like every reply here: a closed
-                                // `resp_rx` means the connection is gone.
-                                let _ = resp_tx.unbounded_send(pong.encode());
-                                continue;
-                            }
-                            let mgr_c = mgr.clone();
-                            let tx = resp_tx.clone();
-                            compio::runtime::spawn(async move {
-                                let resp_frame = match mgr_c.dispatch(msg_type, payload).await {
-                                    Ok(p) => Frame::response(req_id, msg_type, p),
-                                    Err((code, message)) => {
-                                        let p = autumn_rpc::RpcError::encode_status(code, &message);
-                                        Frame::error(req_id, msg_type, p)
-                                    }
-                                };
-                                // best-effort send: if resp_rx already
-                                // dropped (conn closed), the dispatch's
-                                // work is wasted but no error to
-                                // propagate.
-                                let _ = tx.unbounded_send(resp_frame.encode());
-                            })
-                            .detach();
                         }
-                        Some(_) => continue,
-                        None => break,
+                        if !tx_bufs.is_empty() {
+                            let bufs = std::mem::take(&mut tx_bufs);
+                            let timeout = Duration::from_secs(mgr.params().reply_send_timeout_secs.get());
+                            if let Err(e) = autumn_rpc::client::write_reply(&mut writer, bufs, timeout).await {
+                                if e.kind() == std::io::ErrorKind::TimedOut {
+                                    tracing::warn!(peer = %peer, error = %e, "closed a connection that takes no replies");
+                                } else {
+                                    tracing::debug!(peer = %peer, error = %e, "replies after EOF not written");
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    MgrRead::Err { e } => return Err(e.into()),
+                    MgrRead::Data { buf, n, reader } => {
+                        decoder.feed(&buf[..n]);
+                        read_fut = Some(mgr_read(reader, buf));
+                    }
+                },
+                Either::Right((reply, rfut_back)) => {
+                    // Dropping the `next()` wrapper leaves the queue itself
+                    // untouched; the read future is kept for the next pass.
+                    read_fut = Some(rfut_back);
+                    if let Some(reply) = reply.filter(|r| !r.is_empty()) {
+                        tx_bufs.push(reply);
                     }
                 }
             }
         }
-        .await;
+    }
 
-        // Reader exited (EOF or err) → close resp_tx so writer drains
-        // remaining responses and exits.
-        drop(resp_tx);
-        let _ = writer_task.await;
-        reader_result
+    /// Decode buffered frames and start each one's dispatch, while the
+    /// connection is below `cap`. A ping and a refused opcode are answered
+    /// here, taking no slot: the ping proves this loop is reading, which at
+    /// the cap it is not.
+    fn push_frames(
+        decoder: &mut FrameDecoder,
+        mgr: &AutumnManager,
+        protocol: &autumn_rpc::version_hello::Negotiated,
+        inflight: &mut futures::stream::FuturesUnordered<futures::future::LocalBoxFuture<'static, Bytes>>,
+        tx_bufs: &mut Vec<Bytes>,
+        cap: usize,
+    ) -> Result<()> {
+        use futures::FutureExt;
+        while inflight.len() < cap {
+            let Some(frame) = decoder.try_decode().map_err(|e| anyhow::anyhow!(e))? else {
+                break;
+            };
+            if frame.req_id == 0 {
+                continue;
+            }
+            let req_id = frame.req_id;
+            let msg_type = frame.msg_type;
+            let payload = frame.payload;
+            if let Err(e) = protocol.check_opcode(msg_type) {
+                let reply = Frame::error(
+                    req_id,
+                    msg_type,
+                    autumn_rpc::RpcError::encode_status(StatusCode::PermissionDenied, &e.to_string()),
+                );
+                tx_bufs.push(reply.encode());
+                continue;
+            }
+            if msg_type == autumn_rpc::MSG_TYPE_PING {
+                tx_bufs.push(Frame::response(req_id, msg_type, Bytes::new()).encode());
+                continue;
+            }
+            let mgr_c = mgr.clone();
+            let (tx, rx) = futures::channel::oneshot::channel::<Bytes>();
+            compio::runtime::spawn(async move {
+                let resp_frame = match mgr_c.dispatch(msg_type, payload).await {
+                    Ok(p) => Frame::response(req_id, msg_type, p),
+                    Err((code, message)) => {
+                        let p = autumn_rpc::RpcError::encode_status(code, &message);
+                        Frame::error(req_id, msg_type, p)
+                    }
+                };
+                // A closed receiver means the connection is gone; the work
+                // is done either way.
+                let _ = tx.send(resp_frame.encode());
+            })
+            .detach();
+            inflight.push(async move { rx.await.unwrap_or_default() }.boxed_local());
+        }
+        Ok(())
     }
 
     async fn dispatch(&self, msg_type: u8, payload: Bytes) -> HandlerResult {
@@ -9138,5 +9260,182 @@ mod merge_sources_tests {
         s.streams.get_mut(&10).unwrap().extent_ids.push(7);
         let e = sources.verify(&s).unwrap_err().to_string();
         assert!(e.contains("tail moved from fenced extent 6"), "{e}");
+    }
+}
+
+/// The connection loop's two bounds: how many requests of one connection are
+/// in flight at once, and how long a peer has to take its replies.
+#[cfg(test)]
+mod conn_bound_tests {
+    use super::*;
+    use autumn_rpc::version_hello::{Negotiated, Role, Service};
+    use compio::io::{AsyncRead, AsyncWriteExt};
+    use futures::stream::FuturesUnordered;
+
+    fn peer_protocol() -> Negotiated {
+        Negotiated {
+            role: Role::Peer,
+            service: Service::Manager,
+            remote_wire: autumn_rpc::WIRE_VERSION,
+            min_client: autumn_rpc::MIN_CLIENT_WIRE_VERSION,
+            max_client: autumn_rpc::WIRE_VERSION,
+            declared_version: autumn_rpc::WIRE_VERSION,
+        }
+    }
+
+    /// At the cap the loop leaves the rest of what it has read in the decoder,
+    /// so the bytes behind them stay in the peer's transport. Without the cap
+    /// every frame of a burst is dispatched at once.
+    #[test]
+    fn frames_past_the_cap_stay_in_the_decoder() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mgr = AutumnManager::new();
+            let protocol = peer_protocol();
+            let mut decoder = FrameDecoder::new();
+            for req_id in 1..=5u32 {
+                decoder.feed(&Frame::request(req_id, MSG_STATUS, Bytes::new()).encode());
+            }
+            let mut inflight = FuturesUnordered::new();
+            let mut tx_bufs = Vec::new();
+
+            AutumnManager::push_frames(&mut decoder, &mgr, &protocol, &mut inflight, &mut tx_bufs, 2).unwrap();
+            assert_eq!(inflight.len(), 2, "two admitted, three left in the decoder");
+
+            // A later pass takes what the cap held back, so nothing is lost.
+            AutumnManager::push_frames(&mut decoder, &mgr, &protocol, &mut inflight, &mut tx_bufs, 5).unwrap();
+            assert_eq!(inflight.len(), 5, "the frames held back are dispatched later");
+        });
+    }
+
+    /// A ping is answered without taking a slot: it is what proves to a client
+    /// that this loop is reading.
+    #[test]
+    fn a_ping_takes_no_slot() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mgr = AutumnManager::new();
+            let protocol = peer_protocol();
+            let mut decoder = FrameDecoder::new();
+            for req_id in 1..=3u32 {
+                decoder.feed(&Frame::request(req_id, autumn_rpc::MSG_TYPE_PING, Bytes::new()).encode());
+            }
+            let mut inflight = FuturesUnordered::new();
+            let mut tx_bufs = Vec::new();
+            AutumnManager::push_frames(&mut decoder, &mgr, &protocol, &mut inflight, &mut tx_bufs, 1).unwrap();
+            assert_eq!(inflight.len(), 0);
+            assert_eq!(tx_bufs.len(), 3, "answered in the decode pass");
+        });
+    }
+
+    /// The loop comes back for the frames the cap held: a burst of three on a
+    /// connection that admits one at a time is answered in full. Red when the
+    /// decode pass runs only after a read, which leaves the rest of a burst in
+    /// the decoder until more bytes happen to arrive.
+    #[test]
+    fn the_frames_the_cap_held_are_answered() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = compio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+
+            let mgr = AutumnManager::new();
+            mgr.params().conn_inflight_cap.set(1);
+            let conn = compio::runtime::spawn(AutumnManager::handle_connection(
+                autumn_transport::Conn::Tcp(server),
+                mgr.clone(),
+            ));
+            let mut client = crate::test_protocol::initiate_tcp(client, Service::Manager).await;
+
+            // One write: the whole burst is in the decoder at once and only
+            // one frame of it may be dispatched. Wider than the cap by enough
+            // that frames are left behind even if the read splits.
+            const BURST: u32 = 16;
+            let mut burst = Vec::new();
+            for req_id in 1..=BURST {
+                burst.extend_from_slice(&Frame::request(req_id, MSG_STATUS, Bytes::new()).encode());
+            }
+            client.write_all(burst).await.0.unwrap();
+
+            let answered = compio::time::timeout(Duration::from_secs(10), async {
+                let mut decoder = FrameDecoder::new();
+                let mut answered: Vec<u32> = Vec::new();
+                while answered.len() < BURST as usize {
+                    let BufResult(n, buf) = client.read(vec![0u8; 4096]).await;
+                    let n = n.unwrap();
+                    assert_ne!(n, 0, "the connection ended with {} of {BURST} answered", answered.len());
+                    decoder.feed(&buf[..n]);
+                    while let Some(frame) = decoder.try_decode().unwrap() {
+                        // A refused opcode is answered in the decode pass and
+                        // takes no slot: a burst answered that way would never
+                        // reach the path this test is about.
+                        assert!(!frame.is_error(), "every frame is dispatched, not refused");
+                        answered.push(frame.req_id);
+                    }
+                }
+                (answered, client)
+            })
+            .await;
+            let (mut answered, client) = answered.expect("every frame of the burst is answered");
+            answered.sort_unstable();
+            assert_eq!(answered, (1..=BURST).collect::<Vec<_>>());
+
+            // A peer that closes is an EOF, not an error.
+            drop(client);
+            let ended = compio::time::timeout(Duration::from_secs(10), conn)
+                .await
+                .expect("the connection ends when its peer closes");
+            assert!(matches!(ended, Ok(Ok(()))), "a closed peer is not an error: {ended:?}");
+        });
+    }
+
+    /// A peer that takes none of its replies has its connection closed, and
+    /// the replies it held are freed. Without the timeout the write waits for
+    /// the peer for as long as the peer cares to wait.
+    #[test]
+    fn a_peer_that_takes_no_replies_is_cut_off() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            // A small receive buffer on the peer: the replies it never reads
+            // fill the sockets within a few thousand pings.
+            let socket = compio::net::TcpSocket::new_v4().await.unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let client = socket.connect(listener.local_addr().unwrap()).await.unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+
+            let mgr = AutumnManager::new();
+            mgr.params().reply_send_timeout_secs.set(2);
+            let conn = compio::runtime::spawn(AutumnManager::handle_connection(
+                autumn_transport::Conn::Tcp(server),
+                mgr.clone(),
+            ));
+            let client = crate::test_protocol::initiate_tcp(client, Service::Manager).await;
+
+            // The pings are sent from a task of their own: once the loop stops
+            // taking replies it stops reading, and these writes block. The
+            // socket stays open — a peer that closed it would be an EOF, not a
+            // peer that takes nothing.
+            let mut writing = client.clone();
+            let started = std::time::Instant::now();
+            compio::runtime::spawn(async move {
+                for req_id in 1..=200_000u32 {
+                    let ping = Frame::request(req_id, autumn_rpc::MSG_TYPE_PING, Bytes::new());
+                    if writing.write_all(ping.encode()).await.0.is_err() {
+                        break; // closed under us, which is the point
+                    }
+                }
+            })
+            .detach();
+
+            let ended = compio::time::timeout(Duration::from_secs(20), conn)
+                .await
+                .expect("the connection still waits on a peer that takes nothing");
+            let took = started.elapsed();
+            let err = match ended {
+                Ok(Err(e)) => e,
+                other => panic!("the connection ended without the timeout: {other:?}"),
+            };
+            assert!(format!("{err:#}").contains("a reply piece was not taken"), "{err:#}");
+            assert!(took >= Duration::from_millis(1900), "cut off after {took:?}, before the timeout");
+            drop(client);
+        });
     }
 }

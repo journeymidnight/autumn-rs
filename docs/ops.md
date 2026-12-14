@@ -4263,6 +4263,26 @@ AUTUMN_TRANSPORT=ucx AUTUMN_BIND_HOST='[<roce-ip>]' UCX_TLS=rc_mlx5,tcp,self \
 grep 'is below --conn-inflight-cap' /tmp/autumn-rs-logs/ps.log   # one WARN
 ```
 
+The manager has the same two bounds on its own connections, sized for the
+control plane rather than for values: `autumn-manager --conn-inflight-cap`
+(default 256, runtime) requests of one connection in flight at once — at the
+cap it stops reading that connection, so the frames behind them wait in the
+peer's transport — and `--reply-send-timeout-secs` (default 30, runtime) for a
+peer to take each reply, past which the connection is closed and the replies it
+held are freed (`closed a connection that takes no replies`, with the peer).
+The cap is far above the PS's 16 and the extent node's 64 because what one peer
+pipelines here grows with the cluster, and a manager reply is a routing table or
+an extent record, not a value. Both are set on a running cluster with `autumn-op config set
+manager.conn-inflight-cap <n>` and `manager.reply-send-timeout-secs <n>`.
+Raise the cap if a large cluster's peers wait on each other's control calls;
+there is no counter for it, so the symptom is latency on calls a manager answers
+from memory while it is busy with etcd. Keep it above what one peer pipelines on
+one connection — a PS opening partitions sends up to `--open-parallelism` (64)
+owner-lock acquires at once, each bounded by etcd — because the heartbeat shares
+that connection, and a heartbeat unread for `--ps-dead-timeout-secs` (10) evicts
+the PS. The shipped 256 against 64 leaves that margin; raising
+`--open-parallelism` past the cap takes it away.
+
 ## Memory tier for KV cache (`--mem-tier-bytes`, `--mem-tier-prefix`)
 
 Off by default. `autumn-ps --mem-tier-bytes 256G --mem-tier-prefix kvc/` (or

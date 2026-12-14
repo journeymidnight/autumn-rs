@@ -134,6 +134,50 @@ New message-type numbers and enum variants
 are frozen so external controllers can introspect the binary's mapping
 (`MSG_GET_POLICY_KIND_NAMES = 0x3B`).
 
+### What one connection may hold
+
+Two bounds, the same ones the PS and the EN have, sized for the control plane:
+
+- **`--conn-inflight-cap`** (256, runtime) requests of one connection
+  dispatched at once, held in a `FuturesUnordered` of their reply receivers.
+  At the cap `push_frames` leaves the rest of what was read in the decoder and
+  the loop waits for a reply instead of racing the read — reading more would
+  only buffer bytes nothing may decode — so the frames behind them stay in the
+  peer's transport. Far above the PS's 16 and the EN's 64 because what a peer
+  pipelines here grows with the cluster, and a reply is a routing table or an
+  extent record rather than a value. A ping and a refused opcode are answered
+  in the decode pass and take no slot; at the cap the loop is not reading, so a
+  ping is not answered then either (the same accepted limit as the PS's).
+- **`--reply-send-timeout-secs`** (30, runtime): replies go out through
+  `write_reply`, which gives each write that long to be taken. A peer that
+  takes none has its connection closed and the replies it held freed
+  (`closed a connection that takes no replies`).
+
+Both are needed because the manager runs NO CLIENT_AUTH: a Client connection
+carries no credential, and a frame asking for routing is answered with a whole
+routing table, so request bytes amplify into reply bytes. The cap is
+`[runtime]` here and startup-only on the PS, because a cluster grows under a
+manager that is not restarted for it. Neither bounds a PEER's total: a peer may
+hold several connections and open more, as at the PS and the EN. What they
+bound is one connection.
+
+**A dispatch runs in a DETACHED task and hands its reply back through a
+oneshot; the queue holds the receivers, not the work.** A mutating handler
+writes etcd and then memory, so a future dropped between the two would leave
+memory behind etcd until the next replay. A connection that goes away
+therefore cancels nothing: its dispatches finish and their replies are
+dropped. Tests: `conn_bound_tests` — frames past the cap stay in the decoder,
+the loop comes back for them (a burst of three admitted one at a time, answered
+in full), a ping takes no slot, a peer that takes no replies is cut off.
+Ablations red: no cap; a decode pass that runs only after a read (the burst's
+rest waits for bytes that never come); a timeout longer than the test waits.
+Not covered: a reply still in flight when the peer closes. A connection
+sitting at its cap logs nothing at all, which is why ops.md says there is no
+counter for it. On EOF the frames the cap held are dropped undispatched — the
+uncapped loop answered every frame it had decoded, so a peer that half-closes
+while still reading now loses those replies and waits out its own timeout; no
+in-repo peer half-closes.
+
 ## Core struct
 
 ```rust

@@ -80,6 +80,14 @@ crate::params! {
         /// Timeout of one etcd request, and of the first connect to each
         /// `--etcd` member.
         etcd_request_timeout_ms: u64 = 10_000, [1000, 600_000];
+        /// Requests admitted per connection; at the cap the manager stops
+        /// reading that connection until one is answered. Far above the
+        /// partition server's and the extent node's, because what a peer
+        /// pipelines here grows with the cluster.
+        [runtime] conn_inflight_cap: usize = 256, [1, 65_536];
+        /// Time a peer has to take a reply; past it the connection is closed
+        /// and the replies it held are freed.
+        [runtime] reply_send_timeout_secs: u64 = 30, [1, 3600];
 
         // ── In-flight markers and sweeps ─────────────────────────────────
         /// Age after which an in-flight Delete marker is released (an EC

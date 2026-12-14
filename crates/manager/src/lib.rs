@@ -16,6 +16,11 @@ mod op_log;
 mod cluster_status;
 mod manager_members;
 mod persist;
+/// The handshake every server listener speaks, as the rpc crate's own tests
+/// drive it (the partition server borrows the same file).
+#[cfg(test)]
+#[path = "../../rpc/tests/support/protocol.rs"]
+mod test_protocol;
 mod placement;
 pub mod policy;
 #[cfg(test)]
