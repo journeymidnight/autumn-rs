@@ -229,6 +229,7 @@ dependencies = [
  "crc32c",
  "ed25519-dalek",
  "futures",
+ "libc",
  "prost",
  "rand 0.8.5",
  "rkyv",

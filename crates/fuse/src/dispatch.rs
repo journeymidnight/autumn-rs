@@ -1,7 +1,7 @@
 //! Compio-thread dispatch loop: receives FsRequests from the bridge and
 //! executes them using the filesystem state.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 
@@ -397,6 +397,76 @@ fn dirent(ino: u64, kind: u8) -> Option<DirentValue> {
     Some(DirentValue { child_inode: ino, file_type: kind })
 }
 
+/// How long a blocking `flock` waits before asking again, and the ceiling it
+/// backs off to: each ask is a lease round trip, and a compile holds its lock
+/// for minutes.
+const FLOCK_RETRY: Duration = Duration::from_millis(50);
+const FLOCK_RETRY_MAX: Duration = Duration::from_millis(500);
+
+/// One `flock` request (`file_lock`). Every table change and every lease call
+/// for an inode is made here, on its shard's serial loop: parked on a task of
+/// its own, a waiting request's grant could be given back by an unlock
+/// running beside it. So a blocking request that cannot have the lock yet is
+/// re-enqueued on its own shard after a pause, carrying its deadline; with no
+/// queue to come back on (the tests, the binding) it waits in the loop.
+async fn set_lk(
+    state: &FsState,
+    peers: Option<&Peers>,
+    ino: u64,
+    owner: u64,
+    kind: Option<autumn_fs::file_lock::Kind>,
+    deadline: Option<std::time::Instant>,
+    wait: Duration,
+    reply: Reply<()>,
+) {
+    use autumn_fs::file_lock::{self, Outcome};
+    // 0 (what a fresh request carries) is the first pause.
+    let mut wait = wait.max(FLOCK_RETRY);
+    let cx = file_lock::Ctx::of(state);
+    let Some(kind) = kind else {
+        file_lock::unlock(&cx, ino, owner).await;
+        reply.send(Ok(()));
+        return;
+    };
+    loop {
+        let why = match file_lock::lock(&cx, ino, owner, kind).await {
+            Ok(Outcome::Granted) => {
+                reply.send(Ok(()));
+                return;
+            }
+            Ok(Outcome::WouldBlock { why }) => why,
+            Err(e) => {
+                reply.send(Err(e));
+                return;
+            }
+        };
+        let Some(at) = deadline else {
+            reply.send(Err(anyhow!("EWOULDBLOCK: {why}")));
+            return;
+        };
+        if std::time::Instant::now() >= at {
+            reply.send(Err(anyhow!("EWOULDBLOCK: waited for a lock held elsewhere: {why}")));
+            return;
+        }
+        let next = (wait * 2).min(FLOCK_RETRY_MAX);
+        match peers.map(|p| p.own_queue().clone()) {
+            Some(tx) => {
+                let req = FsRequest::SetLk { ino, owner, kind: Some(kind), deadline: Some(at), wait: next, reply };
+                compio::runtime::spawn(async move {
+                    compio::time::sleep(wait).await;
+                    crate::shard::forward(&tx, req);
+                })
+                .detach();
+                return;
+            }
+            None => {
+                compio::time::sleep(wait).await;
+                wait = next;
+            }
+        }
+    }
+}
+
 pub async fn handle_request(
     state: &mut FsState,
     req: FsRequest,
@@ -443,8 +513,12 @@ pub async fn handle_request_in(
     // RELEASE is deliberately `BestEffort`: fuser drops a release error before
     // it reaches `close()`, so it may report but never consume.
     // A sweep touches only an inode this mount does not have open, which has
-    // no pending flush; draining would only stall this shard's writers.
-    if !matches!(req, FsRequest::Write { .. } | FsRequest::Sweep { .. }) {
+    // no pending flush; draining would only stall this shard's writers. A lock
+    // reads and writes no inode state at all — not the extent map, not the
+    // size — and a blocking one comes back here every retry, so draining for
+    // it would stall every writer on this shard for as long as someone waits
+    // for a lock.
+    if !matches!(req, FsRequest::Write { .. } | FsRequest::Sweep { .. } | FsRequest::SetLk { .. }) {
         if let Err(e) = write::drain_all_pending(state).await {
             tracing::warn!(error = %e, "pending append flush failed (fsync will report it)");
         }
@@ -483,6 +557,9 @@ pub async fn handle_request_in(
                     tracing::warn!(ino, error = %e, "destroy: flush failed");
                 }
             }
+            // A clean unmount gives its locks back, so another mount is not
+            // refused for the rest of a TTL.
+            autumn_fs::file_lock::give_back_all(&autumn_fs::file_lock::Ctx::of(state)).await;
             return false;
         }
         FsRequest::Lookup {
@@ -1268,6 +1345,9 @@ pub async fn handle_request_in(
         FsRequest::Flush { ino, reply } => {
             let result = write::flush_inode(state, ino, write::FlushReport::ToApplication).await;
             let _ = reply.send(result);
+        }
+        FsRequest::SetLk { ino, owner, kind, deadline, wait, reply } => {
+            set_lk(state, peers, ino, owner, kind, deadline, wait, reply).await;
         }
         FsRequest::Release {
             ino,

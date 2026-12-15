@@ -326,6 +326,13 @@ async fn written_if_open(state: &mut FsState, d: &Rc<Delegations>, dir: u64, nam
 
 /// The file a request from the kernel names, of those a file not written
 /// yet is served for (FORGET included: its lookups are counted here).
+/// NOT `SetLk`, deliberately: it is the only thing that changes
+/// `FsState::file_locks`, and routing it by ino keeps every change to one
+/// inode's locks on that inode's own shard (`dispatch::set_lk`). Served on a
+/// delegated directory's shard instead, it could run beside another shard's
+/// and give the lease back under a grant. The cost is that a RELEASE of a
+/// locally-made file can be answered before the unlock that went with it ran —
+/// one spurious retry for a `LOCK_NB` caller.
 pub(crate) fn file_ino(req: &FsRequest) -> Option<u64> {
     use FsRequest::*;
     match req {

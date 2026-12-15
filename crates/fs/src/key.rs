@@ -85,6 +85,19 @@ pub fn intent_key(dir: u64, batch: u64) -> Vec<u8> {
     k
 }
 
+/// The byte after an inode key that makes it the file's lock-lease name:
+/// `[0x06][h(ino)][0x03][ino BE][0x03]`. Beside the inode, so the partition
+/// issuing the write fence's lease issues this one too, and distinct from it,
+/// so a lock never touches the fence's writer slot.
+pub const LOCK_SUFFIX: u8 = 0x03;
+
+/// The name of `ino`'s whole-file lock lease (`flock`).
+pub fn lock_key(ino: u64) -> Vec<u8> {
+    let mut key = meta_key(ino, META_INODE, 1);
+    key.push(LOCK_SUFFIX);
+    key
+}
+
 /// The first unit of a striped file, `[0x06][h(ino)][0x03][ino BE][0x01]`:
 /// the inode key plus one byte, so it sorts right after its inode and a split
 /// separates the two only when cut exactly between them. The file's other

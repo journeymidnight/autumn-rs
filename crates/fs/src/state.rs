@@ -126,6 +126,10 @@ pub struct FsState {
     /// Per-inode lease refcount + mode + version. Open allocates;
     /// Release decrements; 1→0 releases the lease.
     pub held_leases: Rc<RefCell<HashMap<u64, FuseLease>>>,
+    /// Every file this mount holds a `flock` on (`file_lock`), shared by its
+    /// shards: the local holders and the kind held on each file's lock lease,
+    /// whose name is NOT the write fence's (`ino_lease::lock_name`).
+    pub file_locks: crate::file_lock::Table,
     /// The directories whose DIR_MUTATE sits in `held_leases`, with its last
     /// use (`dir_lease`); the heartbeat task releases one idle for
     /// `dir_lease::IDLE`.
@@ -418,6 +422,7 @@ impl FsState {
             known_dirs: HashSet::new(),
             client_id,
             held_leases: Rc::new(RefCell::new(HashMap::new())),
+            file_locks: Rc::new(RefCell::new(HashMap::new())),
             dir_leases: Rc::new(RefCell::new(HashMap::new())),
             dir_pins: Rc::new(RefCell::new(HashMap::new())),
             dir_granted: Rc::new(RefCell::new(HashMap::new())),
@@ -451,6 +456,7 @@ impl FsState {
             client: self.client.clone(),
             client_id: self.client_id.clone(),
             held_leases: self.held_leases.clone(),
+            file_locks: self.file_locks.clone(),
             dir_leases: self.dir_leases.clone(),
             dir_pins: self.dir_pins.clone(),
             dir_granted: self.dir_granted.clone(),

@@ -119,6 +119,22 @@ impl Filesystem for AutumnFs {
         if let Err(e) = config.add_capabilities(fuser::consts::FUSE_CACHE_SYMLINKS) {
             tracing::warn!(unsupported = e, "kernel refused FUSE_CACHE_SYMLINKS");
         }
+        // `flock` is arbitrated HERE, so two mounts of one tree exclude each
+        // other (a kernel JIT cache's lock file). Without the flag the kernel
+        // keeps judging locks inside one mount and two ranks each "take" the
+        // same lock.
+        //
+        // TRAP: the flag is all-or-nothing and `FUSE_POSIX_LOCKS` (1 << 1) is
+        // its `fcntl` twin, deliberately NOT asked for — fcntl byte-range
+        // locks stay the kernel's, mount-local (docs/ops.md). What makes that
+        // load-bearing: fuser drops `lk_flags`, so `setlk` cannot tell a
+        // flock from an fcntl lock, and `file_lock` treats EVERY request as
+        // whole-file. Adding POSIX_LOCKS would therefore collapse every byte
+        // range onto the whole file, silently, with nothing in fuser able to
+        // detect it. See `crates/fuse/CLAUDE.md`.
+        if let Err(e) = config.add_capabilities(fuser::consts::FUSE_FLOCK_LOCKS) {
+            tracing::warn!(unsupported = e, "kernel refused FUSE_FLOCK_LOCKS — flock stays mount-local");
+        }
         let (reply, rx) = reply_channel();
         match call_sync(&self.tx, FsRequest::Init { reply }, rx) {
             Ok(()) => Ok(()),
@@ -430,10 +446,32 @@ impl Filesystem for AutumnFs {
         ino: u64,
         _fh: u64,
         flags: i32,
-        _lock_owner: Option<u64>,
+        lock_owner: Option<u64>,
         flush: bool,
         reply: ReplyEmpty,
     ) {
+        // The kernel sends no unlock of its own for the `flock`s this fd held:
+        // it sets `FUSE_RELEASE_FLOCK_UNLOCK` on the RELEASE and expects them
+        // dropped here (fuser does not surface that bit, and the owner it
+        // names is the one the locks were taken under). Its own request, ahead
+        // of the RELEASE on the same shard's queue, so a deferred release
+        // (write-behind) does not hold the lock on.
+        if let Some(owner) = lock_owner {
+            self.submit(FsRequest::SetLk {
+                ino,
+                owner,
+                kind: None,
+                deadline: None,
+                wait: Duration::from_millis(0),
+                reply: crate::bridge::Reply::new(move |res: anyhow::Result<()>| {
+                    if let Err(e) = res {
+                        // The only error an unlock can carry: it was never
+                        // handled. The lock then stands until its lease lapses.
+                        tracing::warn!(ino, error = %format_args!("{e:#}"), "this fd's locks were not dropped");
+                    }
+                }),
+            });
+        }
         self.submit(FsRequest::Release {
             ino,
             flags,
@@ -442,6 +480,61 @@ impl Filesystem for AutumnFs {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(err_to_errno(&e)),
             }),
+        });
+    }
+
+    /// `flock` only: `FUSE_POSIX_LOCKS` is not negotiated, so the kernel
+    /// sends no `fcntl` lock here and `start` / `end` are always the whole
+    /// file. fuser does not surface `FUSE_LK_FLOCK`, so there is nothing to
+    /// check that against (`init`).
+    fn setlk(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        lock_owner: u64,
+        _start: u64,
+        _end: u64,
+        typ: i32,
+        _pid: u32,
+        sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        let kind = match typ {
+            libc::F_RDLCK => Some(autumn_fs::file_lock::Kind::Shared),
+            libc::F_WRLCK => Some(autumn_fs::file_lock::Kind::Exclusive),
+            libc::F_UNLCK => None,
+            other => {
+                tracing::warn!(ino, typ = other, "setlk: unknown lock type");
+                reply.error(libc::EINVAL);
+                return;
+            }
+        };
+        // A blocking request is asked again until this moment and then
+        // answered EINTR, which is what a signal would have done; an
+        // application blocking on a lock retries. Unbounded, a killed waiter
+        // would hang in the kernel: fuser answers FUSE_INTERRUPT ENOSYS and
+        // never names the request, so nothing here can learn of the signal,
+        // and the kernel waits out an in-flight request uninterruptibly.
+        let deadline = sleep.then(|| {
+            std::time::Instant::now() + Duration::from_secs(crate::params().reply_timeout_secs.get())
+        });
+        let answer = move |res: anyhow::Result<()>| match res {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(err_to_errno(&e)),
+        };
+        self.submit(FsRequest::SetLk {
+            ino,
+            owner: lock_owner,
+            kind,
+            deadline,
+            wait: Duration::from_millis(0),
+            // A blocking request outlives the reply deadline on purpose and is
+            // answered by its own; everything else keeps the watchdog.
+            reply: match sleep {
+                true => crate::bridge::Reply::new(answer),
+                false => self.reply(answer),
+            },
         });
     }
 
@@ -551,6 +644,14 @@ fn err_to_errno(e: &anyhow::Error) -> i32 {
         libc::ENAMETOOLONG
     } else if msg.contains("ELOOP") {
         libc::ELOOP
+    } else if msg.contains("EWOULDBLOCK") {
+        // A lock another owner holds, asked for with LOCK_NB. The arms above
+        // win on a substring, so this rests on no lease-conflict message
+        // containing one of theirs (`registry::held_by` and its siblings are a
+        // fixed set of literals; none does).
+        libc::EWOULDBLOCK
+    } else if msg.contains("EINTR") {
+        libc::EINTR
     } else if msg.contains("EBUSY") {
         // A writer-lease conflict surfaces as EBUSY so apps can
         // distinguish "another client holds the file" from real I/O failure.

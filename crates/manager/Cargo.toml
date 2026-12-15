@@ -45,6 +45,7 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 crc32c = "0.6"
+libc = "0.2"
 prost = "0.12"
 
 [[test]]
@@ -121,6 +122,10 @@ required-features = ["fuse-tests"]
 
 [[test]]
 name = "fuse_dir_deleg"
+required-features = ["fuse-tests"]
+
+[[test]]
+name = "fuse_flock"
 required-features = ["fuse-tests"]
 
 [lints]

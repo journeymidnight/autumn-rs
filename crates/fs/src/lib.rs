@@ -15,6 +15,7 @@ pub mod convert_v7;
 pub mod dir;
 pub mod dir_lease;
 pub mod extent;
+pub mod file_lock;
 pub mod geom;
 pub mod ino_lease;
 pub mod key;

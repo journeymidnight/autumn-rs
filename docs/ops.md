@@ -2205,6 +2205,95 @@ dd if=<file on mount> of=/dev/null bs=8M   count=1 iflag=direct   # OK
 An `O_DIRECT` reader bypasses the page cache and gets no readahead: each read
 is one round trip, so it needs large reads or concurrency to be fast.
 
+### File locks: `flock` holds across mounts, `fcntl` ranges do not
+
+The mount arbitrates **`flock(2)`** — whole-file, shared and exclusive — and it
+holds across every mount of one tree: that is the lock a kernel JIT cache takes
+(torch inductor, `filelock`, `huggingface_hub` all use `LOCK_EX | LOCK_NB` on a
+whole file and poll). Each file's lock is a lease named beside its inode, so one
+rank's lock refuses the other ranks' until it is released, its holder's mount
+dies, or its lease expires.
+
+**`fcntl(2)` byte-range locks (`F_SETLK` / `F_SETLKW` / `F_GETLK`, and
+`flock`-over-`fcntl` wrappers) are NOT arbitrated across mounts.** They are not
+refused either, and no error is returned: the kernel keeps judging them itself,
+inside one mount, exactly as it did before. Two processes on ONE mount still
+exclude each other correctly; two processes on two mounts both get the lock. A
+workload that needs cross-node byte-range locking (a database file: SQLite,
+Berkeley DB) must not be put on the mount. Nothing warns about this, by design —
+the alternative, `ENOLCK`, breaks every program that takes an advisory lock it
+does not depend on.
+
+Check both, from two mounts of one tree (`flock` is in `util-linux`):
+
+```bash
+A=/mnt/autumn-a; B=/mnt/autumn-b        # two autumn-fuse daemons, one cluster
+: > "$A"/lock.test
+flock -x "$A"/lock.test -c 'sleep 10' &  # A holds it
+sleep 1
+flock -nx "$B"/lock.test -c true ; echo "B exclusive: $?"   # → 1 (refused)
+flock -ns "$B"/lock.test -c true ; echo "B shared:    $?"   # → 1 (refused)
+wait
+# `close()` returns before the kernel's RELEASE reaches the daemon, so the
+# lock comes back a moment after A's command ends: retry rather than ask once.
+for i in $(seq 50); do flock -nx "$B"/lock.test -c true && break; sleep 0.2; done
+echo "B after:     $?"                                      # → 0
+rm -f "$A"/lock.test
+```
+
+What to expect:
+
+- **A mount that dies holding a lock** releases it when its lease expires:
+  `--lease-ttl-secs` (30 s on the partition servers) plus the once-a-second
+  expiry scan. Until then every other mount is refused. There is no command to
+  break a lock sooner.
+- **A lock must outlive what it guards**, and it is the mount's lease heartbeat
+  (`--lease-heartbeat-secs`, 5 s) that keeps it. A mount starved of CPU for
+  longer than the TTL loses its locks; the next heartbeat says so
+  (`WARN flock: the partition no longer holds this mount's lock lease; asking
+  again`) and asks for them again. If that ask is refused another mount has
+  taken the file meanwhile, and the log says THAT at ERROR
+  (`flock: this mount's lock is gone and another client holds the file`) —
+  the application cannot be told, POSIX has no channel for it, so treat that
+  line as "two nodes may now hold the same lock".
+- **A shared lock does not survive a partition reopen** (a restart, a failover,
+  a split of that key range): a shared hold is memory-only at the partition,
+  and the reopen grace that protects the inode leases cannot cover a lock —
+  the grace is given only for a name that exists as a key, and a lock name is
+  never written as one. The mount notices at its next heartbeat (≤ 5 s) and
+  asks again; in between, another mount can take the file. An EXCLUSIVE lock
+  is a writer slot, which a reopen restores from the checkpoint, so it does
+  survive — and the kernel-JIT path takes exclusive locks only.
+- **A blocking lock** (`LOCK_EX` without `LOCK_NB`) is asked again every 50 ms,
+  backing off to 500 ms, for at most `--reply-timeout-secs` (30 s), and then
+  fails `EAGAIN`. MEASURED, and the reason it is not `EINTR`: the kernel turns
+  a lock reply of `EINTR` into `ERESTARTSYS` ("locking is restartable"), which
+  with no signal pending leaks to the application as errno 512 — a blocking
+  `flock` returned `Unknown error 512` after 30 s. The deadline itself has to
+  exist: a killed waiter is parked in an UNINTERRUPTIBLE wait for the daemon's
+  reply (`FUSE_INTERRUPT` never reaches it), so a request parked for good
+  leaves a `kill`ed process in D state for good. A program that must block
+  retries.
+- **A downgrade is not atomic**, as `flock(2)` itself says: `LOCK_EX` →
+  `LOCK_SH` on the same fd gives the lease back and asks for a shared one, so
+  another mount can take the file between the two, and the downgrade then
+  fails `EAGAIN` ("the conversion either blocks, or fails if LOCK_NB was
+  specified") — the fd ends up holding nothing. Nothing in the JIT-cache path
+  downgrades.
+- **A clean unmount gives its locks back** (`fusermount3 -u`, SIGTERM), so
+  another mount is not refused for the rest of a TTL. A `kill -9` does not;
+  that is the lease-expiry case above.
+- **A lock fences no write.** It is advisory, as on every filesystem: a mount
+  that ignores locks still writes (the write fence is the inode's own lease, a
+  different name).
+- A mount that refuses the capability at startup logs
+  `kernel refused FUSE_FLOCK_LOCKS — flock stays mount-local`; locks then behave
+  as `fcntl` ranges do above.
+
+Regression: `cargo test -p autumn-manager --features fuse-tests --test fuse_flock`
+(needs `/dev/fuse` and `fusermount3`; ~40 s, one case waits out a killed mount's
+lease).
+
 ### `tombstone sweep failed ... no address for partition N (ps_id M)`
 
 A mount that refreshed its routing while every partition server was down and

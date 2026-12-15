@@ -170,6 +170,7 @@ struct Tasks {
     granted: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     seen: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     stale: Rc<RefCell<HashSet<u64>>>,
+    locks: crate::file_lock::Table,
     invalidator: Option<InodeInvalidator>,
 }
 
@@ -264,6 +265,29 @@ impl Tasks {
         }
     }
 
+    /// The lock leases (`file_lock`) renewed beside the inode leases: a
+    /// kernel compile holds one for far longer than the TTL. A lock name is
+    /// not an inode key, so the polls ignore its events (`sort_events`) and
+    /// this answer is the only thing that reports one lost.
+    async fn heartbeat_locks(&self) {
+        let inos = crate::file_lock::leased(&self.locks);
+        if inos.is_empty() {
+            return;
+        }
+        let names: Vec<Vec<u8>> = inos.iter().map(|&ino| crate::ino_lease::lock_name(ino)).collect();
+        for (ino, answer) in inos.into_iter().zip(self.client.lease_heartbeat(&self.holder, &names).await) {
+            match answer {
+                Ok((true, _)) => {}
+                Ok((false, _)) => {
+                    tracing::warn!(ino, "flock: the partition no longer holds this mount's lock lease; asking again");
+                    let cx = crate::file_lock::Ctx::new(self.client.clone(), self.holder.clone(), self.locks.clone());
+                    crate::file_lock::regain(&cx, ino).await;
+                }
+                Err(e) => tracing::warn!(ino, error = %e, "flock: lock lease heartbeat transient"),
+            }
+        }
+    }
+
     /// The inodes held in `part` now (a lost poll drops their state).
     async fn held_in(&self, part: u64) -> Vec<u64> {
         held_by_partition(self).await.remove(&part).unwrap_or_default()
@@ -338,13 +362,17 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
         granted: state.dir_granted.clone(),
         seen: state.lease_seen.clone(),
         stale: state.meta_invalidated.clone(),
+        locks: state.file_locks.clone(),
         invalidator,
     };
     let beat = tasks.clone();
     compio::runtime::spawn(async move {
         loop {
             compio::time::sleep(Duration::from_secs(crate::params().lease_heartbeat_secs.get())).await;
-            beat.heartbeat().await;
+            // Together, not one behind the other: a black-holed partition
+            // holds `heartbeat` for the client's whole RPC budget, and a lock
+            // lease lapses in 30 s.
+            futures::join!(beat.heartbeat(), beat.heartbeat_locks());
         }
     })
     .detach();

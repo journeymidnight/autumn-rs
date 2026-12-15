@@ -260,6 +260,21 @@ pub enum FsRequest {
         ino: u64,
         reply: Reply<()>,
     },
+    /// One `flock` of one open file description (`kind: None` = `LOCK_UN`).
+    /// `deadline` is set for a blocking request: the shard asks again until
+    /// then (`dispatch`), so no kernel thread and no shard waits on it.
+    SetLk {
+        ino: u64,
+        /// The kernel's lock owner: the open file description, which a `dup`
+        /// shares and a second `open` does not.
+        owner: u64,
+        kind: Option<autumn_fs::file_lock::Kind>,
+        deadline: Option<Instant>,
+        /// The pause before the next ask, doubling up to a ceiling; 0 on a
+        /// fresh request.
+        wait: Duration,
+        reply: Reply<()>,
+    },
     Release {
         ino: u64,
         /// The fd's open flags, echoed back by the kernel. They name the role

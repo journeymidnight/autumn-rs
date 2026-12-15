@@ -44,6 +44,12 @@ pub struct Peers {
 }
 
 impl Peers {
+    /// This shard's own queue, where a request that must be tried again
+    /// later comes back (`dispatch::set_lk`).
+    pub fn own_queue(&self) -> &UnboundedSender<FsRequest> {
+        &self.txs[self.me as usize]
+    }
+
     /// The queue of the shard owning `ino`, unless that is this one.
     pub fn owner_of(&self, ino: u64) -> Option<&UnboundedSender<FsRequest>> {
         let owner = ino_shard(ino, self.txs.len() as u64);
@@ -98,6 +104,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         | Read { ino, .. }
         | Write { ino, .. }
         | Flush { ino, .. }
+        | SetLk { ino, .. }
         | Release { ino, .. }
         | Fsync { ino, .. }
         | FsyncDir { ino, .. }

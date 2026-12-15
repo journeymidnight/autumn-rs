@@ -75,8 +75,8 @@ fn budget(client: &ClusterClient) -> Duration {
     client.rpc_timeout().unwrap_or(Duration::from_secs(30))
 }
 
-async fn ask(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8, force: bool, with_value: bool) -> Result<AcquireResult> {
-    let mut want = Want::new(name(ino), mode);
+async fn ask(client: &ClusterClient, holder: &LeaseHolder, lease: Vec<u8>, ino: u64, mode: u8, force: bool, with_value: bool) -> Result<AcquireResult> {
+    let mut want = Want::new(lease, mode);
     want.force = force;
     want.with_value = with_value;
     let answer = client.lease_acquire_waiting(holder, &[want], budget(client)).await.pop().expect("one answer per name");
@@ -93,22 +93,41 @@ async fn ask(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8, f
 
 /// Ask for `mode` on `ino`.
 pub async fn acquire(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8) -> Result<AcquireResult> {
-    ask(client, holder, ino, mode, false, false).await
+    ask(client, holder, name(ino), ino, mode, false, false).await
 }
 
 /// `acquire`, also reading the inode (`Granted::value`); `NotFound` when it
 /// does not exist.
 pub async fn acquire_with_value(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8) -> Result<AcquireResult> {
-    ask(client, holder, ino, mode, false, true).await
+    ask(client, holder, name(ino), ino, mode, false, true).await
 }
 
 /// `acquire` of a writer slot that deposes another client's after its grace.
 pub async fn acquire_force(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8) -> Result<AcquireResult> {
-    ask(client, holder, ino, mode, true, false).await
+    ask(client, holder, name(ino), ino, mode, true, false).await
 }
 
 /// Give back everything held on `ino`; the name's version after it.
 pub async fn release(client: &ClusterClient, holder: &LeaseHolder, ino: u64) -> Result<u64> {
     let answer = client.lease_release(holder, &[name(ino)], budget(client)).await.pop().expect("one answer per name");
     answer.map_err(|e| anyhow!("release lease on ino {ino}: {e}"))
+}
+
+/// The name of `ino`'s whole-file lock lease (`key::lock_key`), the one
+/// `flock` is arbitrated on. A different name from the write fence's, so a
+/// lock neither takes nor loses the writer slot a write fd holds.
+pub fn lock_name(ino: u64) -> Vec<u8> {
+    crate::key::lock_key(ino)
+}
+
+/// Ask for `mode` on `ino`'s LOCK name (`file_lock` maps a shared lock to
+/// `MODE_STABLE` and an exclusive one to `MODE_WRITE`).
+pub async fn acquire_lock(client: &ClusterClient, holder: &LeaseHolder, ino: u64, mode: u8) -> Result<AcquireResult> {
+    ask(client, holder, lock_name(ino), ino, mode, false, false).await
+}
+
+/// Give back everything this session holds on `ino`'s lock name.
+pub async fn release_lock(client: &ClusterClient, holder: &LeaseHolder, ino: u64) -> Result<u64> {
+    let answer = client.lease_release(holder, &[lock_name(ino)], budget(client)).await.pop().expect("one answer per name");
+    answer.map_err(|e| anyhow!("release the lock lease on ino {ino}: {e}"))
 }

@@ -24,6 +24,7 @@
 | `prefetch.rs` | 守护进程预读：派发线程上的顺序检测（`Detector`）+ 读线程共享的预取块缓存（`PrefetchCache`）|
 | `deleg.rs` | 目录委托（`--dir-delegation`）：被委托目录的名字集合、路由、申请 / 归还 / 召回 |
 | `local.rs` | 被委托目录的本地改动：CREATE / UNLINK / 同目录 RENAME 本地答，新文件在内存里直到批写出（`autumn_fs::batch`）|
+| `file_lock` 的挂载侧 | `ops.rs::setlk` + `dispatch::set_lk`（表与租约都在 `autumn-fs`）|
 | `inval.rs` | 内核缓存失效线程（`autumn-fuse-inval`：`inval_inode` 在这里发，结果回派发 runtime 记 sticky 集）|
 
 不变量：新的 core→fuser 转换一律进 `attr.rs`；文件系统逻辑一律进 `autumn-fs`，不在
@@ -574,6 +575,77 @@ docs/ops.md（大块写）。
 READLINK 的答案留在页缓存里，不必每次走过链接都问一次（HuggingFace 快照里每个文件的 open
 都要走过一个链接）。内核不给就只打 WARN，照常工作。测试 `crates/manager/tests/fuse_symlink.rs`
 （真实挂载：HF 缓存形状、`cp -a`、悬空链接、指向目录的链接，以及 `autumn-s3` 读同一棵树）。
+
+**`FUSE_FLOCK_LOCKS`（协商了）与 `FUSE_POSIX_LOCKS`（故意不协商）—— 这个 trap 没有任何发现手段。**
+两个标志各管一半、互不相干：协商哪一半，哪一半的**全部**仲裁就归守护进程，连同一个挂载上两个进程之间的
+也归我们（内核从此不再判）；不协商的那一半内核继续在本挂载内自己判。我们只要 `flock`
+（跨挂载互斥的是 kernel JIT 缓存那把锁），所以 `fcntl` 字节范围锁留给内核：挂载内正确、跨挂载不互斥、
+**不报错**（`ENOLCK` 会打断一切顺手加锁的程序），这条写进了 docs/ops.md。
+
+危险在于：**fuser 0.15.1 把 `lk_flags` 丢了**。`FUSE_LK_FLOCK` 常量在 `fuse_abi.rs` 里有，
+但 `request.rs` 派发 `SetLk` 时只传 `(ino, fh, lock_owner, start, end, typ, pid, sleep)`，
+所以 `setlk` 收到的请求**分不出** flock 和 fcntl。`file_lock` 把每个请求都当整文件处理，
+正确性全靠"没有协商 `FUSE_POSIX_LOCKS`"这一条；谁哪天顺手加上它，每个字节范围都会被静默地
+折叠成整文件，fuser 这边没有任何东西能发现。（`getlk` 同理不实现：`F_GETLK` 只在
+`FUSE_POSIX_LOCKS` 下才会发过来。）
+
+### 文件锁（`autumn_fs::file_lock`）：本地一层 + 租约一层
+
+一把 `flock` 要经过两层，缺一层都是静默错误（消融各自红）：
+
+- **本地表**（每个 inode 一张，键是内核的 `lock_owner` = open file description，
+  `dup` 共享、第二次 `open` 不共享，正是 flock 自己的身份）。它存在是因为协商之后内核不再判
+  同挂载内的冲突，而同一个 client 在 PS 那边**永远不和自己冲突**（重复请求是续租或改模式）。
+- **锁租约**：名字是 inode 键加一个 `0x03` 字节（`key::lock_key`），和写围栏的名字
+  （`ino_lease::name` = inode 键本身）**不是同一个**，所以加锁既不会拿走也不会丢掉写 fd 的
+  writer slot。共享锁 = `MODE_STABLE`，排他锁 = `MODE_WRITE`：PS 的 `CLASHES` 矩阵里这两个模式的
+  关系恰好就是两种锁该有的关系（STABLE 之间 Compatible，和 WRITE 互相 Deny，WRITE 对 WRITE
+  非 force 即 Deny，而我们从不 force），所以**没有为锁新增模式，PS 一行没改**。
+
+只有本地表的"最强模式"发生变化时才动租约，所以第二个共享持有者不花一次 RPC，一次编译只付一次
+grant 加一次 release。排他锁会写 `OP_LEASE` 记录（writer slot），共享锁只在内存。
+
+要点：
+- `SetLk` 一律按 ino 路由，所以**所有**表改动和租约调用都在该 inode 属主分片的串行循环里做。
+  阻塞请求不另开 task 停在那儿等 —— 那样一个并发的 unlock 会在它拿到 grant 的同时把租约还掉；
+  它带着自己的 deadline 被重新塞回本分片队列（`dispatch::set_lk`，50 ms 起、退避到 500 ms，
+  每次 ask 都是一次租约往返）。`local::file_ino` **故意**不认 `SetLk`（注释写在那里）：
+  被委托目录里新建的文件，它的 Release 在目录的分片上答，而 `SetLk` 仍按 ino 走 ——
+  代价是那种文件的 close 可能先于解锁被答复（`LOCK_NB` 调用方多重试一次），
+  换来的是"一个 inode 的锁只被一个分片碰"。
+- `SetLk` 不走 `drain_all_pending`：锁不读不写任何 inode 状态（extent map、size 都不碰），
+  而阻塞请求每次重试都会回到这里 —— 要是也 drain，一个等锁的人就能让本分片的写者
+  每秒停 20 次（流水线写实测值 249 → 338 MiB/s，停的就是它）。
+- 阻塞请求最多等 `--reply-timeout-secs` 然后回 `EAGAIN`。**不是 `EINTR`，这条是实测出来的**：
+  内核把 setlk 的 `EINTR` 答复转成 `ERESTARTSYS`（"locking is restartable"），没有待处理信号时
+  它直接漏到用户态变成 errno 512（实测 30.008 s 后返回 512）。deadline 本身必须有：
+  fuser 对 `FUSE_INTERRUPT` 回 ENOSYS 且从不告诉文件系统哪个请求被中断了，而内核对已经交到
+  用户态的请求是**不可中断**地等答复的 —— 无限等 = 被 kill 的进程永远 D 状态。
+- 关 fd 时内核**不发**解锁请求，只在 RELEASE 上带 `FUSE_RELEASE_FLOCK_UNLOCK`（fuser 不暴露这个
+  位，但它带的 owner 就是当初加锁那个）。所以 `ops.rs::release` 在 Release 之前先投一个
+  `SetLk{kind: None}`：同一个 inode 走同一个分片队列，顺序有保证，而且不会被 write-behind
+  的延迟 Release 一起推后。消融（不投这个请求）：红，10 s 内锁没还回来。
+- 心跳（`lease_tasks::heartbeat_locks`）连锁名字一起续租：一次编译远长于 30 s 的 TTL。
+  它和 inode 租约的心跳是 `join!` 并发跑的，不是排在后面 —— 一个黑洞分区会把
+  `heartbeat()` 卡住整个 RPC 预算，而锁租约 30 s 就过期（委托那边已经吃过这个亏）。
+  锁名字不是 inode 键，poll 的事件会被 `sort_events` 忽略，所以心跳答 "not held" 是唯一能发现
+  锁丢了的地方；发现了就**重新申请**（`file_lock::regain`）—— 还持着锁的人不会再发请求，
+  没别的路径会去补。被拒才打 ERROR，应用无从得知（POSIX 没这个通道）。
+  共享锁在分区 reopen 时一定会丢（共享持有在 PS 侧只在内存，而 reopen 的 grace 只给
+  "作为键存在"的名字，锁名字从不作为键写入），所以这条路径不是兜底，是必经的。
+- 降级（`LOCK_EX` → `LOCK_SH`）不是原子的，`flock(2)` 自己就这么写：release 是整个名字一起还，
+  所以先还再要共享，中间别的挂载能插进来。**要共享那一步被拒时必须告诉调用方**
+  （丢掉本地持有、答 `EAGAIN`，正是 flock(2) 说的 "either blocks, or fails if LOCK_NB"）；
+  评审抓到的就是这里：原来只打 WARN 还答成功，于是两个挂载都以为自己持有，且永久 ——
+  还持着锁的人不会再发请求，`leased()` 也不再看这个 inode。
+- 干净卸载（`Destroy`）会把锁租约还回去（`give_back_all`），别的挂载不用等满一个 TTL。
+
+测试：`crates/manager/tests/fuse_flock.rs`（两个真实挂载：跨挂载排他与共享、同挂载第二个 fd、
+锁名字不是写围栏、关 fd 还锁、阻塞请求在对方释放后返回、没人放手时 30 s 后答 EAGAIN、
+挂载被 kill 后按租约 TTL 放锁）和 `crates/manager/tests/fs_file_locks.rs`（不需要 libfuse：
+降级被拒要告诉调用方、丢了的租约会重新申请、卸载把锁还回去）。消融七项各自红：
+INIT 不带标志、本地表不判、不要租约、`release` 不投解锁 `SetLk`、降级被拒仍答成功、
+`regain` 不重新申请、卸载不释放。
 
 ### 页缓存：所有读都走内核页缓存，Open 决定是否跨 open 保留（`open_keeps_page_cache`）
 

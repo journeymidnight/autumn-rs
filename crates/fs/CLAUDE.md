@@ -33,7 +33,8 @@ yet had to depend on a crate called fuse and turn off its default features.
 | `segment.rs` | segmented files: map splice/clip/read planning (pure functions), data object and map page read/write, `reclaim` |
 | `publish.rs` | whole-file publish of a new inode (conditional CAS), delete, sessions and dead-session recovery |
 | `multipart.rs` | S3 multipart: upload state machine, part writes, metadata-only Complete, Abort, cleanup and dead-session recovery |
-| `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease` |
+| `ino_lease.rs` | inode leases from the partition holding the inode key: acquire / release, `InoLease`, `write_lease`, and the lock name beside it (`lock_name`, `acquire_lock`, `release_lock`) |
+| `file_lock.rs` | whole-file locks (`flock`) across mounts: the local holders (one per `lock_owner`) and the file's lock lease. Only a kernel mount holds an entry |
 | `batch.rs` | a delegated directory's batch (fuse `--dir-delegation`): intent record, new files and directories (every data unit, then the inodes), names, lowered counts and the directory's own count for its new subdirectories, all under the delegation's lease; `RUST_LOG=autumn_fs::batch=debug` logs a `batch breakdown` line per batch (elapsed at the end of each step, µs). Measured (`cp -a` 600×260 KB, fs `--parts 6`, the run with this line on: batches of 9.5 files / 2.4 MiB on average): median 2.8 ms, the data units most of it (1.9 ms median, a long tail), record / inodes / names / record delete 0.13–1 ms each |
 | `settle.rs` | settling a directory's intent records (a delegation's batch cut off) under its EXCLUSIVE |
 | `dir_lease.rs` | directory leases: DIR_MUTATE for every name change (cached, renewed, given back idle), EXCLUSIVE to remove a directory, writes under them asked again once when refused |
@@ -703,6 +704,62 @@ overwrite the sub-range, write back). Then `InodeMeta.size` is updated.
   and the old name is put back (the source has one extra uncounted name). Closing this requires versioned dirents or a per-attempt nonce; it used to
   return an error and leak here.
   Test: `crates/manager/tests/system_fs_namespace.rs`.
+
+## Whole-file locks (`file_lock.rs`)
+
+`flock(2)` across mounts, for the kernel JIT caches (torch inductor,
+`filelock`, `huggingface_hub`: all `LOCK_EX | LOCK_NB` on a whole file, polled
+by the caller). Two layers, because a mount that asks the kernel for
+`FUSE_FLOCK_LOCKS` owns ALL of that arbitration — including between two
+processes on THAT mount, which the kernel stops judging:
+
+- **the table** (`Locks`, per inode): one entry per open file description (the
+  kernel's `lock_owner`, which a `dup` shares and a second `open` does not),
+  with its kind. It is the local half, and it is load-bearing because the same
+  client never clashes with itself at the partition (a repeat ask is a renewal
+  or a mode change).
+- **the lock lease**: `ino_lease::lock_name` = the inode key plus `0x03`
+  (`key::lock_key`), NOT the write fence's name, so a lock neither takes nor
+  loses the writer slot a write fd holds. Shared = `MODE_STABLE`, exclusive =
+  `MODE_WRITE`: the partition's clash matrix already relates those two exactly
+  as the two lock kinds must (STABLE beside STABLE, each `Deny` against the
+  other's WRITE, WRITE against WRITE refused unless forced, and nothing here
+  forces), so locks needed no new mode and the partition server did not change.
+
+The lease is asked for only when the table's strongest kind CHANGES, so a
+second shared holder costs no round trip and one lock costs one grant and one
+release. An exclusive lock is a writer slot, so it rides an `OP_LEASE` record;
+a shared one is memory-only at the partition. A grant always comes before the
+entry is recorded, so a refused request never leaves a lock this mount does not
+hold; `relax` only ever gives the lease back (release, or release and a fresh
+shared ask for a downgrade, which is therefore not atomic — docs/ops.md).
+
+A downgrade is the one transition that gives the writer slot back and asks
+again, and that ask can be REFUSED (another mount took the file in between).
+`lock` then drops the holder and answers `WouldBlock`, which is what `flock(2)`
+specifies for a conversion — "either blocks, or fails if LOCK_NB was specified".
+Answering `Granted` there (what the first version did, with only a WARN) left
+two mounts each believing they held the file, permanently: a holder of a lock
+it already has makes no further request, and `leased()` stops looking at an
+inode whose lease is `None`.
+
+`lease_tasks::heartbeat_locks` renews the lock names beside the inode leases,
+`join!`ed with the inode heartbeat rather than behind it (a black-holed
+partition holds that one for the whole RPC budget, and a lock lease lapses in
+30 s). A lock name is not an inode key, so the invalidation polls ignore its
+events (`sort_events` parses inode keys only) and that heartbeat's "not held"
+answer is the only place a lost lock is noticed — `regain` then ASKS AGAIN,
+because nothing else would: the holder of a lock it already has makes no
+further request. That path is not a backstop but a certainty for SHARED locks:
+a shared hold is memory-only at the partition, and the reopen grace covers only
+a name that exists as a key, which a lock name never does. A refused re-ask is
+all that can be reported (ERROR); the application cannot be told, POSIX has no
+channel for it. `give_back_all` releases them at a clean unmount.
+
+The mount side (which requests arrive, the retry of a blocking request, the
+release on close) is in `crates/fuse/CLAUDE.md`, "文件锁"; what is supported and
+what is deliberately not (`fcntl` byte ranges, which stay the kernel's and
+return no error) is in docs/ops.md.
 
 ## Directory leases (`dir_lease.rs`)
 
