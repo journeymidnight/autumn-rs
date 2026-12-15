@@ -2402,9 +2402,12 @@ loaded and then every 60 s, so PHYS_USED trails writes on those shards by up to 
 PHYS_USED near 1/N of `du -sb` on an N-shard node means shard 0 is not getting
 them.
 
-The same snapshot backs FUSE `statfs`, and `df -h <mountpoint>` reports it in
-LOGICAL bytes — one copy, as a file is counted: `used` is the cluster's live
-logical bytes (every namespace, not just the mount's), `avail` is `raw_free`
+The same snapshot backs FUSE `statfs`, and `df -h <mountpoint>` reports THE WHOLE
+CLUSTER's space, by design — there are no namespace quotas, so free space is not
+divided between `fs/` and anything else, and a mount has no capacity of its own
+to report (CephFS reports its pool the same way until a directory quota is set).
+It is in LOGICAL bytes — one copy, as a file is counted: `used` is the cluster's
+live logical bytes (every namespace, not just the mount's), `avail` is `raw_free`
 divided by `physical_used / logical size` — NOT the `AMPLIFICATION` above, whose
 `raw used` numerator counts whatever else shares the extent nodes' filesystems
 and so answers how full the disks are rather than what one of our bytes costs —

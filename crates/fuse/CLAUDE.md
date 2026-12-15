@@ -1169,10 +1169,21 @@ RLIMIT_MEMLOCK。
 
 三个量统一用逻辑字节（一份拷贝）：
 - `used` = `logical_stored + logical_open_tail − logical_wal_debt`（去放大、扣死字节）。
-  是**全集群**的，不只本挂载——manager 只发布一个集群口径的数，按命名空间问需要一条
-  不存在的消息（`ClusterDfResp` 是冻结的客户端面）。
+  是**全集群**的，不只本挂载。
 - `avail` = `raw_free` 除以实测放大率。
 - `size` = `used + avail`，所以冷数据转 EC 后它会变大，同 CephFS 的 `MAX AVAIL`。
+
+**挂载看到的就是整个集群的空间，这是定下来的，不是缺口**（用户 2026-12-15："fs 命名空间配额
+不做，让 fs 看到的就是整个集群的空间"）：空闲空间在命名空间之间根本没有划分，`fs/` 和 kvc 抢
+同一块盘，所以没有配额就不存在"这个文件系统的容量"——`used` 含别的命名空间、`avail` 是整个池子
+的。没设目录配额的 CephFS 同样报池子。按命名空间的用量（F-NS-USAGE）仍在做，但那是给 kv 和
+运维看的，不是给这里的 `df`。
+
+**也不按"最先填满的节点"算**：一个字节的每份拷贝要占一个不同的节点，所以一个节点最多持有它
+的一份，能装下的精确条件是 `单价 · S ≤ Σ min(free_i, S)`（Ceph 的 `MAX AVAIL` 按最先填满的
+OSD 推算就是这个）。`Σ free ÷ 单价` 只在各节点空闲均匀时与它相等，不均匀时偏高——3 个 EN、
+RF3、空闲 (10 TB, 1 TB, 1 TB) 时报 4 TB 而实际只能再写 1 TB。**不修**（用户 2026-12-15：
+"因为是内部服务关系不大"）。每个节点的空闲就在 `ClusterDfResp.per_node[].free` 里，要改随时能改。
 
 **为什么不写死 3**：副本数是 `autumn-op bootstrap --replication N+0` 定的，每条流各一份
 （`MgrStreamInfo.replicates`，`N >= 1` 即合法），EC 形状还能按流单独改。写死 3 时
