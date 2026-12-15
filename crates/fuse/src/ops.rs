@@ -519,17 +519,12 @@ impl Filesystem for AutumnFs {
                 s.blocks, s.bfree, s.bavail, s.files, s.ffree, s.bsize, s.namelen, 0,
             ),
             Err(_) => {
-                // Return reasonable defaults
-                reply.statfs(
-                    1 << 30, // blocks
-                    1 << 29, // bfree
-                    1 << 29, // bavail
-                    1 << 20, // files
-                    1 << 19, // ffree
-                    4096,    // bsize
-                    255,     // namelen
-                    0,       // frsize
-                );
+                // A request that was dropped or timed out (a stopped shard)
+                // knows nothing new: answer the last capacity this mount was
+                // told, or zeros if it never was. Not a plausible-looking
+                // default — that reads as a healthy small cluster.
+                let s = crate::statfs::recall();
+                reply.statfs(s.blocks, s.bfree, s.bavail, s.files, s.ffree, s.bsize, s.namelen, 0);
             }
         }) });
     }

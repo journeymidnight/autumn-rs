@@ -1546,47 +1546,19 @@ pub async fn handle_request_in(
             let _ = reply.send(result);
         }
         FsRequest::Statfs { reply } => {
-            // cluster-df: report REAL backend capacity (was hardcoded 1 TiB).
             // statfs is rare (a `df` invocation), so an inline manager call is
-            // fine — but BOUND it so a slow/down manager can't hang the
-            // syscall; on timeout/error fall back to a benign large default.
-            //
-            // Mapping is CONSERVATIVE (÷3 = assume 3-replica). Usable LOGICAL
-            // capacity is a RANGE under EC (cold data is 1.25-1.33×, hot data
-            // 3×); statfs is a single scalar, so — CephFS-style — we collapse
-            // the range to the WORST factor: never over-report free, so `df`
-            // can't lull a writer into an optimistic ENOSPC. Already-EC'd cold
-            // data means real free is higher; under-reporting is the safe side.
-            const BSIZE: u64 = 4096;
-            let fallback = StatfsData {
-                blocks: 1 << 30,
-                bfree: 1 << 29,
-                bavail: 1 << 29,
-                files: 1 << 20,
-                ffree: 1 << 19,
-                bsize: BSIZE as u32,
-                namelen: 255,
-            };
+            // fine — but BOUND it so a slow or down manager cannot hang the
+            // syscall. What the answer is mapped to, and why the factor is
+            // measured rather than assumed, is in `statfs.rs`; an answer that
+            // does not arrive repeats the last one that did.
             let data = match compio::time::timeout(
                 std::time::Duration::from_secs(2),
                 state.client.cluster_df(),
             )
             .await
             {
-                Ok(Ok(r)) if r.raw_total > 0 => {
-                    let blocks = (r.raw_total / 3) / BSIZE;
-                    let avail = (r.raw_free / 3) / BSIZE;
-                    StatfsData {
-                        blocks: blocks.max(1),
-                        bfree: avail,
-                        bavail: avail,
-                        files: 1 << 20,
-                        ffree: 1 << 19,
-                        bsize: BSIZE as u32,
-                        namelen: 255,
-                    }
-                }
-                _ => fallback,
+                Ok(Ok(r)) => crate::statfs::map(&r),
+                _ => crate::statfs::recall(),
             };
             let _ = reply.send(Ok(data));
         }

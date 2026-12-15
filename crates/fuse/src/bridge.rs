@@ -377,6 +377,7 @@ pub struct Adopted {
 }
 
 /// Simplified statfs data.
+#[derive(Clone, Copy)]
 pub struct StatfsData {
     pub blocks: u64,
     pub bfree: u64,

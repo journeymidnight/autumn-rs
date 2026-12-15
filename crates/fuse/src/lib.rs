@@ -5,8 +5,8 @@
 //! `fuser::Filesystem` impl (`ops`), the fuser<->compio channel (`bridge`),
 //! the dispatch loop (`dispatch`) and the shards that run it (`shard`), the kernel cache invalidation thread
 //! (`inval`), the read I/O pool (`read_pool`), daemon-side readahead
-//! (`prefetch`), and the ONLY place core types convert to `fuser` reply types
-//! (`attr`).
+//! (`prefetch`), `df` on the mount (`statfs`), and the ONLY place core types
+//! convert to `fuser` reply types (`attr`).
 
 pub mod attr;
 pub mod bridge;
@@ -19,6 +19,7 @@ pub mod prefetch;
 pub mod read_pool;
 pub mod readahead;
 pub mod shard;
+mod statfs;
 
 /// Every FUSE daemon tunable (`autumn_params::fuse`), one per process.
 pub fn params() -> &'static autumn_params::fuse::FuseParams {

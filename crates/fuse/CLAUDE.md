@@ -1161,15 +1161,85 @@ RLIMIT_MEMLOCK。
 | `crates/fs/` | 文件系统本身（`autumn-fs`）|
 | `crates/rpc/src/server.rs` | Dispatcher 模式参考（bridge 设计）|
 
-## statfs — 保守 3 副本映射
+## statfs — 放大率是量出来的，不是假定的（`statfs.rs`）
 
 `df -h <mountpoint>` 的 `Statfs` 调 `state.client.cluster_df()`（`MSG_CLUSTER_DF`
-聚合快照，每 EN 的 RAW + autumn physical_used 求和），**按 3 副本因子保守映射**：
-`blocks = raw_total/3/4096`，`bavail = bfree = raw_free/3/4096`。EC 下可用逻辑容量是
-个区间（cold EC 1.25–1.33× vs hot 3×），statfs 是单标量 → 收敛到 WORST 因子（CephFS
-式），使 `df` 绝不高报空闲、不会诱使 writer 乐观 ENOSPC（低报是安全侧）。调用有界
-（`compio::time::timeout` 2s），超时/错回退到良性大默认值。文件 `size` 保持逻辑大小
-（副本/EC 放大对 FS 层透明）；inode 计数为常量。
+聚合快照），映射在 `statfs.rs`，一个字节的物理代价**从集群当前的实测放大率来**：
+`physical_used / logical size`，即 EN 自报的 extent 文件长度除以去放大的逻辑字节。
+
+三个量统一用逻辑字节（一份拷贝）：
+- `used` = `logical_stored + logical_open_tail − logical_wal_debt`（去放大、扣死字节）。
+  是**全集群**的，不只本挂载——manager 只发布一个集群口径的数，按命名空间问需要一条
+  不存在的消息（`ClusterDfResp` 是冻结的客户端面）。
+- `avail` = `raw_free` 除以实测放大率。
+- `size` = `used + avail`，所以冷数据转 EC 后它会变大，同 CephFS 的 `MAX AVAIL`。
+
+**为什么不写死 3**：副本数是 `autumn-op bootstrap --replication N+0` 定的，每条流各一份
+（`MgrStreamInfo.replicates`，`N >= 1` 即合法），EC 形状还能按流单独改。写死 3 时
+`--replication 1+0` 的集群被藏掉三分之二的空闲，`5+0` 的被高报 1.67 倍。纯副本集群实测
+放大率精确等于 N。
+
+**分子为什么不是 `autumn-op df` / dashboard 的 `raw used`**：那是 statvfs 口径，答的是"盘有
+多满"（邻居的字节也算），对它自己的问题是对的；放在这里会被读成"我们自己一个字节的代价"。
+EN 数据目录与别的负载共用时两者差得极远（见下表旁注）。`raw_free` 两种算法下都是 statvfs，
+所以邻居占掉的空间本来就不在里面了。代价：GC 打洞后文件长度不变，`physical_used` 因此偏大，
+方向偏保守；放大率有下界 1，否则 GC 截断过的 extent 会让 `avail` 超过背后的容量。
+
+**只有完整的快照才定价**：某个 EN 这一 tick 没答 `df` 时，它的字节不进 `physical_used`、
+它的空闲也不进 `raw_free`（`recovery.rs` 的 df 循环把它 `continue` 掉，只往 `per_node` 里塞
+一行 `online: false`），而 manager 的逻辑扫描是按 extent 全算的、不看谁持有。于是残缺快照拿
+短的分子除完整的分母，**把单价定得比实际便宜**，`avail` 偏高——正是原来那版"绝不高报空闲"
+要防的方向。实测（3 EN、RF3、写 512 MiB，杀掉一个 EN）：`physical_used` 1.0 GB / logical
+512 MB，单价 3.0 → **2.0**，`avail` 报 390.7 GB，而按 RF3 实际装得下 260.5 GB（改前的
+`raw_free/3` 恰好就是这个数）。所以：单价只从**每个 `per_node` 都 `online`** 的快照取并记住，
+残缺快照按**上一次完整快照的单价**算它自己的 `raw_free`——节点掉了 `avail` 就跟着变小，而不是
+变大。从没定过价就照上一次答出来的三元组答（`recall`），一次都没有就报全 0。
+守卫 `a_silent_node_does_not_make_the_price_look_cheaper`（消融 `whole = true` 即红：报 4 TiB
+而不是 8 TiB÷3）。定价判断是纯函数 `decide(df, last_price)`，进程级状态只有 `map` 碰。
+
+**已知代价**：它是存量数据的平均，不是下一个字节的边际代价——新数据一律先按 `replicates`
+落进 open extent，转 EC 在 seal 之后，所以数据大都已转 EC 的集群会把空闲报多，上限
+`replicates ÷ ((K+M)/K)`。要边际代价就得拿到每条流的 `replicates`，客户端面没有任何消息
+带它。
+
+**已知缺口（推断，未复现）**：分子分母是两个时钟上采的——`physical_used` 每 2 s 的 df tick
+一次，但多 shard 的 EN 里非 0 号 shard 每 60 s 才把自己的字节交给 shard 0（ops.md「Cluster
+capacity」）；`logical_stored` 只在整圈扫描结束时发布，`logical_open_tail` 来自 30 s 的 PS 探测。
+写入猛的时候两半各自滞后，误差直接进 `avail`；最坏形状是多 shard 集群里分子滞后到低于分母，
+单价撞到下界 1，`avail` 变成整个 `raw_free`。`ClusterDfResp` 带着 `last_update_ms` 和
+`logical_last_update_ms` 就是给消费者看这个偏斜的，这里还没用。要查先只加日志（打两个年龄和
+算出来的单价），别先加兜底。
+
+**manager 的只读扫描还没出逻辑量时**（`logical_stored + logical_open_tail == 0`，例如刚
+换主）没有因子可算，改报**物理口径**的池子（`physical_used` / `raw_free`），仍是 autumn
+自己的字节，不是邻居的。
+
+**实测**（本机，TCP，EN 数据目录在 /data05 上、与别的负载共用 2.9 TiB；挂载上写
+8×64 MiB = 536,870,912 字节）：
+
+| 布局 | 实测放大率 | `df` avail | `df` used vs `du` |
+|---|---|---|---|
+| 3 EN，`--replication 3+0` | 3.0000 | 419,530,625,024＝`autumn-op df` 的 `writable_low_3x`，逐字节相同 | 536,883,200 对 536,870,912（+12 KB 元数据） |
+| 1 EN，`--replication 1+0` | 1.0000 | 420,607,344,640＝整个 `raw_free`（改前报 1/3） | 同上 |
+| 4 EN，日志/行 EC 3+1，写 3 GiB | 3.0000 | 548,635,103,232 | 3,221,282,816 对 3,221,225,472（+56 KB） |
+
+旁注：同一批数据上 `autumn-op df` 的 `raw_amplification` 报 4,182×–6,256×、`WRITABLE(est)`
+报 375 MB——那就是 `raw used` 分子在共用盘上的样子。
+
+第三行**没有测到转换后的放大率**：3 GiB 分散在 4 条 lane 的 open tail 里，manager 自己报
+`sealed=1.9 KB + open=3.0 GB`，没有 sealed extent 就没有可转的。要测得让每条 lane 写过
+`--max-extent-size-bytes`（最小 1 GiB）使日志滚动，还要 replay floor 越过那个 sealed extent
+（manager 拒绝转换 replay 窗口内的日志 extent）。所以上面"转 EC 后会把空闲报多"是推断，未实测。
+
+调用有界（`compio::time::timeout` 2 s）。**答不上来不编数**：重复上一次答出来的三元组
+（`statfs::remember` / `recall`，进程级），从没答出过才报全 0（`unknown`）——以前回落到写死的
+4 TiB / 2 TiB，长得和一个健康的小集群一模一样。`ops.rs` 里请求被丢弃/超时的那条臂同理。
+
+文件 `size` 保持逻辑大小（副本/EC 放大对 FS 层透明）；inode 计数是常量——树的
+`[0x04]next_inode` 是单调分配计数（含已删的号），不是存活 inode 数，别拿它当 `files`。
+守卫：`statfs.rs` 单测（1/3/5 副本与 4+1 转换后各自的单价、死字节不算 used 但仍占容量、
+静默节点不让单价变便宜、新集群报它持有的物理字节、单价下界、空快照、`size = used + avail`、
+答不上来重复上一次且空快照不覆盖它）。
 
 ## Restart 行为 —— EN vs PS
 

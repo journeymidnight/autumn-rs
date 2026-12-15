@@ -2402,9 +2402,27 @@ loaded and then every 60 s, so PHYS_USED trails writes on those shards by up to 
 PHYS_USED near 1/N of `du -sb` on an N-shard node means shard 0 is not getting
 them.
 
-The same snapshot backs FUSE `statfs`: `df -h <mountpoint>` reflects real
-backend capacity (conservatively, at the 3-replica factor) instead of a fixed
-placeholder.
+The same snapshot backs FUSE `statfs`, and `df -h <mountpoint>` reports it in
+LOGICAL bytes — one copy, as a file is counted: `used` is the cluster's live
+logical bytes (every namespace, not just the mount's), `avail` is `raw_free`
+divided by `physical_used / logical size` — NOT the `AMPLIFICATION` above, whose
+`raw used` numerator counts whatever else shares the extent nodes' filesystems
+and so answers how full the disks are rather than what one of our bytes costs —
+and the two add up to the reported size, so the size grows as cold data converts
+to EC. Only a snapshot every extent node answered sets that price: a node silent
+for one tick is out of `physical_used` and out of `raw_free` alike, while the
+logical scan still counts its extents, so pricing from it would read cheap and
+offer more than fits (measured on 3 ENs with one killed: 3.0x read as 2.0x,
+390.7 GB offered where 260.5 GB fit). Such a snapshot is charged the last whole
+price against its own free space, so a node going away shrinks `avail`. The
+price is not assumed:
+a cluster bootstrapped `--replication 1+0` reports all of its free space, one at
+`5+0` a fifth of it. Two consequences worth knowing before reading the number:
+it is the amplification of what is already STORED, while new data always lands
+at `replicates` and converts later, so a mostly-EC cluster reports more free
+space than a writer can use; and a `df` the manager does not answer within 2 s
+repeats the previous answer (all zeros if there has not been one), rather than a
+plausible-looking default.
 
 ### Amplification in `df` = raw used / logical extent size
 
