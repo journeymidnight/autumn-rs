@@ -2290,9 +2290,11 @@ What to expect:
   `kernel refused FUSE_FLOCK_LOCKS — flock stays mount-local`; locks then behave
   as `fcntl` ranges do above.
 
-Regression: `cargo test -p autumn-manager --features fuse-tests --test fuse_flock`
-(needs `/dev/fuse` and `fusermount3`; ~40 s, one case waits out a killed mount's
-lease).
+Regression: `cargo nextest run -p autumn-manager --features fuse-tests
+-E 'binary(fuse_flock) or binary(fs_file_locks)'` — the first needs `/dev/fuse`
+and `fusermount3` and takes ~35 s (two cases wait out a lease TTL and the
+blocking deadline, in parallel), the second drives the same locks without a
+kernel mount.
 
 ### `tombstone sweep failed ... no address for partition N (ps_id M)`
 

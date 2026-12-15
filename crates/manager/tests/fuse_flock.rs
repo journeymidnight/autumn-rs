@@ -32,9 +32,18 @@ struct Daemon {
     child: std::process::Child,
     dir: std::path::PathBuf,
     _mount: tempfile::TempDir,
+    log: std::path::PathBuf,
+    /// The log's directory, owned so it goes with the daemon: a mountpoint
+    /// cannot hold the log, and /tmp should not keep it after the test. Every
+    /// failure that has only the log to go on reads it before dropping this.
+    _log_dir: tempfile::TempDir,
 }
 
 impl Daemon {
+    fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
     /// SIGKILL without unmounting: the mount stays, every request on it
     /// answers ENOTCONN. This is the "the node running rank A died" case.
     fn kill(&mut self) {
@@ -79,7 +88,9 @@ fn boot_cluster() -> (std::net::SocketAddr, (tempfile::TempDir, tempfile::TempDi
 /// One more mount of that cluster's tree.
 fn mount(mgr_addr: std::net::SocketAddr) -> Daemon {
     let mount_dir = tempfile::tempdir().expect("mountpoint");
-    let log = std::fs::File::create(mount_dir.path().with_extension("fuse.log")).expect("log file");
+    let log_dir = tempfile::tempdir().expect("log dir");
+    let log_path = log_dir.path().join("fuse.log");
+    let log = std::fs::File::create(&log_path).expect("log file");
     let log_err = log.try_clone().expect("log file");
     let child = std::process::Command::new(support_binary_path("autumn-fuse"))
         .arg("--mountpoint")
@@ -90,14 +101,19 @@ fn mount(mgr_addr: std::net::SocketAddr) -> Daemon {
         .stderr(log_err)
         .spawn()
         .expect("spawn autumn-fuse");
-    let mut daemon =
-        Daemon { child, dir: mount_dir.path().to_path_buf(), _mount: mount_dir };
+    let mut daemon = Daemon {
+        child,
+        dir: mount_dir.path().to_path_buf(),
+        _mount: mount_dir,
+        log: log_path,
+        _log_dir: log_dir,
+    };
     let deadline = Instant::now() + Duration::from_secs(90);
     while !mounted(&daemon.dir) {
         if let Some(status) = daemon.child.try_wait().expect("try_wait") {
-            panic!("autumn-fuse exited before mounting: {status}");
+            panic!("autumn-fuse exited before mounting ({status}):\n{}", daemon.log());
         }
-        assert!(Instant::now() < deadline, "autumn-fuse never mounted");
+        assert!(Instant::now() < deadline, "autumn-fuse never mounted:\n{}", daemon.log());
         std::thread::sleep(Duration::from_millis(200));
     }
     daemon
