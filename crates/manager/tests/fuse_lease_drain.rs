@@ -85,12 +85,21 @@ fn a_failed_poll_keeps_the_write_lease() {
         }
         let _ps = start_partition_server_killable_with(128, mgr_addr, ps_addr, PS_FLAGS);
 
-        // Past the lease TTL, B asks for the lease: A still holds it.
+        // Past the lease TTL, B asks for the lease: A still holds it. B's OPEN
+        // is served — the writer slot it could not get waits for its first
+        // byte (`write::ensure_write_lease`) — and that first byte is what the
+        // conflict comes back on.
         compio::time::sleep(Duration::from_secs(20)).await;
-        let b_open = try_open(&mut b, INO, O_WRONLY).await;
+        try_open(&mut b, INO, O_WRONLY).await.expect("b open is served under a read lease");
+        assert_eq!(
+            b.held_leases.borrow().get(&INO).map(|s| s.mode),
+            Some(autumn_rpc::lease_rpc::MODE_READ),
+            "B must not have taken the writer slot A still holds"
+        );
+        let b_write = try_write(&mut b, INO, vec![0xBBu8; 10]).await;
         assert!(
-            b_open.as_ref().is_err_and(|e| format!("{e:#}").contains("lease conflict")),
-            "A's write lease was given up when its poll failed: {b_open:?}"
+            b_write.as_ref().is_err_and(|e| format!("{e:#}").contains("lease conflict")),
+            "A's write lease was given up when its poll failed: {b_write:?}"
         );
 
         // A, still the writer, writes on its open fd and syncs.

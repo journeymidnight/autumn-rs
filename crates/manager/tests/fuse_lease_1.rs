@@ -3,9 +3,10 @@
 //!
 //! 1. Two `FsState` instances (representing two mounts) acquire
 //!    leases via the fuse `Open` dispatch path. A WRITE-mode Open
-//!    on the same ino from the second mount returns Err
-//!    (conflict).
-//! 2. After mount A releases, mount B's WRITE Open succeeds.
+//!    on the same ino from the second mount is served under a READ
+//!    lease — the writer slot waits for the first byte, and that
+//!    first byte is what returns Err (conflict).
+//! 2. After mount A releases, mount B's write succeeds.
 //! 3. Read-only Opens from N mounts coexist on the same ino.
 //! 4. The held_leases bookkeeping refcounts in-mount: multiple
 //!    Opens of the same ino bump the refcount; ReleaseLease fires
@@ -76,6 +77,26 @@ async fn dispatch_open(
     let req = bridge::FsRequest::Open {
         ino,
         flags,
+        reply: tx,
+    };
+    dispatch::handle_request(state, req, None).await;
+    rx.recv_timeout(Duration::from_secs(10))
+        .map_err(|_| anyhow::anyhow!("reply timeout"))?
+}
+
+/// One WRITE through the dispatch path, which is where a deferred write lease
+/// is taken (or refused).
+async fn dispatch_write(
+    state: &mut FsState,
+    ino: u64,
+    offset: i64,
+    data: &[u8],
+) -> anyhow::Result<u32> {
+    let (tx, rx) = bridge::reply_channel::<u32>();
+    let req = bridge::FsRequest::Write {
+        ino,
+        offset,
+        data: data.to_vec(),
         reply: tx,
     };
     dispatch::handle_request(state, req, None).await;
@@ -156,28 +177,79 @@ fn fuse_two_mounts_write_lease_conflict_and_release_unblocks() {
             Some(1)
         );
 
-        // Mount B opens WRITE → conflict → Err.
-        let err_b = dispatch_open(&mut mount_b, ino, /* O_WRONLY = */ 1)
+        // Mount B opens WRITE → the writer slot is refused, so the open is
+        // served under a READ lease and the write lease waits for the first
+        // byte. An fd that writes nothing (a `filelock` lock file) needs no
+        // more than this.
+        let fh_b = dispatch_open(&mut mount_b, ino, /* O_WRONLY = */ 1)
+            .await
+            .expect("B open write is served under a read lease");
+        assert_eq!(fh_b.0, ino);
+        {
+            let held = mount_b.held_leases.borrow();
+            let slot = held.get(&ino).expect("B holds the read lease it opened under");
+            assert_eq!(slot.mode, LEASE_MODE_READ, "B must not claim the writer slot");
+            assert_eq!((slot.writer_refs, slot.reader_refs), (1, 0), "the fd is a writer");
+        }
+
+        // The first byte is where it is refused, and A still holds the slot.
+        let err_b = dispatch_write(&mut mount_b, ino, 0, b"x")
             .await
             .err()
-            .expect("B open write must fail (A holds writer lease)");
+            .expect("B's first write must fail (A holds the writer lease)");
         assert!(
             err_b.to_string().contains("EBUSY"),
             "expected EBUSY in error, got: {err_b}"
         );
-        // B must NOT have a local lease entry after a failed acquire.
-        assert!(mount_b.held_leases.borrow().get(&ino).is_none());
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_READ),
+            "a refused upgrade must leave B's read lease as it was"
+        );
 
-        // Mount A releases → B's WRITE Open now succeeds.
+        // A's writer slot is untouched by any of it.
+        assert_eq!(
+            mount_a.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_WRITE)
+        );
+
+        // Mount A releases → B's deferred write lease is taken by its retry.
+        dispatch_release(&mut mount_b, ino, /* O_WRONLY = */ 1)
+            .await
+            .expect("B release");
         dispatch_release(&mut mount_a, ino, /* O_RDWR = */ 2)
             .await
-            .expect("A release");
+            .expect("A release first write fd");
+        let fh_b = dispatch_open(&mut mount_b, ino, /* O_WRONLY = */ 1)
+            .await
+            .expect("B reopens with the slot free");
+        assert_eq!(fh_b.0, ino);
+        assert_eq!(
+            dispatch_write(&mut mount_b, ino, 0, b"x").await.expect("B writes"),
+            1
+        );
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_WRITE),
+            "the first byte takes the writer slot"
+        );
+        dispatch_release(&mut mount_b, ino, /* O_WRONLY = */ 1)
+            .await
+            .expect("B release after writing");
         assert!(mount_a.held_leases.borrow().get(&ino).is_none());
+        assert!(mount_b.held_leases.borrow().get(&ino).is_none());
 
+        // And with nobody holding it, a write open takes the slot at `open`,
+        // the way it always did.
         let fh_b = dispatch_open(&mut mount_b, ino, /* O_RDWR = */ 2)
             .await
-            .expect("B open write after A release");
+            .expect("B open write with the inode unheld");
         assert_eq!(fh_b.0, ino);
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_WRITE),
+            "an uncontended write open still takes the writer slot at open"
+        );
     });
 }
 
@@ -560,17 +632,150 @@ fn fuse_create_acquires_writer_lease() {
             "Create with O_WRONLY MUST acquire WRITE lease"
         );
 
-        // Mount B tries to open the new file WRITE → conflict.
+        // Mount B tries to open the new file WRITE → the writer slot is A's, so
+        // B is served under a read lease and its first byte is refused.
         // (B has to lookup the name first via Open — but our
         // simplified test uses ino directly; manager-side the
         // lease state is what matters.)
-        let err = dispatch_open(&mut mount_b, ino, /* O_RDWR = */ 2)
+        dispatch_open(&mut mount_b, ino, /* O_RDWR = */ 2)
+            .await
+            .expect("B open WRITE is served under a read lease");
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_READ),
+            "A's Create-acquired writer slot must not be shared"
+        );
+        let err = dispatch_write(&mut mount_b, ino, 0, b"x")
             .await
             .err()
-            .expect("B open WRITE must conflict with A's Create-acquired lease");
+            .expect("B's write must conflict with A's Create-acquired lease");
         assert!(
             err.to_string().contains("EBUSY"),
             "expected EBUSY, got: {err}"
         );
+    });
+}
+
+/// The deferred write lease on the TRUNCATE path, GRANTED. Found by review:
+/// `ensure_write_lease` re-reads the inode under the lease, and `truncate_held`
+/// reaches for that cache unconditionally at its commit point — with the
+/// upgrade merely dropping it, this panicked the shard task (and `segmented`
+/// and `old_size` were read from a copy the upgrade had declared stale). The
+/// refused branch cannot catch any of it: `?` returns before those lines.
+#[test]
+fn a_deferred_truncate_takes_the_lease_once_the_slot_frees() {
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+
+    let n1_dir = tempfile::tempdir().expect("n1");
+    let n2_dir = tempfile::tempdir().expect("n2");
+    let n1_addr = pick_addr();
+    let n2_addr = pick_addr();
+    start_extent_node(n1_addr, n1_dir.path().to_path_buf(), 1);
+    start_extent_node(n2_addr, n2_dir.path().to_path_buf(), 2);
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let _admin = boot_cluster(mgr_addr, n1_addr, n2_addr, 144, 14401).await;
+
+        let mut mount_a = FsState::new(&mgr_addr.to_string()).await.expect("mount A");
+        let mut mount_b = FsState::new(&mgr_addr.to_string()).await.expect("mount B");
+        dispatch::init_root(&mut mount_a).await.expect("init A");
+        dispatch::init_root(&mut mount_b).await.expect("init B");
+
+        let ino = 701u64;
+        seed_file(&mut mount_a, b"trunc.bin", ino).await;
+
+        // A writes 100 bytes and publishes them.
+        dispatch_open(&mut mount_a, ino, /* O_RDWR = */ 2).await.expect("A open");
+        dispatch_write(&mut mount_a, ino, 0, &[0xAAu8; 100]).await.expect("A write");
+        autumn_fs::write::flush_inode(&mut mount_a, ino, autumn_fs::write::FlushReport::ToApplication)
+            .await
+            .expect("A fsync");
+
+        // B opens for writing: refused the slot, served under a read lease.
+        dispatch_open(&mut mount_b, ino, /* O_RDWR = */ 2).await.expect("B open");
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| (s.mode, s.writer_refs)),
+            Some((LEASE_MODE_READ, 1)),
+            "B must hold a read lease with a write fd counted on it"
+        );
+
+        // A writes 100 MORE bytes and publishes them. B is not a reader the
+        // partition pushes to here, so B's cached size stays 100 while the
+        // store says 200 — the copy the upgrade exists to replace.
+        dispatch_write(&mut mount_a, ino, 100, &[0xBBu8; 100]).await.expect("A write 2");
+        autumn_fs::write::flush_inode(&mut mount_a, ino, autumn_fs::write::FlushReport::ToApplication)
+            .await
+            .expect("A fsync 2");
+        assert_eq!(
+            mount_b.inodes.get(&ino).map(|is| is.meta.size),
+            Some(100),
+            "harness: B's cache is supposed to be behind here"
+        );
+
+        // A hands the slot back; B's truncate is the first thing that needs it.
+        // 150 is between B's stale size and the real one on purpose: read from
+        // the stale copy it is a GROW, and the grow sweeps every extent past
+        // 100 — A's second 100 bytes — before widening the size over them.
+        dispatch_release(&mut mount_a, ino, /* O_RDWR = */ 2).await.expect("A release");
+        autumn_fs::write::truncate(&mut mount_b, ino, 150).await.expect("B truncate");
+        assert_eq!(
+            mount_b.held_leases.borrow().get(&ino).map(|s| s.mode),
+            Some(LEASE_MODE_WRITE),
+            "the truncate must have taken the writer slot"
+        );
+
+        // The size is the truncate's, and A's bytes under it are all there.
+        let mut mount_c = FsState::new(&mgr_addr.to_string()).await.expect("mount C");
+        let meta = autumn_fs::meta::get_inode(&mut mount_c, ino).await.expect("C getattr");
+        assert_eq!(meta.size, 150, "the truncate did not land");
+        let got = autumn_fs::read::read(&mut mount_c, ino, 0, 150).await.expect("C read");
+        assert_eq!(got.len(), 150, "short read after the truncate");
+        assert_eq!(&got[..100], &[0xAAu8; 100], "A's first bytes are gone");
+        assert_eq!(&got[100..], &[0xBBu8; 50], "A's bytes past B's stale size were swept away");
+    });
+}
+
+/// A deferred slot goes READ → WRITE on its first byte with NO intervening
+/// close — the granted upgrade itself, which the conflict tests cannot show.
+#[test]
+fn a_deferred_write_fd_upgrades_in_place_on_its_first_byte() {
+    let mgr_addr = pick_addr();
+    start_manager(mgr_addr);
+
+    let n1_dir = tempfile::tempdir().expect("n1");
+    let n2_dir = tempfile::tempdir().expect("n2");
+    let n1_addr = pick_addr();
+    let n2_addr = pick_addr();
+    start_extent_node(n1_addr, n1_dir.path().to_path_buf(), 1);
+    start_extent_node(n2_addr, n2_dir.path().to_path_buf(), 2);
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let _admin = boot_cluster(mgr_addr, n1_addr, n2_addr, 145, 14501).await;
+
+        let mut mount_a = FsState::new(&mgr_addr.to_string()).await.expect("mount A");
+        let mut mount_b = FsState::new(&mgr_addr.to_string()).await.expect("mount B");
+        dispatch::init_root(&mut mount_a).await.expect("init A");
+        dispatch::init_root(&mut mount_b).await.expect("init B");
+
+        let ino = 702u64;
+        seed_file(&mut mount_a, b"upgrade.bin", ino).await;
+
+        dispatch_open(&mut mount_a, ino, /* O_RDWR = */ 2).await.expect("A open");
+        dispatch_open(&mut mount_b, ino, /* O_RDWR = */ 2).await.expect("B open");
+        let epoch_read = mount_b
+            .held_leases
+            .borrow()
+            .get(&ino)
+            .map(|s| s.lease_epoch)
+            .expect("B holds a read lease");
+
+        // The fd stays open across the hand-over: no close, no reopen.
+        dispatch_release(&mut mount_a, ino, /* O_RDWR = */ 2).await.expect("A release");
+        assert_eq!(dispatch_write(&mut mount_b, ino, 0, b"hello").await.expect("B write"), 5);
+        let slot = mount_b.held_leases.borrow().get(&ino).cloned().expect("B still holds a lease");
+        assert_eq!(slot.mode, LEASE_MODE_WRITE, "the first byte did not upgrade the slot");
+        assert_eq!((slot.writer_refs, slot.reader_refs), (1, 0), "the open fd was not kept");
+        assert!(slot.lease_epoch >= epoch_read, "the upgrade did not take a fresh epoch");
     });
 }

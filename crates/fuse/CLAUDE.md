@@ -647,6 +647,87 @@ grant 加一次 release。排他锁会写 `OP_LEASE` 记录（writer slot），�
 INIT 不带标志、本地表不判、不要租约、`release` 不投解锁 `SetLk`、降级被拒仍答成功、
 `regain` 不重新申请、卸载不释放。
 
+### 写租约推迟到第一个字节（`write::ensure_write_lease`）
+
+**写意图的 open 被别的 client 挡住时不再拒绝，而是用读租约开成，把写租约留给第一次真写。**
+跨挂载 `flock` 本身不足以让 kernel JIT 缓存跑通：`filelock`（torch inductor 与
+huggingface_hub 用的那个）开锁文件是 `O_RDWR|O_CREAT|O_TRUNC`，然后 `flock`，然后关掉，
+**一个字节都不写**；而写者租约围栏落在 `open(2)` 上（`lease_mode_for_open` 把任何非
+`O_RDONLY` 映射成 WRITE 并当场申请），所以第二个挂载在 `flock` 发出之前就吃 EBUSY。
+`filelock` 在 open 处只接 `FileNotFoundError` 与 `PermissionError`，EBUSY 是致命
+`OSError`——编译直接挂掉。
+
+**为什么不是"open 处阻塞等"**（一度选过这条，被实测推翻）：我们能阻塞的上界是
+`--reply-timeout-secs`（30 s），而 torch 自己给的预算是 `LOCK_TIMEOUT = 600`；更要紧的是
+等待者在这期间处于**不可中断**的 D 状态（内核在等一个已交给用户态的请求的回复，与当初逼出
+flock 截止时间的是同一件事），把截止时间调大只是把杀不掉的窗口拉长。实测每次持锁 = 一次
+`g++`，2.2–3.4 s，但排队的人要等的是**前面所有人持锁时间之和**：四个进程抢一个 cache 目录
+时每进程自己就持锁 11.6–17.7 s，真实模型配 CUTLASS 走 `nvcc` 只会更久。
+
+什么都没让出去——两个挂载**仍然**不会同时写同一个文件，变的只是"开了但不写"的 fd 不再被拒：
+
+- **Open**：`Conflict` / `RevokePending` ⇒ `defer_write_lease`。本挂载已持读租约（读 fd 已开、
+  第一个写者到来的升级路径）就只在原槽上 `add_ref(WRITE)`，**零 RPC**；什么都不持就
+  `acquire(READ)`（`CLASHES` 里 `t[r][x]` 是唯一一个 READ 被拒的格子，所以别人持 WRITE 时
+  读者照给）。这样槽的状态是 `writer_refs > 0 且 mode == READ`——`mode` 文档里"本挂载当前
+  真正持有的最强租约"的另一半。
+- **第一个字节**：`check_write_allowed` 认出这个状态答 `NO_WRITE_LEASE`，Write arm 据此
+  （**只在**这个 verdict 上）调 `ensure_write_lease` 升级，EBUSY 从 `open` 搬到了这里。
+  这个 verdict 必须单独命名，不能落到 `Ok(())`：`mode` 不是 WRITE 时 `write_lease_for`
+  会退到 `inodes[ino].write_epoch` 或 `ANON`，而 ANON 是告诉分区**跳过围栏**——一次没人
+  在检查排他性的写。
+- **升级成功就在租约下重读 inode**（不是只丢掉）：本挂载持读租约期间对方写者是靠**关闭**
+  才把 size 发布出去的，拿着之前的缓存去 flush 会把那些字节截掉（消融实测：200 字节的文件
+  被发布成 10 字节，丢 190）。只 `remove` 不够，评审查出来两处：`truncate_held` 在提交点
+  无条件 `get_mut(..).unwrap()`，缓存被挖空就**panic 掉分片任务**（消融 a9 复现）；
+  而 `ensure_inode_cached` 重建时 `open_count: 0`，本挂载还开着别的 fd 时下一个 RELEASE
+  就会走"最后一个"分支（逐出条目、丢掉这个 inode 的预取块）。所以 open_count 跨这次替换
+  保留。**`truncate_held` 的 `old_size`/`has_inline` 也必须在升级之后再读**：拿升级前那份
+  会让后面每一步都按一个存储里没有的大小走——偏小时 GROW 路径的 `clean_beyond_eof` 会把对方
+  在那之后写的 extent 当残渣扫掉（消融 a10：A 写到 200、B 缓存还是 100，截到 150 时
+  [100,150) 读回来全是 0，50 字节的数据丢失）。
+- **仍然留着的洞（本次没修，改动之前就有）**：提前返回那一步用的是**缓存里的** size，所以
+  一个持读租约的挂载把文件截到"正好等于自己缓存里那个大小"时会**静默什么都不做**。拿锁文件
+  的快路径要的就是这个提前返回，两者只能二选一；按"不可复现不修"的规矩这里保持现状。
+- **⚠️ 本挂载还有没发布出去的脏字节时不推迟，照旧 EBUSY**（`defer_write_lease` 第一件事就
+  查 `is.dirty`）。那些字节只可能是在一个已经易主的租约下写的，永远落不了地；而推迟的话
+  Open 自己的缓存重载（`needs_reload` 一律 `inodes.remove`，不看脏不脏，而新读租约的 version
+  总是更新）会把它们**悄悄丢掉**，之后 `fsync` 对着已经被扔掉的字节报**成功**。EBUSY 把它们
+  留在原地、留给 fsync 响亮地失败，那才是应用知道自己字节没落地的方式
+  （`fuse_lease_loss.rs::a_writer_whose_lease_was_forgotten_does_not_flush_over_the_next_writer`，
+  消融红）。这个判断必须放在**状态被造出来的地方**：放到第一个字节那里就太晚了，缓存已经没了。
+  对这件事要服务的负载没有任何损失——锁文件以 `O_RDWR` 打开、从不写，永远不脏。
+- **truncate 也要**（`truncate_held`，在 `new_size == old_size` 提前返回**之后**调用）。
+  改大小就是写。顺序是死的：提前返回在前，正是它让零长度锁文件的 `open(O_RDWR|O_TRUNC)`
+  一个租约都不需要；放到前面去，`filelock` 每次开锁文件都会多付一次升级并被拒。
+- **Release 不降级**（`compute_release_action` 多要求 `slot.mode == MODE_WRITE`）：从没拿到
+  writer 槽的挂载没有东西可还，降级只会把读者正用着的读租约 release 掉再要一遍，两次白跑的
+  RPC。
+- `setattr` 的错误不再是写死的 EIO，而是和别的 op 一样走 `err_to_errno`（否则改大小被围栏
+  挡住与存储故障长得一模一样；`segment::hold_transient_write` 的 EBUSY 一直也是这么被压平的）。
+
+测试：`fuse_flock.rs::the_filelock_protocol_works_across_mounts`（`filelock` 逐个系统调用的
+协议，含 unlink→unlock→close 的释放顺序）、`a_deferred_write_lease_is_refused_at_the_first_byte_and_loses_nothing`
+（第一个字节 EBUSY；对方写完关闭后重试成功，且 200 字节一个不少）、
+`a_deferred_truncate_is_refused_too`（自己的文件和 fd：失败的 write 会让内核在下一次
+`ftruncate` 上报它自己攒的错，与守护进程答什么无关）、`fuse_lease_1.rs` 的两个两挂载用例，
+`a_deferred_truncate_takes_the_lease_once_the_slot_frees`（**授予**的那一支：对方放手后
+截断要成功、要拿到 writer 槽，且 B 缓存落后时对方的字节一个不丢）、
+`a_deferred_write_fd_upgrades_in_place_on_its_first_byte`（fd 不关不重开，槽就地
+READ→WRITE）、`fuse_lease_drain.rs`（poll 失败后对方的 open 被服务、第一个字节才冲突）、
+`fuse_lease_loss.rs`（脏字节不推迟），外加 `dispatch.rs` 三个单元测试。消融十项各自红在
+自己的断言上：open 不回退、verdict 不认、Write arm 不升级、升级不丢缓存、truncate 不升级、
+降级不看 writer 槽、`setattr` 压平成 EIO、脏字节也推迟、升级只丢缓存不重读（panic）、
+`old_size` 在升级前读（丢 50 字节）。
+
+真实工作负载实测：两个挂载共享一个 `TORCHINDUCTOR_CACHE_DIR`（在挂载上），两个 CPU
+inductor 冷编译都跑完——14.5 s 与 39.9 s，19 个文件 273 KB。**已知代价**：拿锁的交接要付
+一次 dentry TTL。`filelock` 释放时先 unlink，而普通（未委托）目录的跨挂载 unlink **不发**
+entry 失效（`inval::entry_invalidator` 只有委托目录在用），所以另一个挂载的
+`open(..., O_CREAT)` 会连着答 ~25 s 的 ENOENT 直到 `--attr-ttl-secs`（30 s）过期，上面
+A 的 39.9 s 比单进程的 22.2 s 多出来的就是它。`filelock` 接住 `FileNotFoundError` 当"还没
+轮到我"重试，所以能通，只是慢；这是本次改动之前就有的洞（以前 open 先吃 EBUSY，够不到它）。
+
 ### 页缓存：所有读都走内核页缓存，Open 决定是否跨 open 保留（`open_keeps_page_cache`）
 
 Open 不再回 `FOPEN_DIRECT_IO`。以前回它是为了"测出来的数字不被页缓存命中虚高"——那是测试

@@ -1053,6 +1053,24 @@ lands (it used to be cleared before the put, so a failed put left nothing to ret
 Case: the second one in `crates/manager/tests/fuse_lease_loss.rs` (after A loses its lease, neither the release flush nor the later
 periodic sync may overwrite B's 100 bytes; fsync reports an error).
 
+**A session can hold write fds with no write lease, and that is the one state the ANON fallback must never serve.**
+`write::ensure_write_lease` takes the WRITE lease when the mount holds write fds on a read lease — the state the fuse Open arm
+leaves behind when another client held the writer slot, so that a lock file opened `O_RDWR` and never written is not refused
+(`crates/fuse/CLAUDE.md`, "写租约推迟到第一个字节"). It is the mirror image of the failed-flush state above: there `mode` stays
+WRITE with no fd, here fds exist with no WRITE lease. `write_lease_for` keys on `mode` and so would fall through to
+`write_epoch` or ANON, so the refusal has to come first — the fuse layer's `check_write_allowed` names it (`NO_WRITE_LEASE`),
+and `truncate_held` calls `ensure_write_lease` itself, after its `new_size == old_size` early return. The state is never created
+over unpublished bytes in the first place — the fuse Open arm refuses (EBUSY) when the cached inode is dirty, because its own
+cache reload would drop those bytes before any first byte arrived and the following `fsync` would report success over them
+(`crates/fuse/CLAUDE.md`). On a successful upgrade the cached inode is dropped and RE-READ under the lease, for
+the same reason `hold_transient_write` does it: the other writer published its size by CLOSING, and a copy cached before that
+would be flushed back over those bytes. Re-read rather than merely dropped, because callers past the upgrade reach for that
+cache unconditionally — `truncate_held` takes `get_mut(..).unwrap()` at its commit point, so a hole panics the shard task — and
+because `ensure_inode_cached` rebuilds with `open_count: 0`, which would make the next RELEASE of a file whose other fds are
+still open take the last-close branches. `open_count` is carried across the swap. `truncate_held` also re-reads `old_size` /
+`has_inline` AFTER the upgrade: taken from the older copy, a stale-low size sends the grow path's `clean_beyond_eof` over
+extents the other mount wrote after it (ablation: 50 bytes read back as zeros).
+
 - **Write-write fencing**: the write path is wrapped in `acquire(WRITE)`; on conflict the fsspec facade raises
   `BlockingIOError`, the preempted lease is marked revoked, and `write` fails fast on a revoked lease (anonymous writes without a lease
   are still allowed). The write lease is renewed during long writes.

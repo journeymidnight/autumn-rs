@@ -2241,8 +2241,50 @@ echo "B after:     $?"                                      # → 0
 rm -f "$A"/lock.test
 ```
 
+A lock file is opened for WRITE and never written to, so the writer-lease fence
+had to make room for it: **a write-intent `open` another client holds the writer
+slot on is no longer refused — it is served under a read lease, and the EBUSY
+moves to the first byte actually written.** (With one exception: a mount still
+holding unflushed bytes for that file, written under a lease it has since lost,
+keeps being refused at the open. Those bytes can never land, and serving the
+open would discard them silently and then report a successful `fsync`.) Two mounts still never write one file
+at once; what changed is that an fd which writes nothing is not refused. For the
+JIT cache that is the whole difference: `filelock` opens its lock file
+`O_RDWR|O_CREAT|O_TRUNC`, calls `flock`, and closes it, and it treats anything
+but `FileNotFoundError` / `PermissionError` at that open as fatal — so cross-mount
+`flock` alone did not make the path work. Checking it:
+
+```bash
+python3 - <<'PY'   # with torch's own locking library
+import time
+from filelock import FileLock
+a = FileLock("/mnt/autumn-a/jit/kernel.lock", timeout=60); a.acquire()
+b = FileLock("/mnt/autumn-b/jit/kernel.lock", timeout=5)
+try:
+    b.acquire(); print("BUG: both mounts hold it")
+except TimeoutError:
+    print("refused, as it must be")          # the lock works
+a.release()
+# Over the entry TTL on purpose — the handoff pays it, see below.
+t = time.time(); b.acquire(timeout=60); print(f"B got it after A released ({time.time()-t:.0f} s)")
+b.release()
+PY
+# And the real thing: one TORCHINDUCTOR_CACHE_DIR on the mount, two ranks.
+# Measured here: both cold compiles finished (14.5 s and 39.9 s), 19 files.
+```
+
 What to expect:
 
+- **A lock handoff costs up to one `--attr-ttl-secs` (30 s)**, and it is the
+  mount's one real cost on this path. `filelock` unlinks its lock file before
+  unlocking, and a cross-mount unlink of a name in an ordinary (undelegated)
+  directory sends no entry invalidation, so the other mount's kernel still has
+  the dentry: its `open(..., O_CREAT)` answers ENOENT until the entry's TTL runs
+  out (measured: ~25 s of ENOENT every 50 ms, then success). `filelock` catches
+  that as "not my turn yet" and retries, so a compile completes — torch's own
+  budget is `LOCK_TIMEOUT = 600` — but a contended handoff is slow. Lower
+  `--attr-ttl-secs` to trade cache coherence latency for it. Not a regression:
+  before the open was refused EBUSY and nothing reached this.
 - **A mount that dies holding a lock** releases it when its lease expires:
   `--lease-ttl-secs` (30 s on the partition servers) plus the once-a-second
   expiry scan. Until then every other mount is refused. There is no command to

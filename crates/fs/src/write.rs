@@ -864,6 +864,87 @@ pub(crate) async fn ensure_inode_cached(state: &mut FsState, ino: u64) -> Result
     Ok(())
 }
 
+/// Take the WRITE lease for a file this session has open for writing but holds
+/// only a read lease on. The fuse Open arm leaves that state behind when
+/// another client held the writer slot: rather than refuse the open, it counts
+/// the fd under a read lease and leaves the writer slot to the first byte —
+/// here. A lock file is the reason: `filelock` (torch inductor,
+/// huggingface_hub) opens it `O_RDWR`, calls `flock`, and closes it without
+/// writing a byte, so refusing the open refused the lock itself.
+///
+/// A no-op in every other state, including a revoked slot and one with no write
+/// fd: those are the fuse layer's `check_write_allowed` to name, and it runs
+/// after this.
+pub async fn ensure_write_lease(state: &mut FsState, ino: u64) -> Result<()> {
+    use autumn_rpc::lease_rpc::MODE_WRITE;
+    {
+        let held = state.held_leases.borrow();
+        match held.get(&ino) {
+            Some(slot) if !slot.revoked && slot.writer_refs > 0 && slot.mode != MODE_WRITE => {}
+            _ => return Ok(()),
+        }
+    }
+    // Nothing here guards against a DIRTY cached inode, and that is deliberate:
+    // this state is only ever created by the fuse Open arm, which refuses to
+    // create it over unpublished bytes — it has to, because its own cache
+    // reload would have dropped them before the first byte ever arrived
+    // (`dispatch::defer_write_lease`).
+    let cluster = state.client.clone();
+    let id = state.client_id.clone();
+    let epoch = match crate::ino_lease::acquire(&cluster, &id, ino, MODE_WRITE).await {
+        Ok(crate::ino_lease::AcquireResult::Granted(info)) => info.version,
+        Ok(crate::ino_lease::AcquireResult::Conflict { message }) => {
+            return Err(anyhow::anyhow!("EBUSY: writer lease conflict on ino {ino}: {message}"))
+        }
+        Ok(crate::ino_lease::AcquireResult::RevokePending { eta }) => {
+            return Err(anyhow::anyhow!("EBUSY: lease on ino {ino} still pending after the wait ({eta:?})"))
+        }
+        Ok(crate::ino_lease::AcquireResult::NotFound) => {
+            return Err(anyhow::anyhow!("ENOENT: inode {ino} no longer exists"))
+        }
+        Err(e) => return Err(anyhow::anyhow!("AcquireLease ino {ino}: {e}")),
+    };
+    let took = match state.held_leases.borrow_mut().get_mut(&ino) {
+        Some(slot) => {
+            slot.mode = MODE_WRITE;
+            slot.lease_epoch = epoch;
+            // The grant supersedes a revoke observed while it was in flight,
+            // as it does on the Open path.
+            slot.revoked = false;
+            true
+        }
+        None => false,
+    };
+    if !took {
+        // Every fd closed while the grant was in flight. Hand the writer slot
+        // straight back rather than hold one nothing on this mount counts.
+        if let Err(e) = crate::ino_lease::release(&cluster, &id, ino).await {
+            tracing::warn!(ino, error = %e, "giving back a write lease nothing holds failed; TTL revoke is the backstop");
+        }
+        return Err(anyhow::anyhow!("EIO: write refused on ino {ino}: the file closed while its write lease was being taken"));
+    }
+    // Read it again under the lease: the other writer's close is what published
+    // its size, and a copy cached before that would be flushed back over it.
+    //
+    // RE-READ, not just drop. Callers past this point reach for the cached
+    // inode unconditionally (`truncate_held` takes `get_mut(..).unwrap()` at
+    // its commit point), so leaving a hole panics the shard task; and
+    // `ensure_inode_cached` rebuilds with `open_count: 0`, which would make the
+    // next RELEASE of a file whose other fds are still open take the
+    // last-close branches (evicting the entry and this inode's prefetch
+    // blocks). The fds this mount has open survive the swap.
+    let open_count = state.inodes.get(&ino).map(|is| is.open_count).unwrap_or(0);
+    state.inodes.remove(&ino);
+    state.dirty_inodes.remove(&ino);
+    ensure_inode_cached(state, ino).await?;
+    if let Some(is) = state.inodes.get_mut(&ino) {
+        is.open_count = open_count;
+        is.cached_version = epoch;
+    }
+    tracing::info!(ino, lease_epoch = epoch, "write lease taken at the first write, not at open");
+    Ok(())
+}
+
 /// Truncate a file to the given size.
 ///
 /// A segmented file is changed only under a WRITE lease. `open(O_TRUNC)` and
@@ -899,12 +980,27 @@ async fn truncate_held(state: &mut FsState, ino: u64, new_size: u64) -> Result<(
     // to answer success over the hole.
     flush_inode(state, ino, FlushReport::BestEffort).await?;
 
-    // Extract old_size and inline info
+    // A size that already matches ends here, and it is checked BEFORE the
+    // lease on purpose: that is what keeps `open(O_RDWR|O_TRUNC)` of a
+    // zero-length lock file free of any lease at all.
+    if state.inodes.get(&ino).is_some_and(|is| is.meta.size == new_size) {
+        return Ok(());
+    }
+
+    // A size change is a write, so a session that deferred its write lease at
+    // open takes it here.
+    ensure_write_lease(state, ino).await?;
+
+    // Read the size AFTER the upgrade: it re-read the inode under the lease,
+    // because what the cache held before could predate the other mount's
+    // writes. Taking `old_size` from that older copy made every step below
+    // work on a size the store does not have — a stale-low one leaves
+    // `stripe.reach` and the extent sweep short of the extents they exist to
+    // find — and a size that turns out to match now has nothing left to do.
     let (old_size, has_inline) = {
         let is = state.inodes.get(&ino).unwrap();
         (is.meta.size, is.meta.inline_data.is_some())
     };
-
     if new_size == old_size {
         return Ok(());
     }

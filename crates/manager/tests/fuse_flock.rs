@@ -128,11 +128,25 @@ fn flock(f: &std::fs::File, op: i32) -> std::io::Result<()> {
     }
 }
 
-/// Read-only: a write open from a second mount is refused by the writer
-/// lease long before any lock call (EBUSY), so a lock file is opened the
-/// only way two mounts can hold it at once.
+/// Read-only, which every mount may do at once. `filelock_open` is the shape
+/// the JIT libraries actually use.
 fn open(path: &Path) -> std::fs::File {
     std::fs::OpenOptions::new().read(true).open(path).expect("open")
+}
+
+/// `filelock`'s own open, syscall for syscall (`filelock/_unix.py`):
+/// `O_RDWR | O_TRUNC | O_NOFOLLOW | O_CREAT`. It catches only
+/// `FileNotFoundError` and `PermissionError` here, so any other errno is a
+/// fatal `OSError` and the lock is never even attempted.
+fn filelock_open(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
 }
 
 /// Creates the lock file and closes it, so neither mount holds a write
@@ -328,4 +342,125 @@ fn a_blocking_flock_nobody_releases_gives_up_with_eagain() {
     let (waited, err) = waiter.join().expect("waiter");
     assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "B after {waited:?}: {err}");
     assert!(waited >= Duration::from_secs(25), "B gave up early: {waited:?}");
+}
+
+/// The driving workload, end to end: `filelock`'s exact protocol on two
+/// mounts. Cross-mount `flock` alone did not make it work — the writer-lease
+/// fence refused the second mount's `O_RDWR` open with EBUSY before `flock`
+/// was ever sent, and `filelock` catches only FileNotFound and Permission
+/// there, so the second rank's compile died with a fatal OSError. The write
+/// lease now waits for the first byte, which a lock file never has.
+#[test]
+fn the_filelock_protocol_works_across_mounts() {
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+    let b = mount(mgr);
+
+    let name = "kernel.lock";
+    let fa = filelock_open(&a.dir.join(name)).expect("A opens the lock file");
+    flock(&fa, libc::LOCK_EX | libc::LOCK_NB).expect("A takes the lock");
+
+    // THE REGRESSION POINT: this open is what used to be EBUSY.
+    let fb = filelock_open(&b.dir.join(name)).expect("B opens the lock file A holds");
+    let err = flock(&fb, libc::LOCK_EX | libc::LOCK_NB).expect_err("B took A's lock");
+    assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "B: {err}");
+
+    // `_release()`: unlink, unlock, close — in that order.
+    std::fs::remove_file(a.dir.join(name)).expect("A unlinks its lock file");
+    flock(&fa, libc::LOCK_UN).expect("A unlocks");
+    drop(fa);
+
+    // And the next rank gets it.
+    let fb2 = filelock_open(&b.dir.join(name)).expect("B reopens");
+    flock(&fb2, libc::LOCK_EX | libc::LOCK_NB).expect("B takes the freed lock");
+    flock(&fb2, libc::LOCK_UN).expect("B unlocks");
+}
+
+/// What the deferred lease does NOT give away: two mounts still never write
+/// one file at once. The refusal moves from `open` to the first byte, and the
+/// bytes the other mount wrote while this one held a read lease are read again
+/// under the write lease — otherwise this write would publish a size from
+/// before them and cut them off.
+#[test]
+fn a_deferred_write_lease_is_refused_at_the_first_byte_and_loses_nothing() {
+    use std::io::{Seek, Write};
+
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+    let b = mount(mgr);
+
+    let name = "weights.bin";
+    let mut wa = std::fs::File::create(a.dir.join(name)).expect("create on A");
+    wa.write_all(&[b'a'; 100]).expect("A writes 100");
+
+    // B opens for writing while A holds the writer slot: served, under a read
+    // lease, with nothing of A's 100 bytes published yet (A's daemon buffers
+    // them until its close), so B's cached size is 0.
+    let mut wb = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(b.dir.join(name))
+        .expect("B opens for writing a file A is writing");
+
+    // The first byte is where B is refused.
+    let err = wb.write_all(&[b'b'; 10]).expect_err("B wrote a file A holds the writer slot on");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "B: {err}");
+
+    // A finishes: 200 bytes, published by its close.
+    wa.write_all(&[b'a'; 100]).expect("A writes 100 more");
+    drop(wa);
+
+    // Now B's write takes the slot — and must land on top of A's 200 bytes,
+    // not on the empty file B had cached. Retried, because `close(2)` does
+    // not wait for the FUSE RELEASE that hands the slot back; every client
+    // that polls for a lock retries anyway.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        wb.rewind().expect("B seeks to 0");
+        match wb.write_all(&[b'b'; 10]) {
+            Ok(()) => break,
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                assert!(Instant::now() < deadline, "A's release never freed the writer slot");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => panic!("B writes once the slot is free: {e}"),
+        }
+    }
+    wb.flush().expect("B flushes");
+    drop(wb);
+
+    let len = std::fs::metadata(b.dir.join(name)).expect("stat on B").len();
+    assert_eq!(len, 200, "B's write published a size from before A's bytes");
+    let got = std::fs::read(a.dir.join(name)).expect("read on A");
+    assert_eq!(got.len(), 200, "A reads a different length than B");
+    assert_eq!(&got[..10], &[b'b'; 10], "B's bytes are not there");
+    assert_eq!(&got[10..], &[b'a'; 190], "A's bytes past B's write are gone");
+}
+
+/// A size change is a write too, so a mount that deferred its write lease is
+/// refused there as well. 50, not 0: `truncate_held` returns early when the
+/// size does not change, and that early return is exactly what keeps
+/// `open(O_RDWR|O_TRUNC)` of a zero-length lock file from needing a lease.
+/// Its own file and its own fd, because a failed write stashes an error the
+/// kernel reports at the next `ftruncate` whatever the daemon answers.
+#[test]
+fn a_deferred_truncate_is_refused_too() {
+    use std::io::Write;
+
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+    let b = mount(mgr);
+
+    let name = "trunc.bin";
+    let mut wa = std::fs::File::create(a.dir.join(name)).expect("create on A");
+    wa.write_all(&[b'a'; 200]).expect("A writes 200");
+    wa.flush().expect("A flushes");
+
+    let wb = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(b.dir.join(name))
+        .expect("B opens for writing a file A is writing");
+    let err = wb.set_len(50).expect_err("B truncated a file A holds the writer slot on");
+    assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "B truncate: {err}\n{}", b.log());
 }

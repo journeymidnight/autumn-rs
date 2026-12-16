@@ -63,8 +63,13 @@ fn lease_mode_for_open(flags: i32) -> u8 {
 ///
 /// `WriterClosed` / `WillRevokeIn` / overflow sentinel do NOT
 /// mark.
+/// The one verdict the write path ACTS on instead of reporting: write fds are
+/// open here and the write lease is not held, so the first byte takes it.
+/// Named once so the arm below and the Write arm cannot drift apart.
+pub const NO_WRITE_LEASE: &str = "no write lease";
+
 /// Pure-fn lease check used by the Write
-/// arm of `FsRequest`. Three states:
+/// arm of `FsRequest`. Five states:
 ///
 /// - `Ok(())`: this mount holds a write fd on the inode, not revoked.
 /// - `Err("revoked")`: held entry but server-side revoked (the
@@ -73,6 +78,18 @@ fn lease_mode_for_open(flags: i32) -> u8 {
 ///   — a read-only opener, or a mount that downgraded when its last write fd
 ///   closed). Keyed on the ROLE COUNT rather than `mode` because `mode` also
 ///   reads WRITE for the window in which a write fd is open alongside readers.
+/// - `Err(NO_WRITE_LEASE)`: write fds ARE open, but this mount holds only a
+///   read lease — the state the Open arm leaves behind when another client held
+///   the writer slot (`dispatch::defer_write_lease`). This is the one verdict
+///   the Write arm ACTS on instead of reporting: it takes the lease
+///   (`write::ensure_write_lease`) and writes, or answers that refusal. It must
+///   be named rather than fall through to `Ok(())`, because with `mode` not
+///   WRITE `write_lease_for` drops to `inodes[ino].write_epoch` or ANON, and
+///   ANON tells the partition to skip fencing — file CONTENT would go out with
+///   nothing checking this mount's exclusivity. (Attributes are another
+///   matter: `meta::set_attr` with no size change writes ANON from here, as a
+///   chmod by path with no fd always has, and it applies a delta inside a CAS
+///   loop rather than publishing a size.)
 /// - `Err("no lease")`: no entry at all — caller dropped through
 ///   Open without acquiring, or a wholesale invalidate dropped the
 ///   map. Either way, refuse the write.
@@ -88,6 +105,7 @@ pub fn check_write_allowed(
         None => Err("no lease"),
         Some(slot) if slot.revoked => Err("revoked"),
         Some(slot) if slot.writer_refs == 0 => Err("wrong mode"),
+        Some(slot) if slot.mode != LEASE_MODE_WRITE => Err(NO_WRITE_LEASE),
         Some(_) => Ok(()),
     }
 }
@@ -115,7 +133,8 @@ pub fn check_write_allowed(
 ///   dispatcher releases the write lease and re-acquires a READ one, so a
 ///   lingering reader (`tail -f`) stops occupying the single writer slot and
 ///   blocking every other mount's writer. Never set together with
-///   `must_drop_entry`.
+///   `must_drop_entry`, and never for a mount that holds no writer slot to
+///   give back (its write open was refused one).
 /// - `propagate_flush_err`: the dispatcher should answer the RELEASE
 ///   with EIO rather than swallowing it. True iff NOT revoked (a
 ///   revoked flush is best-effort; the bytes will fence at the PS
@@ -148,12 +167,18 @@ pub fn compute_release_action(
             // already describes the state.
             let last_writer =
                 role == autumn_rpc::lease_rpc::MODE_WRITE && slot.writer_refs == 1;
+            // A mount whose write open was refused the writer slot never took
+            // one (`write::ensure_write_lease` leaves it to the first byte, and
+            // this fd may have written nothing), so there is nothing to hand
+            // back: the downgrade would release the READ lease the remaining
+            // readers hold and ask for it again, two round trips for no change.
+            let holds_writer_slot = slot.mode == autumn_rpc::lease_rpc::MODE_WRITE;
             ReleaseAction {
                 must_flush: kernel_flush || last || slot.revoked || last_writer,
                 must_drop_entry: last || slot.revoked,
                 // A revoked entry is dropped whole, so there is nothing to
                 // downgrade: the next Open re-acquires from scratch.
-                downgrade_to_read: last_writer && !last && !slot.revoked,
+                downgrade_to_read: last_writer && !last && !slot.revoked && holds_writer_slot,
                 propagate_flush_err: !slot.revoked,
             }
         }
@@ -187,6 +212,92 @@ pub struct ReleaseAction {
 /// (refcount+1) and must NOT trigger a reload.
 pub fn inode_cache_needs_reload(cached_version: u64, acquired_version: u64) -> bool {
     acquired_version > 0 && cached_version < acquired_version
+}
+
+/// A write open whose writer slot another client holds: keep the fd, take a
+/// READ lease instead, and leave the write lease to the first byte
+/// (`write::ensure_write_lease`). Returns the lease version the inode cache is
+/// compared against, exactly as a granted acquire would.
+///
+/// WHY the refusal moves off `open`: the kernel JIT cache is the workload, and
+/// `filelock` — what torch inductor and huggingface_hub lock with — opens its
+/// lock file `O_RDWR|O_CREAT|O_TRUNC`, calls `flock`, and closes it without
+/// writing a byte. It catches only `FileNotFoundError` and `PermissionError` at
+/// the open, so EBUSY there was a fatal `OSError` and the second mount's
+/// compile died before `flock` was ever sent. Blocking the open instead cannot
+/// work: our ceiling is `--reply-timeout-secs` (30 s) against torch's 600 s
+/// budget, and the waiter sits in an uninterruptible wait meanwhile. Nothing is
+/// given away — two mounts still never write the same file at once; this only
+/// stops refusing fds that write nothing.
+///
+/// `Err` keeps the old behaviour, EBUSY at `open`.
+async fn defer_write_lease(
+    state: &mut FsState,
+    ino: u64,
+    lease_was_held: bool,
+    refusal: &str,
+) -> Result<(u64, Option<Vec<u8>>)> {
+    // NOT for a mount holding unpublished bytes for this file: refuse as
+    // before. Those bytes can only have been made under a lease that has since
+    // moved on, so they can never land — and the Open below would DROP them
+    // silently (its `needs_reload` branch removes the cached inode, dirty or
+    // not, and the fresh read lease's version always looks newer), after which
+    // `fsync` reports success over bytes that were thrown away. The old EBUSY
+    // leaves them to fail loudly at the fsync instead, which is how the
+    // application finds out (`crates/manager/tests/fuse_lease_loss.rs`).
+    // Nothing is lost for the workload this is all for: a lock file is opened
+    // `O_RDWR` and never written, so it is never dirty.
+    if state.inodes.get(&ino).is_some_and(|is| is.dirty) {
+        return Err(anyhow!(
+            "EBUSY: writer lease conflict on ino {ino}: {refusal} (this mount still holds \
+             unflushed bytes written under a lease it has lost)"
+        ));
+    }
+    if lease_was_held {
+        // Read fds are already open here and their read lease stays: the write
+        // fd is counted on it and the manager is asked for nothing.
+        let mut held = state.held_leases.borrow_mut();
+        let Some(slot) = held.get_mut(&ino) else {
+            return Err(anyhow!("EBUSY: writer lease conflict on ino {ino}: {refusal}"));
+        };
+        slot.add_ref(LEASE_MODE_WRITE);
+        return Ok((slot.lease_epoch, None));
+    }
+    let cluster = state.client.clone();
+    let id = state.client_id.clone();
+    // `with_value` like every other open that held no lease: the grant carries
+    // the inode as stored, so this open adopts it instead of leaving a copy
+    // that may predate the writer whose slot it was just refused — a copy the
+    // read lease then makes `cache_trusted`, so `stat` would answer from it.
+    match lease::acquire_with_value(&cluster, &id, ino, LEASE_MODE_READ).await {
+        Ok(lease::AcquireResult::Granted(info)) => {
+            let mut held = state.held_leases.borrow_mut();
+            let slot = held.entry(ino).or_insert(FuseLease {
+                writer_refs: 0,
+                reader_refs: 0,
+                mode: LEASE_MODE_READ,
+                lease_epoch: info.version,
+                revoked: false,
+            });
+            slot.mode = LEASE_MODE_READ;
+            slot.lease_epoch = info.version;
+            slot.revoked = false;
+            slot.add_ref(LEASE_MODE_WRITE);
+            tracing::info!(
+                ino,
+                lease_epoch = info.version,
+                "open: the writer slot is held elsewhere; opened under a read lease, the write \
+                 lease waits for the first byte"
+            );
+            Ok((info.version, info.value))
+        }
+        Ok(lease::AcquireResult::NotFound) => Err(anyhow!("ENOENT: inode {ino} no longer exists")),
+        // A reader clashes with nobody but an EXCLUSIVE holder, so this is not
+        // the ordinary conflict; report the writer's refusal with it.
+        other => Err(anyhow!(
+            "EBUSY: writer lease conflict on ino {ino}: {refusal} (read lease: {other:?})"
+        )),
+    }
 }
 
 /// Plan the blocks ahead of a sequential reader of `ino` and hand them to the
@@ -1083,11 +1194,24 @@ pub async fn handle_request_in(
                             slot.add_ref(req_mode);
                             info.version
                         }
+                        // Refused the writer slot: open anyway, under a read
+                        // lease, and leave the write lease to the first byte.
                         Ok(AcquireResult::Conflict { message }) => {
-                            return Err(anyhow!("EBUSY: writer lease conflict on ino {ino}: {message}"));
+                            let (version, value) =
+                                defer_write_lease(state, ino, lease_was_held, &message).await?;
+                            granted_meta = value.as_deref().map(autumn_fs::schema::decode_inode_meta);
+                            version
                         }
                         Ok(AcquireResult::RevokePending { eta }) => {
-                            return Err(anyhow!("EBUSY: lease on ino {ino} still pending after the wait ({eta:?})"));
+                            let (version, value) = defer_write_lease(
+                                state,
+                                ino,
+                                lease_was_held,
+                                &format!("still pending after the wait ({eta:?})"),
+                            )
+                            .await?;
+                            granted_meta = value.as_deref().map(autumn_fs::schema::decode_inode_meta);
+                            version
                         }
                         // Deleted since this handle was looked up: no lease.
                         Ok(AcquireResult::NotFound) => return Err(anyhow!("ENOENT: inode {ino} no longer exists")),
@@ -1334,6 +1458,17 @@ pub async fn handle_request_in(
             };
             let result = match lease_check {
                 Ok(()) => write::write(state, ino, offset, &data).await,
+                // The open was refused the writer slot and holds a read lease
+                // and nothing more. This is the first byte, so take the write
+                // lease now; the refusal it can return is the EBUSY that used
+                // to come out of `open`, where a lock file could not survive it.
+                Err(NO_WRITE_LEASE) => {
+                    async {
+                        write::ensure_write_lease(state, ino).await?;
+                        write::write(state, ino, offset, &data).await
+                    }
+                    .await
+                }
                 Err(reason) => Err(anyhow!(
                     "EIO: write refused on ino {}: lease {}",
                     ino,
@@ -1783,6 +1918,55 @@ mod r2_p0_2_3_lease_check_tests {
                 must_flush: true,
                 must_drop_entry: false,
                 downgrade_to_read: true,
+                propagate_flush_err: true,
+            }
+        );
+    }
+
+    /// A write fd opened while another client held the writer slot sits on a
+    /// READ lease until its first byte. The write path must name that state
+    /// rather than let it reach `write_lease_for`, which with `mode` not WRITE
+    /// stamps ANON and tells the partition to skip fencing.
+    #[test]
+    fn a_write_fd_with_no_write_lease_is_refused() {
+        let mut held = HashMap::new();
+        let mut slot = lease(LEASE_MODE_READ, 0, false);
+        slot.add_ref(LEASE_MODE_WRITE); // open(O_RDWR), writer slot refused
+        assert_eq!((slot.writer_refs, slot.reader_refs, slot.mode), (1, 0, LEASE_MODE_READ));
+        assert_eq!(check_write_allowed(&held, 7), Err("no lease"));
+        held.insert(7, slot);
+        assert_eq!(check_write_allowed(&held, 7), Err("no write lease"));
+    }
+
+    /// Once the first byte takes the write lease, the same slot writes.
+    #[test]
+    fn the_deferred_slot_writes_once_it_holds_the_lease() {
+        let mut held = HashMap::new();
+        let mut slot = lease(LEASE_MODE_READ, 0, false);
+        slot.add_ref(LEASE_MODE_WRITE);
+        slot.mode = LEASE_MODE_WRITE; // what `ensure_write_lease` does
+        slot.lease_epoch = 9;
+        held.insert(7, slot);
+        assert_eq!(check_write_allowed(&held, 7), Ok(()));
+    }
+
+    /// Closing a deferred write fd with readers left must NOT downgrade: there
+    /// is no writer slot to hand back, and the release + re-acquire would drop
+    /// the readers' own lease and ask for it again for nothing.
+    #[test]
+    fn closing_a_deferred_writer_does_not_downgrade() {
+        let mut held = HashMap::new();
+        let mut slot = lease(LEASE_MODE_READ, 1, false); // a read fd
+        slot.add_ref(LEASE_MODE_WRITE); // the deferred write fd
+        held.insert(7, slot);
+        let action = compute_release_action(&held, 7, false, LEASE_MODE_WRITE);
+        assert_eq!(
+            action,
+            ReleaseAction {
+                // Still flushed: `last_writer` does not depend on the lease.
+                must_flush: true,
+                must_drop_entry: false,
+                downgrade_to_read: false,
                 propagate_flush_err: true,
             }
         );

@@ -197,9 +197,15 @@ impl Filesystem for AutumnFs {
             size,
             atime,
             mtime,
+            // Mapped like every other op, not a flat EIO. A size change is a
+            // write, so it meets the writer-lease fence: both the deferred
+            // write lease (`write::ensure_write_lease`) and a segmented file
+            // held elsewhere (`segment::hold_transient_write`) answer EBUSY
+            // here, which an application must be able to tell from a storage
+            // failure — the reason `err_to_errno` has that arm at all.
             reply: self.reply(move |res| match res {
                 Ok(attr) => reply.attr(&ttl(), &attr),
-                Err(_) => reply.error(libc::EIO),
+                Err(e) => reply.error(err_to_errno(&e)),
             }),
         });
     }

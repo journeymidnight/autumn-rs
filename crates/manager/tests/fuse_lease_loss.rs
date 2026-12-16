@@ -220,6 +220,14 @@ fn a_writer_whose_lease_was_forgotten_does_not_flush_over_the_next_writer() {
         // asks, and B holds the lease, so it is refused — leaving A's dirty
         // state with NO lease entry at all. That is the shape in which a
         // flush used to go out anonymous.
+        //
+        // A write open refused the writer slot is normally served under a READ
+        // lease, with the write lease left to the first byte
+        // (`dispatch::defer_write_lease`). NOT here, and this test is why: the
+        // Open's own cache reload would drop A's unpublished bytes (dirty or
+        // not) and the fsync below would then report SUCCESS over bytes that
+        // were thrown away. A mount holding unflushed bytes written under a
+        // lease it has lost keeps getting EBUSY.
         let reopen = try_open(&mut a, INO, O_WRONLY).await;
         assert!(reopen.is_err(), "a re-open under B's lease was granted: {reopen:?}");
         assert!(a.held_leases.borrow().get(&INO).is_none(), "harness: the revoked entry is still there");
