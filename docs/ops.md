@@ -2265,26 +2265,51 @@ try:
 except TimeoutError:
     print("refused, as it must be")          # the lock works
 a.release()
-# Over the entry TTL on purpose — the handoff pays it, see below.
 t = time.time(); b.acquire(timeout=60); print(f"B got it after A released ({time.time()-t:.0f} s)")
 b.release()
 PY
 # And the real thing: one TORCHINDUCTOR_CACHE_DIR on the mount, two ranks.
-# Measured here: both cold compiles finished (14.5 s and 39.9 s), 19 files.
+# Measured here: five cold contended pairs, 14.7-15.7 s per rank, 19 files —
+# the same as the two ranks sharing a cache dir on a local disk (14.8 / 15.5).
+# A sixth pair once took 14.7 / 39.0 and has not reproduced since; if you see
+# that shape it is known and unattributed, not a lock problem (the traced run
+# spent 0.00 s blocked in flock over 44 calls).
 ```
 
 What to expect:
 
-- **A lock handoff costs up to one `--attr-ttl-secs` (30 s)**, and it is the
-  mount's one real cost on this path. `filelock` unlinks its lock file before
-  unlocking, and a cross-mount unlink of a name in an ordinary (undelegated)
-  directory sends no entry invalidation, so the other mount's kernel still has
-  the dentry: its `open(..., O_CREAT)` answers ENOENT until the entry's TTL runs
-  out (measured: ~25 s of ENOENT every 50 ms, then success). `filelock` catches
-  that as "not my turn yet" and retries, so a compile completes — torch's own
-  budget is `LOCK_TIMEOUT = 600` — but a contended handoff is slow. Lower
-  `--attr-ttl-secs` to trade cache coherence latency for it. Not a regression:
-  before the open was refused EBUSY and nothing reached this.
+- **A lock handoff is a round trip, not a cache timeout.** It used to be up to
+  one `--attr-ttl-secs` (30 s): `filelock` unlinks its lock file before
+  unlocking, a cross-mount unlink in an ordinary (undelegated) directory sends
+  no entry invalidation — there is nobody holding a lease to send it to — so the
+  other mount's kernel kept its dentry and its `open(..., O_CREAT)` answered
+  ENOENT until the entry expired. The mount now answers **ESTALE** for an inode
+  the kernel names that is gone, which makes the kernel revalidate that entry
+  and create the file. Measured on one box, the same probe run three times as
+  after / before / after: **2.82 s** to acquire with **0** ENOENT on the lock
+  file, **31.02 s** with **561**, then **2.82 s** with **0** again. Nothing to
+  tune; `--attr-ttl-secs` no longer bounds this.
+- **Two holders for the width of one RELEASE, if a third process is racing
+  them — and this change makes it easier to hit.** The holder unlinks while its
+  own fd is still open, so the inode lives until its mount's RELEASE lands, and
+  in that window another mount can still open it BY NAME through its cached
+  entry and lock it. That half is unchanged (the inode is alive, so there is no
+  stale handle to report). What changed is just after it: a third process used
+  to sit in ENOENT until the entry expired, and that wait usually outlasted the
+  window; now it creates a fresh lock file in one round trip and locks that
+  while the first still holds the nameless one. Milliseconds, three parties, and
+  no local filesystem has it (there the unlink makes the entry negative at
+  once). Not fixed — an entry invalidation still has no sender. A workload that
+  cannot tolerate it needs a cache directory per rank, which means no sharing at
+  all; a lock file per rank is NOT a mitigation, it just removes the mutual
+  exclusion.
+- **An ESTALE can still reach the application.** The kernel spends its one
+  revalidating retry on the first one, so if the retry's LOOKUP finds a name
+  another rank just created and THAT inode is deleted in the same window, the
+  second ESTALE goes to the caller — and `filelock` treats anything but
+  `FileNotFoundError` / `PermissionError` as fatal. Inferred from the retry
+  budget, not reproduced; the retry count is the kernel's, so the daemon cannot
+  bound it.
 - **A mount that dies holding a lock** releases it when its lease expires:
   `--lease-ttl-secs` (30 s on the partition servers) plus the once-a-second
   expiry scan. Until then every other mount is refused. There is no command to

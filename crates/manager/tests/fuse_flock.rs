@@ -464,3 +464,81 @@ fn a_deferred_truncate_is_refused_too() {
     let err = wb.set_len(50).expect_err("B truncated a file A holds the writer slot on");
     assert_eq!(err.raw_os_error(), Some(libc::EBUSY), "B truncate: {err}\n{}", b.log());
 }
+
+/// The handoff `filelock` actually makes, and the one the protocol test above
+/// does NOT reach: a rank that fails to take the lock **closes its fd**
+/// (`_unix.py` closes on the `OSError` before sleeping), so between polls this
+/// mount holds no lease and no open file — only its kernel's cached dentry for
+/// the name. When the holder then releases (unlink, unlock, close), this
+/// mount's next `open(O_CREAT)` arrives on an ino that is gone.
+///
+/// Nothing can invalidate that dentry from the other side: an ordinary
+/// directory carries no lease here and this mount dropped the file's own, so
+/// the deletion is unobservable to it. Answered ENOENT, the kernel believed it
+/// about a name it had resolved itself and kept the dentry for the rest of
+/// `--attr-ttl-secs`: measured 31.02 s to acquire with 561 ENOENT on the lock
+/// file, on EVERY contended handoff (and inductor takes ~13 of them per
+/// compile). ESTALE makes the kernel revalidate instead, and the same probe
+/// then acquires in 2.82 s with no ENOENT at all.
+///
+/// The protocol test keeps its fd open across the unlink, which pins the lease
+/// slot and with it the cached inode, so its reopen never reads the store.
+#[test]
+fn a_lock_file_the_other_mount_deleted_is_created_again_at_once() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+    let b = mount(mgr);
+
+    let name = "kernel.lock";
+    let fa = filelock_open(&a.dir.join(name)).expect("A opens the lock file");
+    flock(&fa, libc::LOCK_EX | libc::LOCK_NB).expect("A takes the lock");
+
+    // B polls once, is refused, and closes — as `filelock` does. Its kernel
+    // keeps the name cached, pointing at this ino.
+    let fb = filelock_open(&b.dir.join(name)).expect("B opens the lock file A holds");
+    let err = flock(&fb, libc::LOCK_EX | libc::LOCK_NB).expect_err("B took A's lock");
+    assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "B: {err}");
+    let stale_ino = std::fs::metadata(b.dir.join(name)).expect("B stats the lock file").ino();
+    drop(fb);
+
+    // A releases: unlink, unlock, close.
+    std::fs::remove_file(a.dir.join(name)).expect("A unlinks its lock file");
+    flock(&fa, libc::LOCK_UN).expect("A unlocks");
+    drop(fa);
+
+    // Let A's RELEASE land before asking. A unlinked with its own fd still open
+    // (that IS filelock's order), so the inode lives on in `unlinked_open`
+    // until the RELEASE reaches the daemon, and `close(2)` does not wait for
+    // it. The wait cannot be a poll on B: every attempt takes a lease, and the
+    // reclaim needs EXCLUSIVE, so polling keeps the inode alive indefinitely
+    // (measured: 20 s of it). While it is alive B's open lands on the NAMELESS
+    // inode and answers Ok — this fix's boundary, recorded in
+    // `crates/fuse/CLAUDE.md`, not its subject.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // THE REGRESSION POINT. ENOENT from this open is the bug: `filelock` reads
+    // it as "not my turn yet" and sleeps — which is where the 31 s went.
+    let fb2 = filelock_open(&b.dir.join(name)).unwrap_or_else(|e| {
+        panic!(
+            "B could not create the lock file A deleted ({e}); its kernel entry still names the \
+             inode and nothing can tell it otherwise\n{}",
+            b.log()
+        )
+    });
+    flock(&fb2, libc::LOCK_EX | libc::LOCK_NB).expect("B takes the freed lock");
+
+    // And it is a NEW file, so the kernel really did look the name up again
+    // rather than answer from the entry it held.
+    let fresh_ino = std::fs::metadata(b.dir.join(name)).expect("B stats its own lock file").ino();
+    assert_ne!(
+        fresh_ino, stale_ino,
+        "B's open landed on the inode A deleted. Either the fix is gone, or this box took over 2 s \
+         to carry A's RELEASE and the reclaim behind it (several RPCs) — the wait above is a fixed \
+         sleep because polling here keeps the inode alive\n{}",
+        a.log()
+    );
+
+    flock(&fb2, libc::LOCK_UN).expect("B unlocks");
+}

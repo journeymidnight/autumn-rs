@@ -634,7 +634,21 @@ use std::time::SystemTime;
 /// Map error message to errno.
 fn err_to_errno(e: &anyhow::Error) -> i32 {
     let msg = e.to_string();
-    if msg.contains("ENOENT") || msg.contains("not found") {
+    if msg.contains("ESTALE") {
+        // ENOENT tells the kernel the path does not exist, which it believes
+        // about a name it resolved from its own cached dentry; ESTALE makes it
+        // revalidate that dentry instead. `dispatch::stale_handle` has the
+        // measurement.
+        //
+        // Ahead of the ENOENT arm as a belt, not because it decides today: a
+        // stale handle is raised exactly where the inode is ABSENT, so the two
+        // conditions describe one state, and only the message's wording — which
+        // carries neither "ENOENT" nor "not found" — keeps it off that arm.
+        // Swapping the two therefore changes nothing (measured), while this
+        // order holds even if the wording drifts. `errno_tests` pins the
+        // outcome rather than either rationale.
+        libc::ESTALE
+    } else if msg.contains("ENOENT") || msg.contains("not found") {
         libc::ENOENT
     } else if msg.contains("EEXIST") {
         libc::EEXIST
@@ -683,4 +697,39 @@ fn err_to_errno(e: &anyhow::Error) -> i32 {
 /// The owner of what a request creates.
 fn caller(req: &Request<'_>) -> autumn_fs::meta::Creator {
     autumn_fs::meta::Creator::Caller { uid: req.uid(), gid: req.gid() }
+}
+
+#[cfg(test)]
+mod errno_tests {
+    use super::*;
+
+    /// The producer of a stale handle against the mapper that reads it, pinned
+    /// end to end because they sit in different files with only the text
+    /// joining them. Mapping this one to ENOENT is the bug it was written for,
+    /// so that is what the assertion names.
+    #[test]
+    fn a_stale_handle_is_estale_and_not_enoent() {
+        assert_eq!(err_to_errno(&crate::dispatch::stale_handle(42)), libc::ESTALE);
+    }
+
+    /// Everything else that says "gone" still means the path: a LOOKUP of a
+    /// name nobody created, and a KV read that found no key.
+    #[test]
+    fn a_missing_name_is_still_enoent() {
+        assert_eq!(err_to_errno(&anyhow::anyhow!("ENOENT")), libc::ENOENT);
+        assert_eq!(err_to_errno(&anyhow::anyhow!("not found")), libc::ENOENT);
+        assert_eq!(err_to_errno(&anyhow::anyhow!("ENOENT: inode 7 is gone")), libc::ENOENT);
+    }
+
+    /// A transient that merely CONTAINS the words. A routing exhaustion reads
+    /// like this, and must not become a stale handle: the kernel would throw
+    /// away a good dentry over a blip. The Open arm keeps it off that path by
+    /// asking the store (`dispatch::record_is_absent`) instead of the message;
+    /// this pins the mapping end of the same rule, so a `stale_handle` that
+    /// started wrapping the cause would be caught here.
+    #[test]
+    fn a_routing_failure_is_not_a_stale_handle() {
+        let e = anyhow::anyhow!("KV get: connection error: get after 10 refreshes: key not found");
+        assert_eq!(err_to_errno(&e), libc::ENOENT);
+    }
 }

@@ -721,12 +721,68 @@ READ→WRITE）、`fuse_lease_drain.rs`（poll 失败后对方的 open 被服务
 `old_size` 在升级前读（丢 50 字节）。
 
 真实工作负载实测：两个挂载共享一个 `TORCHINDUCTOR_CACHE_DIR`（在挂载上），两个 CPU
-inductor 冷编译都跑完——14.5 s 与 39.9 s，19 个文件 273 KB。**已知代价**：拿锁的交接要付
-一次 dentry TTL。`filelock` 释放时先 unlink，而普通（未委托）目录的跨挂载 unlink **不发**
-entry 失效（`inval::entry_invalidator` 只有委托目录在用），所以另一个挂载的
-`open(..., O_CREAT)` 会连着答 ~25 s 的 ENOENT 直到 `--attr-ttl-secs`（30 s）过期，上面
-A 的 39.9 s 比单进程的 22.2 s 多出来的就是它。`filelock` 接住 `FileNotFoundError` 当"还没
-轮到我"重试，所以能通，只是慢；这是本次改动之前就有的洞（以前 open 先吃 EBUSY，够不到它）。
+inductor 冷编译都跑完——14.5 s 与 39.9 s，19 个文件 273 KB。拿锁的交接曾要付一次 dentry
+TTL，见下一节（已修）。
+
+### 内核拿着的 inode 没了就答 ESTALE，不是 ENOENT（`dispatch::stale_handle`）
+
+**Open 来的是 ino，不是名字**：名字是内核自己从 dentry 解析的，而那个 dentry 它可以按
+`--attr-ttl-secs`（30 s）一路不问。别的挂载删掉这个名字时，本挂载什么都收不到——普通
+（未委托）目录这边没有租约，文件自己的租约又在 close 时还掉了，所以**没有谁能发、也没有谁
+能收**这条 entry 失效（`inval::entry_invalidator` 只有委托目录在用）。答 ENOENT，内核就
+信了它被告知的那句话——这条路径不存在——继续留着 dentry，于是一个只是需要被创建的名字，
+`open(O_CREAT)` 在剩下的 TTL 里一直被拒。
+
+ESTALE 才是内核会动作的那个答案：`do_filp_open` 对它重试一次并带上 `LOOKUP_REVAL`，
+`fuse_dentry_revalidate` 因此发一次真的 LOOKUP 而不是信超时，那次答 ENOENT、dentry 转
+negative，`O_CREAT` 随即把文件建出来。一次往返换掉一个 TTL。
+
+- **哪一处在答**：Open 臂的存在性检查（`get_inode`，消融 a3 证明走的是它，不是租约申请）。
+  申请那两处（Open 臂与 `defer_write_lease` 的 `AcquireResult::NotFound`）同一个条件、同样
+  改了，但**没有测试覆盖**：存在性检查总是先一步，只有"检查之后、申请之前被删"这个窗口才
+  轮得到它们。那两处的证据其实更硬：`LEASE_NOT_FOUND` 只在分区授予后读到 inode 键不存在时才答，
+  读失败答的是 `LEASE_UNAVAILABLE`（落到别的臂），所以它是**类型化**的，不靠任何字符串。
+  已知（本改动之前就有，未修）：`NotFound` 这一臂直接返回，不动 `held_leases`，所以升级路径上
+  本挂载那个槽会留着不撤销，`cache_trusted` 还会按它答 `stat`。
+- **"记录不在"是问存储问出来的，不是从错误消息里读出来的**（`record_is_absent`，用
+  `kv_get_opt`）。消息答不了这个问题：`kv_get` 对缺键说 "not found"，而**一次路由耗尽也带着
+  同一个子串**——`AutumnError::NotFound` 显示成 "key not found"，错投的帧会被重试，
+  `routing_exhausted` 再把它折进 "… after 10 refreshes: key not found"，split 之后分区地址还
+  没注册时就到得了这里（评审发现；第一版按子串判，注释还写着"不认读失败"，与代码相反）。把存储
+  抖动报成陈旧句柄会让内核白扔一个好好的 dentry。代价是 open 已经失败时多一次读（每次锁交接
+  一次），换掉的是一个 TTL；号不复用，所以"现在在"等于"从来没有不在"，探测自己失败就保留原错误。
+- `err_to_errno` 的 ESTALE 臂放在 ENOENT 臂前面是条保险，不是今天的判据——消息里既没有
+  "ENOENT"也没有"not found"，所以两臂对调什么都不变（实测）。
+- **实测（同一台机、同一个集群、A/B/A，相隔几分钟）**：`filelock` 的 hold 3 s / take 探针，
+  改前 take 要 **31.02 s** 才拿到锁、锁文件上 **561** 次 ENOENT；改后 **2.82 s**、**0** 次
+  （持有者在自己的 3.01 s 放手，两个进程的时钟差 0.2 s ⇒ 交接 ~10 ms），还原后复测一次同样
+  是 2.82 s / 0。
+- **编译时间测不出差别，别拿它当证据**：两个挂载共享一个冷 cache 的 inductor 编译，带本改动
+  跑了五轮 14.7–15.7 s/进程（本地盘对照 14.8/15.5，单进程冷编译挂载 14.6、本地 14.3）。
+  **上一段那句"A 的 39.9 s 比单进程多出来的就是 ENOENT"是错的、已被实测推翻**：ENOENT 清零
+  之后第一轮仍出过一次 14.7/39.0，随后五轮都没再现，原因未定位；而"单进程 22.2 s"这个基线
+  本身也复现不出来（现在 14.6）。编译里 B 几乎不碰这条路：它一直在轮询，所以总在 inode 还
+  活着的时候开到它。
+- **剩下的洞（未修），而且本改动让它更容易撞上**：持有者 `filelock` 的释放顺序是 unlink →
+  unlock → close，unlink 时它自己的 fd 还开着，所以 inode 进 `unlinked_open` 活到它的
+  RELEASE。那段时间（记作 W）里**另一个挂载能经由自己缓存的 dentry 按名字打开这个没有名字的
+  inode**并锁上它。ESTALE 在 W 里不发生（inode 还活着，不是陈旧句柄），所以这一半没变；变的
+  是 W **之后**：以前第三个进程要连吃到 TTL 结束的 ENOENT 才建得出新锁文件，那段等待顺带把
+  窗口盖住了（前一个往往已经放手），现在它一个往返就建出来并锁上，而 W 里抢到无名 inode 的那
+  个还持着锁——**两个"持有者"**。而且锁名字是 inode 键加 `0x03`，不随 inode 回收而失效。窗口
+  是一次 RELEASE（毫秒）且要三方，本地文件系统没有它（unlink 当场让 dentry 转 negative）。
+  要真修只有发 entry 失效，而上面说了没有发送方 → F-FUSE-UNLINK-ENTRY-INVAL。测试里能看到它：
+  轮询会把 inode 一直续着（每次 open 拿一个读租约，回收要 EXCLUSIVE，实测能续满 20 s），所以
+  测试改为等 2 s 再问一次。
+- **ESTALE 也可能漏到应用**（推断，未复现）：内核只重试一次。重试的 LOOKUP 命中别的 rank 刚
+  建的名字、而那个 inode 又在同一个窗口里被删掉时，第二次 OPEN 的 ESTALE 就没有预算了。
+  `filelock` 在 open 处只接 `FileNotFoundError` 与 `PermissionError`，所以那次编译会挂——重试
+  次数在内核手里，守护进程挡不住。
+- 测试：`fuse_flock.rs::a_lock_file_the_other_mount_deleted_is_created_again_at_once`（两个真
+  挂载，走 `filelock` 的释放顺序，断言重新创建成功且 ino 变了——ino 不变就说明内核是从旧条目
+  答的）＋ `ops.rs::errno_tests` 两条（产生端对映射端）。消融三项各自红：产生端改回 ENOENT
+  （open 得 ENOENT，正是现场症状）、去掉映射臂（得 EIO）、`record_is_absent` 恒 false（得
+  ENOENT，这一项同时证明走的是存在性检查而不是租约申请）。
 
 ### 页缓存：所有读都走内核页缓存，Open 决定是否跨 open 保留（`open_keeps_page_cache`）
 

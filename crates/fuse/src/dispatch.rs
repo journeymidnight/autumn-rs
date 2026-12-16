@@ -68,6 +68,50 @@ fn lease_mode_for_open(flags: i32) -> u8 {
 /// Named once so the arm below and the Write arm cannot drift apart.
 pub const NO_WRITE_LEASE: &str = "no write lease";
 
+/// The inode the kernel named is gone from the store: the handle is STALE, and
+/// that is a statement about the kernel's own dentry, not about the path.
+///
+/// Why it cannot be ENOENT. An Open arrives on an ino, never a name — the
+/// kernel resolved the name itself, from a dentry it may hold for
+/// `--attr-ttl-secs` (30 s) without asking. Another mount deleting that name
+/// sends this one nothing: an ordinary directory carries no lease here, and
+/// this mount dropped the file's own lease when it closed, so no invalidation
+/// has anybody to come from. Answered ENOENT, the kernel believes the statement
+/// it was given — the path does not exist — and keeps the dentry, so
+/// `open(O_CREAT)` of a name that merely needs creating is refused for the rest
+/// of the TTL. Measured on a contended `filelock` handoff: the taker needed
+/// 31.02 s and collected 561 ENOENT on the lock file, a cost every handoff pays
+/// (inductor takes ~13 of them per compile).
+///
+/// ESTALE is the answer the kernel acts on: `do_filp_open` retries the open once
+/// with `LOOKUP_REVAL`, which makes `fuse_dentry_revalidate` send a real LOOKUP
+/// instead of trusting the timeout; that answers ENOENT, the dentry goes
+/// negative, and `O_CREAT` creates the file. One round trip in place of the TTL.
+///
+/// Boundary: a name that still resolves to a gone inode (a dangling dirent, the
+/// repair state) answers ENOENT from the LOOKUP as it always has. What the
+/// retry does with that is the VFS's business and untested here, so no claim.
+pub(crate) fn stale_handle(ino: u64) -> anyhow::Error {
+    anyhow!("ESTALE: inode {ino} is gone; the kernel entry that named it is stale")
+}
+
+/// Whether inode `ino`'s record is ABSENT, as opposed to a read that failed.
+/// Asked of the store, not of an error message: a stale handle must never be
+/// reported for a transient failure, or the kernel throws away a dentry that
+/// was fine. The message cannot answer it — `FsState::kv_get` says "not found"
+/// for a missing key, and so, as a SUBSTRING, does a routing exhaustion
+/// (`AutumnError::NotFound` renders "key not found", a mis-routed frame is
+/// retried, and `routing_exhausted` folds the last error into "… after 10
+/// refreshes: key not found", which a post-split reopen reaches).
+///
+/// Costs one read, only where the open already failed — once per lock handoff,
+/// against the cache timeout it replaces. Extent ids and inode numbers are
+/// never reused, so a record that is there NOW was never absent, and a probe
+/// that itself fails leaves the original error alone.
+async fn record_is_absent(state: &mut FsState, ino: u64) -> bool {
+    matches!(state.kv_get_opt(&autumn_fs::key::inode_key(ino)).await, Ok(None))
+}
+
 /// Pure-fn lease check used by the Write
 /// arm of `FsRequest`. Five states:
 ///
@@ -291,7 +335,7 @@ async fn defer_write_lease(
             );
             Ok((info.version, info.value))
         }
-        Ok(lease::AcquireResult::NotFound) => Err(anyhow!("ENOENT: inode {ino} no longer exists")),
+        Ok(lease::AcquireResult::NotFound) => Err(stale_handle(ino)),
         // A reader clashes with nobody but an EXCLUSIVE holder, so this is not
         // the ordinary conflict; report the writer's refusal with it.
         other => Err(anyhow!(
@@ -1102,8 +1146,11 @@ pub async fn handle_request_in(
                         invalidator(ino);
                     }
                 }
-                // Ensure inode exists.
-                let _ = get_inode(state, ino).await?;
+                // Ensure inode exists. A gone one is a stale handle, not a
+                // missing path (`stale_handle`); anything else is itself.
+                if let Err(e) = get_inode(state, ino).await {
+                    return Err(if record_is_absent(state, ino).await { stale_handle(ino) } else { e });
+                }
 
                 // AcquireLease BEFORE bumping the
                 // local open_count so a conflicting writer surfaces
@@ -1214,7 +1261,7 @@ pub async fn handle_request_in(
                             version
                         }
                         // Deleted since this handle was looked up: no lease.
-                        Ok(AcquireResult::NotFound) => return Err(anyhow!("ENOENT: inode {ino} no longer exists")),
+                        Ok(AcquireResult::NotFound) => return Err(stale_handle(ino)),
                         Err(e) => return Err(anyhow!("AcquireLease ino {}: {}", ino, e)),
                     }
                 } else {
