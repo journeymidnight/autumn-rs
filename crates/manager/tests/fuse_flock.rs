@@ -134,10 +134,18 @@ fn open(path: &Path) -> std::fs::File {
     std::fs::OpenOptions::new().read(true).open(path).expect("open")
 }
 
-/// `filelock`'s own open, syscall for syscall (`filelock/_unix.py`):
-/// `O_RDWR | O_TRUNC | O_NOFOLLOW | O_CREAT`. It catches only
-/// `FileNotFoundError` and `PermissionError` here, so any other errno is a
-/// fatal `OSError` and the lock is never even attempted.
+/// `filelock`'s own open flags (`filelock/_unix.py`): `O_RDWR | O_TRUNC |
+/// O_NOFOLLOW | O_CREAT`. Its open catches only `FileNotFoundError` and
+/// `PermissionError`, so any other errno is a fatal `OSError` and the lock is
+/// never even attempted.
+///
+/// NOT the whole protocol, and the rest is why these tests use raw `flock`:
+/// stock 3.24.3 (installed here, hash-checked against its own wheel) carries
+/// two FUSE-aware guards of its own — ENOENT at the open is taken as transient
+/// contention rather than raised, and after a SUCCESSFUL `flock` it re-checks
+/// `os.fstat(fd).st_nlink == 0` and throws the fd away. So a library this new
+/// defends itself against the window below; a caller that takes `flock` itself
+/// (and an older `filelock`) does not, which is what is being tested.
 fn filelock_open(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
@@ -508,15 +516,14 @@ fn a_lock_file_the_other_mount_deleted_is_created_again_at_once() {
     flock(&fa, libc::LOCK_UN).expect("A unlocks");
     drop(fa);
 
-    // Let A's RELEASE land before asking. A unlinked with its own fd still open
-    // (that IS filelock's order), so the inode lives on in `unlinked_open`
-    // until the RELEASE reaches the daemon, and `close(2)` does not wait for
-    // it. The wait cannot be a poll on B: every attempt takes a lease, and the
-    // reclaim needs EXCLUSIVE, so polling keeps the inode alive indefinitely
-    // (measured: 20 s of it). While it is alive B's open lands on the NAMELESS
-    // inode and answers Ok — this fix's boundary, recorded in
-    // `crates/fuse/CLAUDE.md`, not its subject.
-    std::thread::sleep(Duration::from_secs(2));
+    // No wait for A's RELEASE. `close(2)` does not wait for it either, so this
+    // open can arrive while the inode is still alive in `unlinked_open` — and
+    // the answer is the same ESTALE for both states, one from the record being
+    // gone (`stale_handle`) and one from its last name being gone
+    // (`nameless_inode`). Until the second of those existed, waiting here could
+    // not even be done by polling: an open that was answered Ok took a lease,
+    // and the reclaim needs EXCLUSIVE, so polling kept the inode alive
+    // (measured: 20 s of it). A refused open returns before the acquire.
 
     // THE REGRESSION POINT. ENOENT from this open is the bug: `filelock` reads
     // it as "not my turn yet" and sleeps — which is where the 31 s went.
@@ -534,11 +541,107 @@ fn a_lock_file_the_other_mount_deleted_is_created_again_at_once() {
     let fresh_ino = std::fs::metadata(b.dir.join(name)).expect("B stats its own lock file").ino();
     assert_ne!(
         fresh_ino, stale_ino,
-        "B's open landed on the inode A deleted. Either the fix is gone, or this box took over 2 s \
-         to carry A's RELEASE and the reclaim behind it (several RPCs) — the wait above is a fixed \
-         sleep because polling here keeps the inode alive\n{}",
+        "B's open landed on the inode A deleted, so the fix is gone\n{}",
         a.log()
     );
 
     flock(&fb2, libc::LOCK_UN).expect("B unlocks");
+}
+
+/// The half the ESTALE answer for a GONE inode cannot reach: between the last
+/// unlink and its holder's close the inode is ALIVE on purpose, so an Open
+/// through another mount's cached entry SUCCEEDED on a file no name leads to,
+/// and the lock it took excluded nobody — the next caller found the name
+/// absent, created a file of its own and locked that. Reproduced
+/// deterministically before `dispatch::nameless_inode`, no sleep in it: `ino 2
+/// (mount B, no name left) and ino 18 (mount A, named kernel.lock) are both
+/// held LOCK_EX at the same time`. That Open is now refused ESTALE, so both
+/// callers end up on ONE inode and one of them waits.
+#[test]
+fn a_nameless_inode_is_not_lockable_through_another_mount_s_cached_entry() {
+    use std::os::unix::fs::MetadataExt;
+
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+    let b = mount(mgr);
+
+    let name = "kernel.lock";
+    let fa = filelock_open(&a.dir.join(name)).expect("A opens the lock file");
+    flock(&fa, libc::LOCK_EX | libc::LOCK_NB).expect("A takes the lock");
+
+    // B polls once, is refused, and closes — as `filelock` does. Its kernel
+    // keeps the name cached, pointing at this ino.
+    let fb = filelock_open(&b.dir.join(name)).expect("B opens the lock file A holds");
+    let err = flock(&fb, libc::LOCK_EX | libc::LOCK_NB).expect_err("B took A's lock");
+    assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "B: {err}");
+    let nameless_ino = std::fs::metadata(b.dir.join(name)).expect("B stats the lock file").ino();
+    drop(fb);
+
+    // A unlinks and unlocks but KEEPS ITS FD, so the window stays open for as
+    // long as this test needs and nothing here races a RELEASE. In the field it
+    // is one RELEASE long — and used to outlive even that, because a mount that
+    // got inside held a lease the reclaim could not take.
+    std::fs::remove_file(a.dir.join(name)).expect("A unlinks its lock file");
+    flock(&fa, libc::LOCK_UN).expect("A unlocks");
+
+    // B's open goes through its own cached entry. Refused ESTALE, the kernel
+    // looks the name up for real, finds nothing, and creates a file.
+    let fb2 = filelock_open(&b.dir.join(name)).unwrap_or_else(|e| {
+        panic!("B could not take the lock after A released it ({e})\n{}", b.log())
+    });
+    flock(&fb2, libc::LOCK_EX | libc::LOCK_NB).expect("B takes the lock");
+    let fresh_ino = std::fs::metadata(b.dir.join(name)).expect("B stats it").ino();
+    assert_ne!(
+        fresh_ino, nameless_ino,
+        "B locked the inode A unlinked: a file with no name, which excludes nobody\n{}",
+        b.log()
+    );
+
+    // The third party, on the mount whose own unlink made its entry negative:
+    // it resolves the name for real, so it must land on B's file and WAIT.
+    let fc = filelock_open(&a.dir.join(name)).expect("C opens the lock file");
+    assert_eq!(
+        std::fs::metadata(a.dir.join(name)).expect("C stats it").ino(),
+        fresh_ino,
+        "C sees a different file than B under one name\n{}",
+        a.log()
+    );
+    let err = flock(&fc, libc::LOCK_EX | libc::LOCK_NB).expect_err("C took the lock B holds");
+    assert_eq!(err.raw_os_error(), Some(libc::EWOULDBLOCK), "C: {err}");
+
+    drop(fa);
+    flock(&fb2, libc::LOCK_UN).expect("B unlocks");
+}
+
+/// The carve-out in `dispatch::nameless_inode`: a mount holding an fd on the
+/// file it unlinked can still reopen it. That open names the INODE, not a
+/// directory entry (`/proc/self/fd/N`), so refusing it would break a POSIX
+/// shape that has nothing to do with a stale entry — and nothing else could
+/// tell the two apart, a FUSE Open carrying no name either way.
+#[test]
+fn a_holder_still_reopens_the_file_it_unlinked_itself() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::MetadataExt;
+
+    let (mgr, _dirs) = boot_cluster();
+    let a = mount(mgr);
+
+    let name = "scratch.bin";
+    let mut fa = std::fs::File::create(a.dir.join(name)).expect("create");
+    fa.write_all(b"kept").expect("write");
+    fa.flush().expect("flush");
+    let ino = std::fs::metadata(a.dir.join(name)).expect("stat").ino();
+
+    // Unlinked with the fd open: no name leads to it any more.
+    std::fs::remove_file(a.dir.join(name)).expect("unlink");
+    assert!(std::fs::metadata(a.dir.join(name)).is_err(), "the name outlived its unlink");
+
+    // The holder's own reopen, by the only path left to it.
+    let by_fd = format!("/proc/self/fd/{}", fa.as_raw_fd());
+    let mut again = std::fs::File::open(&by_fd)
+        .unwrap_or_else(|e| panic!("the holder could not reopen its own unlinked file ({e})\n{}", a.log()));
+    let mut got = String::new();
+    again.read_to_string(&mut got).expect("read back");
+    assert_eq!(got, "kept", "reopened the wrong inode");
+    assert_eq!(std::fs::metadata(&by_fd).expect("stat by fd").ino(), ino, "a different inode");
 }

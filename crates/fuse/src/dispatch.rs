@@ -95,6 +95,28 @@ pub(crate) fn stale_handle(ino: u64) -> anyhow::Error {
     anyhow!("ESTALE: inode {ino} is gone; the kernel entry that named it is stale")
 }
 
+/// The inode the kernel named is still there but has NO NAME LEFT, and this
+/// mount holds no fd on it: the same stale dentry as `stale_handle`, one state
+/// earlier — between the last unlink and its holder's close the inode is kept
+/// alive on purpose (`unlinked_open`), so the record is there and the lease is
+/// granted, and an Open by name used to SUCCEED on a file no name leads to.
+///
+/// Such an Open comes from a stale dentry: a mount's own unlink turns its own
+/// entry negative at once, so what reaches a nameless inode is another mount's
+/// entry, which nothing can invalidate (an ordinary directory carries no lease
+/// here). ESTALE sends the kernel back for a real LOOKUP, as above.
+///
+/// Fd carve-out: a mount holding the file open can still reach it by inode
+/// (`/proc/self/fd/N`), which is not a stale entry — and measurably not
+/// recoverable, the kernel having no name to resolve again there. `open_here`,
+/// not `open_here_or_held`: a slot can outlive every fd (`crates/fs/CLAUDE.md`).
+///
+/// What it does not cover is in `crates/fuse/CLAUDE.md`: the window before the
+/// zero is stored, and an opener that holds both an fd and a stale entry.
+pub(crate) fn nameless_inode(ino: u64) -> anyhow::Error {
+    anyhow!("ESTALE: inode {ino} has no name left; the kernel entry that named it is stale")
+}
+
 /// Whether inode `ino`'s record is ABSENT, as opposed to a read that failed.
 /// Asked of the store, not of an error message: a stale handle must never be
 /// reported for a transient failure, or the kernel throws away a dentry that
@@ -1148,8 +1170,16 @@ pub async fn handle_request_in(
                 }
                 // Ensure inode exists. A gone one is a stale handle, not a
                 // missing path (`stale_handle`); anything else is itself.
-                if let Err(e) = get_inode(state, ino).await {
-                    return Err(if record_is_absent(state, ino).await { stale_handle(ino) } else { e });
+                let open_meta = match get_inode(state, ino).await {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Err(if record_is_absent(state, ino).await { stale_handle(ino) } else { e })
+                    }
+                };
+                // It exists but no name leads to it, and no fd of ours does
+                // either: a stale entry again (`nameless_inode`).
+                if open_meta.nlink == 0 && !state.open_here.borrow().contains_key(&ino) {
+                    return Err(nameless_inode(ino));
                 }
 
                 // AcquireLease BEFORE bumping the

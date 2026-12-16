@@ -763,26 +763,84 @@ negative，`O_CREAT` 随即把文件建出来。一次往返换掉一个 TTL。
   之后第一轮仍出过一次 14.7/39.0，随后五轮都没再现，原因未定位；而"单进程 22.2 s"这个基线
   本身也复现不出来（现在 14.6）。编译里 B 几乎不碰这条路：它一直在轮询，所以总在 inode 还
   活着的时候开到它。
-- **剩下的洞（未修），而且本改动让它更容易撞上**：持有者 `filelock` 的释放顺序是 unlink →
-  unlock → close，unlink 时它自己的 fd 还开着，所以 inode 进 `unlinked_open` 活到它的
-  RELEASE。那段时间（记作 W）里**另一个挂载能经由自己缓存的 dentry 按名字打开这个没有名字的
-  inode**并锁上它。ESTALE 在 W 里不发生（inode 还活着，不是陈旧句柄），所以这一半没变；变的
-  是 W **之后**：以前第三个进程要连吃到 TTL 结束的 ENOENT 才建得出新锁文件，那段等待顺带把
-  窗口盖住了（前一个往往已经放手），现在它一个往返就建出来并锁上，而 W 里抢到无名 inode 的那
-  个还持着锁——**两个"持有者"**。而且锁名字是 inode 键加 `0x03`，不随 inode 回收而失效。窗口
-  是一次 RELEASE（毫秒）且要三方，本地文件系统没有它（unlink 当场让 dentry 转 negative）。
-  要真修只有发 entry 失效，而上面说了没有发送方 → F-FUSE-UNLINK-ENTRY-INVAL。测试里能看到它：
-  轮询会把 inode 一直续着（每次 open 拿一个读租约，回收要 EXCLUSIVE，实测能续满 20 s），所以
-  测试改为等 2 s 再问一次。
+- **无名 inode 那一半是另一条，已修**：见下一节 `nameless_inode`。本节这条只管"记录没了"。
 - **ESTALE 也可能漏到应用**（推断，未复现）：内核只重试一次。重试的 LOOKUP 命中别的 rank 刚
   建的名字、而那个 inode 又在同一个窗口里被删掉时，第二次 OPEN 的 ESTALE 就没有预算了。
   `filelock` 在 open 处只接 `FileNotFoundError` 与 `PermissionError`，所以那次编译会挂——重试
   次数在内核手里，守护进程挡不住。
 - 测试：`fuse_flock.rs::a_lock_file_the_other_mount_deleted_is_created_again_at_once`（两个真
   挂载，走 `filelock` 的释放顺序，断言重新创建成功且 ino 变了——ino 不变就说明内核是从旧条目
-  答的）＋ `ops.rs::errno_tests` 两条（产生端对映射端）。消融三项各自红：产生端改回 ENOENT
+  答的）＋ `ops.rs::errno_tests`（产生端对映射端）。消融三项各自红：产生端改回 ENOENT
   （open 得 ENOENT，正是现场症状）、去掉映射臂（得 EIO）、`record_is_absent` 恒 false（得
   ENOENT，这一项同时证明走的是存在性检查而不是租约申请）。
+
+### 还活着但没有名字的 inode 也答 ESTALE（`dispatch::nameless_inode`）
+
+上一节管的是"记录没了"，这一节管它够不着的那一半：**最后一个名字被删掉、而持有者还没 close
+的那段时间里，inode 是故意活着的**（`unlinked_open`，为的是别人开着的 fd 还能读）。记录在、
+租约也授得出，所以**改之前**按名字来的 Open 会**成功**地开到一个没有任何名字指向的文件，在它上面
+加的锁谁也排不掉：下一个调用者查名字发现不在，就自己建一个文件、锁自己的——**两边都以为自己
+持有那把锁**。持有者 close 当时也结束不了这个状态：回收要 EXCLUSIVE，而开进来的那个挂载持着
+租约，回收被拒，于是 inode 比造出它的那个窗口活得还久。（**改之后这两句都不成立了**：被拒的
+Open 在申请租约之前就返回，所以它不持租约，RELEASE 的回收也就拿得到 EXCLUSIVE。）
+
+这样的 Open 来自陈旧 dentry：**本挂载自己的 unlink 当场把自己的条目置 negative**（和本地文件
+系统一样），所以在本挂载上按名字开几乎到不了无名 inode（"几乎"：同挂载的 Open 与还没答完的
+UNLINK 抢，dcache 命中可以排在 0 落盘之后——那次得 ESTALE、重查得 ENOENT，是一个合法的线性化，
+结果无害）；能到的是别的挂载缓存了 `--attr-ttl-secs` 的那条条目，而那条没有人能去失效（普通目录
+这边没租约）。所以答 ESTALE，让内核回去做一次真的 LOOKUP——答 ENOENT，`O_CREAT` 随即建出文件。
+
+**管的是 Open，不是 lock**：`SetLk` 这条路上没有任何 nlink 判断。unlink **之前**就开着 fd 的那个
+挂载，照样能在无名 inode 上 flock 成功并被授予——这条改动只拦"名字没了之后才按名字开进来"的那
+些，所以说"锁恢复互斥"只对这类调用者成立。
+
+- **判据**：Open 臂存在性检查拿到的那个 meta，`nlink == 0` 且 `open_here` 里没有本挂载的 fd。
+  nlink 是 `get_inode` 已经读回来的（授予时 `with_value` 也带着），**不多一次往返**；
+  `change_links` 在调 `remove_unreachable_inode` 之前就把 0 写进了存储，所以读得到。
+- **fd 这个例外是实测出来必须有的，不是保守**：持有者自己还能经由
+  `/proc/self/fd/N` 重开它删掉的文件，那条路**用 inode 而不是目录项**，去掉例外后它得到
+  `Stale file handle (os error 116)`——内核在那里没有名字可以重新解析，所以**不会**救回来
+  （消融实测）。用 `open_here`（fd 计数）而不是 `open_here_or_held`（fd 或租约）：丢掉轮询的
+  那个挂载槽会在没有 fd 的情况下被丢掉，fd 才是"本进程还开着"的那个事实（见
+  `crates/fs/CLAUDE.md`，两者为什么分开记）。
+- **顺带修掉的一个陈旧读**（未单独写测试）：rename-over 也让被覆盖的 inode 掉到 nlink 0。另一个
+  挂载缓存着旧名字时，以前它会静静地打开**被替换掉的那个文件**；现在那次 Open 答 ESTALE，重新
+  LOOKUP 就拿到新 inode。"写临时文件再 mv 过去"是最常见的原子保存形状，所以这条值得记一笔。
+- **剩下的窗口（未修，已知，评审发现——我原来的文档一条都没写）**：
+  - **0 落盘之前**。`dir::unlink_read` 先按读到的值删名字、再 `change_links(-1)`（顺序是故意的：
+    中途被别人换掉的名字不能算到这个 inode 头上），所以**两次写之间**名字已经没了而 nlink 还是 1，
+    这期间从陈旧条目来的 Open 照旧通过。委托目录（`--dir-delegation` **默认开**）这个窗口更宽：
+    `local.rs` 的 unlink 先在内存里答掉，存储里的计数要等批次的 `move_links`，也就是
+    `--deleg-batch-delay-ms`（2 ms）再加批次自己（`crates/fs/CLAUDE.md` 量的中位 2.8 ms，有长尾）。所以本改动是把窗口从"一次 RELEASE，而且进来之后租约还会把回收挡住"缩成"一次
+    compare_put 的往返"，不是消灭它。要真消灭得让名字与计数同一个事务——仓库在这件事上一直是
+    "namespace 不是多键事务"，本改动不碰它。
+  - 而且进了这个窗口的开启者**连 `filelock` 自己的那道保险都躲过去**（读代码推的，未实测）：
+    它拿到的 `granted_meta` 是那一刻存储里的 inode，nlink 还是 1，GETATTR 又在持租约时直接答
+    缓存（`meta::cache_trusted`），所以它 `fstat` 读回来的就是 1，`st_nlink == 0` 判不中。
+    主路径（0 已落盘）相反：Open 被拒，根本到不了 flock。
+  - **本挂载同时持着 fd 并且按名字重开**，仍然落到无名 inode 上——fd 例外盖住了这种情形。
+    `filelock` 两次轮询之间把 fd 关掉，所以锁这条路上碰不到。
+  - **`O_PATH`**（推断，未测）：`O_PATH` 打开不发 OPEN，所以 `open_here` 里没有它；最后一个名字
+    没了之后，拿它去 `/proc/self/fd/N` 重开会撞上这一判且内核救不回来。只有"另一个持有者把 inode
+    续着"时才是新行为：没人持有时记录已经没了，以前也是 ESTALE/ENOENT。
+  - **GETATTR 没有一起改**：`stat` 一个已删的名字仍然从陈旧条目答"存在"（inductor 的
+    `os.path.exists` 轮询正是这个形状）。那是另一条（F-FUSE-JIT-CONTENDED-OUTLIER 的 Notes），
+    改它要动每个 GETATTR，没有复现之前不动。
+- **`filelock` 3.24.3 自己也防这一手**（本机实测版本，按它自己 wheel 的 sha256 核对过，不是本地
+  打的补丁）：`_unix.py` 的 open 把 ENOENT 当"瞬时竞争"直接 return（注释写的就是 "On FUSE/NFS,
+  os.open(O_CREAT) is not atomic"），而且 flock **成功之后**还要 `os.fstat(fd).st_nlink == 0`、
+  是 0 就把 fd 扔掉重来。所以"两个 rank 都以为自己持锁"这个危害，对 ≥3.24.3 的 `filelock` 本来
+  就够不着（上一条提交记里把它写成现场危害，是**过度主张，已在此更正**）；够得着的是自己调
+  flock 的调用者、老版本的 `filelock`，以及上面那条 rename-over 的静默读——那条没有任何库在防。
+  这不改变修法的对错：文件系统不该让按名字的 open 落到没有名字的 inode 上。
+- 测试：`fuse_flock.rs::a_nameless_inode_is_not_lockable_through_another_mount_s_cached_entry`
+  （三方，无 sleep；修之前确定性复现过——`ino 2 (mount B, no name left) and ino 18 (mount A,
+  named kernel.lock) are both held LOCK_EX at the same time`）＋
+  `a_holder_still_reopens_the_file_it_unlinked_itself`（fd 例外）＋ `ops.rs::errno_tests`。
+  消融两项各自红：去掉 `nlink == 0` 这一判（前者红在 `assert_ne!`，两边同一个 ino 2）、
+  去掉 fd 例外（后者红在 ESTALE 116）。**未覆盖**：`open_here` 与 `open_here_or_held` 的区别
+  （测试里 A 两者都有，换成后者两条测试仍然全绿）——要造出"持租约但没有 fd"得先让槽被撤销，
+  脆弱，所以这条是论证不是测试。
 
 ### 页缓存：所有读都走内核页缓存，Open 决定是否跨 open 保留（`open_keeps_page_cache`）
 

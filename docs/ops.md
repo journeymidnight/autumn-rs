@@ -2289,20 +2289,41 @@ What to expect:
   after / before / after: **2.82 s** to acquire with **0** ENOENT on the lock
   file, **31.02 s** with **561**, then **2.82 s** with **0** again. Nothing to
   tune; `--attr-ttl-secs` no longer bounds this.
-- **Two holders for the width of one RELEASE, if a third process is racing
-  them — and this change makes it easier to hit.** The holder unlinks while its
-  own fd is still open, so the inode lives until its mount's RELEASE lands, and
-  in that window another mount can still open it BY NAME through its cached
-  entry and lock it. That half is unchanged (the inode is alive, so there is no
-  stale handle to report). What changed is just after it: a third process used
-  to sit in ENOENT until the entry expired, and that wait usually outlasted the
-  window; now it creates a fresh lock file in one round trip and locks that
-  while the first still holds the nameless one. Milliseconds, three parties, and
-  no local filesystem has it (there the unlink makes the entry negative at
-  once). Not fixed — an entry invalidation still has no sender. A workload that
-  cannot tolerate it needs a cache directory per rank, which means no sharing at
-  all; a lock file per rank is NOT a mitigation, it just removes the mutual
-  exclusion.
+- **An open that lands on a file whose last name is gone is refused.** The
+  holder unlinks while its own fd is still open, so the inode stays alive until
+  that mount's RELEASE — and while it is alive, another mount's cached entry
+  still names it. Such an open used to SUCCEED, on a file no name leads to, and
+  a lock taken on it excluded nobody: the next caller found the name absent,
+  created a file of its own and locked that, so two processes held "the lock"
+  on one path (reproduced deterministically with three parties and no sleep,
+  with plain `flock` calls). The mount now answers ESTALE there too, so the
+  kernel looks the name up again and creates it, and both callers end up on one
+  inode. Nothing to tune. Two things this does NOT do: it does not touch `flock`
+  itself, so an fd opened BEFORE the unlink still locks the nameless inode and
+  is granted; and a mount holding an fd can still reopen the file by inode
+  (`/proc/self/fd/N`), which is deliberately left working — that is not a stale
+  entry, and ESTALE there is not recoverable, the kernel having no name to
+  resolve again.
+- **It narrows the window rather than closing it.** `unlink` removes the name
+  and lowers the link count in two writes, in that order, and a delegated
+  directory (`--dir-delegation`, on by default) lowers the stored count a batch
+  later still: `--deleg-batch-delay-ms` (2 ms) plus the batch itself (median
+  2.8 ms, with a tail). An open from a stale entry inside
+  that gap is still served, and once it is in, its lease holds off the reclaim
+  as before. Making it atomic is namespace-transaction work this build does not
+  have.
+- **`filelock` ≥ 3.24.3 also guards this itself**, so check your version before
+  attributing a hang here: its open treats ENOENT as transient contention, and
+  after a successful `flock` it re-checks `st_nlink` and drops the fd if the
+  file has been unlinked. Inside the narrow window above that check reads a
+  stale `1` from this mount's attribute cache, so it is not a substitute.
+  Callers that take `flock` themselves have no such guard.
+- **`stat` of a deleted name can still answer from a stale entry.** The fix
+  above is on `open`; GETATTR is unchanged, so `os.path.exists()` of a lock
+  file another mount deleted can read True for up to `--attr-ttl-secs`. The
+  callers in scope poll with `open(O_CREAT)`, which is now honest. Not
+  reproduced as a failure, recorded because a test written against `stat`
+  would see it.
 - **An ESTALE can still reach the application.** The kernel spends its one
   revalidating retry on the first one, so if the retry's LOOKUP finds a name
   another rank just created and THAT inode is deleted in the same window, the

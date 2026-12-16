@@ -712,6 +712,15 @@ mod errno_tests {
         assert_eq!(err_to_errno(&crate::dispatch::stale_handle(42)), libc::ESTALE);
     }
 
+    /// Same mapping for the inode that is still there with no name left: the
+    /// kernel must look the name up again, not be told the path is missing.
+    /// Separate producers because only one of them is true of each state, and
+    /// the message is what an operator reads in the log.
+    #[test]
+    fn a_nameless_inode_is_estale_and_not_enoent() {
+        assert_eq!(err_to_errno(&crate::dispatch::nameless_inode(42)), libc::ESTALE);
+    }
+
     /// Everything else that says "gone" still means the path: a LOOKUP of a
     /// name nobody created, and a KV read that found no key.
     #[test]
