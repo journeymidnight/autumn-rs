@@ -496,6 +496,12 @@ async fn copy_object(fs: &Fs, bucket: &str, key: &str, src: &str, h: &HeaderMap,
         }
         off += buf.len() as u64;
     }
+    // Before the copy becomes an object of its own: a GET hands an unprovable
+    // pin's bytes to one client, a copy writes them down durably under a fresh
+    // ETag with nothing left to fail (`Pin::held_throughout`).
+    if let Err(why) = opened.pin.held_throughout().await {
+        return Err(S3Error::internal(&format!("the pin on the copy source was not held for its read: {why}"), src_res));
+    }
     let (etag, mtime, _) = finish_and_publish(fs, w, cond, res).await?;
     drop(opened);
     Ok(xml(s3::copy_object_xml(&etag, mtime)))

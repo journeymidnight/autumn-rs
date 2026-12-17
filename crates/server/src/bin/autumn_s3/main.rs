@@ -278,10 +278,18 @@ async fn get_object(fs: &Fs, bucket: String, key: String, headers: HeaderMap) ->
                 Ok(buf) if buf.is_empty() => None,
                 Ok(buf) => {
                     let n = buf.len() as u64;
-                    Some((
-                        Ok::<Bytes, std::io::Error>(buf),
-                        (fs, ino, off + n, remaining - n.min(remaining), pin),
-                    ))
+                    let left = remaining - n.min(remaining);
+                    // The last chunk: prove the pin, which covers every
+                    // chunk read under it. Unproved, they may hold another
+                    // version — a reclaimed extent reads back as zeros — so
+                    // the body stops short of its declared length.
+                    if left == 0 {
+                        if let Err(why) = pin.held_throughout().await {
+                            let e = std::io::Error::other(format!("the pin on the object was not held for its read: {why}"));
+                            return Some((Err(e), (fs, ino, off, 0, pin)));
+                        }
+                    }
+                    Some((Ok::<Bytes, std::io::Error>(buf), (fs, ino, off + n, left, pin)))
                 }
                 Err(e) => Some((
                     Err(std::io::Error::other(e.to_string())),

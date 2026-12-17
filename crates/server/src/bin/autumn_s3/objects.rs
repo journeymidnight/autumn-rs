@@ -56,6 +56,9 @@ pub struct Shared {
     state: FsLock<FsState>,
     /// The state's own client and lease table.
     pub client: Rc<ClusterClient>,
+    /// The identity its leases are held under, for asking about one
+    /// ([`Pin::held_throughout`]) without taking the lock.
+    pub holder: Rc<lease::LeaseHolder>,
     held_leases: Rc<RefCell<HashMap<u64, FuseLease>>>,
     /// The bucket and prefix directories GET and HEAD walk through.
     dirs: dir::DirCache,
@@ -65,6 +68,7 @@ impl Shared {
     pub fn new(state: FsState) -> Self {
         Shared {
             client: state.client.clone(),
+            holder: state.client_id.clone(),
             held_leases: state.held_leases.clone(),
             dirs: dir::DirCache::default(),
             state: FsLock::new(state),
@@ -223,6 +227,12 @@ fn pin_linger() -> Duration {
     Duration::from_millis(super::params().pin_linger_ms.get())
 }
 
+/// How long [`Pin::held_throughout`] waits for the one partition it asks.
+/// Above the SDK's own 5 s first-attempt timeout, so a reroute or a lost
+/// reply is retried inside it rather than failing the request, and far below
+/// the lease TTL.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(12);
+
 /// Why an object could not be pinned.
 pub enum OpenError {
     /// Another client is changing it in place (or reclaiming it).
@@ -248,11 +258,39 @@ pub struct Pin {
 }
 
 impl Pin {
-    /// Whether the lease is still held. A heartbeat that finds it gone (a
-    /// partition reopen forgets STABLE) or a lost invalidation stream drops
-    /// it; a GET then stops rather than risk streaming a changed file.
+    /// Whether this worker still believes the lease is held: free, and for
+    /// that reason blind to everything since the last heartbeat (see
+    /// [`Pin::held_throughout`]). A heartbeat that finds the lease gone, or a
+    /// lost invalidation stream, revokes the slot.
     pub fn alive(&self) -> bool {
-        self.held.borrow().get(&self.ino).is_some_and(|l| l.mode == LEASE_MODE_STABLE)
+        self.held.borrow().get(&self.ino).is_some_and(|l| l.mode == LEASE_MODE_STABLE && !l.revoked)
+    }
+
+    /// Whether the PARTITION still holds this pin — and with it, whether every
+    /// byte already read under it is the version the headers describe. Held
+    /// now means held since the grant, so one answer covers the whole body;
+    /// asked before the last chunk, for one round trip whatever the size. A
+    /// pin that cannot be proved fails the request. Why that follows, and
+    /// what it does not cover, is in `crates/server/CLAUDE.md`.
+    pub async fn held_throughout(&self) -> Result<(), String> {
+        if !self.alive() {
+            return Err("this worker's own slot is gone".to_string());
+        }
+        let ask = autumn_fs::lease_tasks::heartbeat_one(&self.fs.client, &self.fs.holder, self.ino);
+        let why = match compio::time::timeout(CONFIRM_TIMEOUT, ask).await {
+            Ok(Ok((true, _))) => return Ok(()),
+            // Definitive: no later request may share this slot either.
+            Ok(Ok((false, _))) => {
+                if let Some(l) = self.held.borrow_mut().get_mut(&self.ino) {
+                    l.revoked = true;
+                }
+                "the partition no longer holds it".to_string()
+            }
+            Ok(Err(e)) => format!("asking its partition failed: {e}"),
+            Err(_) => format!("its partition did not answer within {CONFIRM_TIMEOUT:?}"),
+        };
+        tracing::warn!(ino = self.ino, why, "a pinned read could not prove its pin; its reply is cut short");
+        Err(why)
     }
 }
 
@@ -270,7 +308,22 @@ impl Drop for Pin {
 /// Take (or share) this worker's STABLE lease on `ino`. Under the state lock,
 /// so acquire and release never interleave for one inode.
 async fn pin_locked(st: &mut FsState, ino: u64) -> Result<(), OpenError> {
+    // A revoked slot protects nothing and there is one slot per inode, so a
+    // GET can only wait for the bodies still under it; with none left, take
+    // the slot over rather than answer 503 until the linger fires (the task it
+    // already scheduled then finds a reader and leaves it alone).
+    let idle_revoked = st
+        .held_leases
+        .borrow()
+        .get(&ino)
+        .is_some_and(|l| l.mode == LEASE_MODE_STABLE && l.revoked && l.reader_refs == 0);
+    if idle_revoked {
+        st.held_leases.borrow_mut().remove(&ino);
+    }
     let shared = match st.held_leases.borrow_mut().get_mut(&ino) {
+        Some(l) if l.mode == LEASE_MODE_STABLE && l.revoked => {
+            return Err(OpenError::Busy("the pin on this object was revoked".to_string()))
+        }
         Some(l) if l.mode == LEASE_MODE_STABLE => {
             l.reader_refs += 1;
             true
@@ -299,17 +352,21 @@ async fn pin_locked(st: &mut FsState, ino: u64) -> Result<(), OpenError> {
 
 /// Drop one request's share; the last one schedules the release.
 fn unpin_locked(fs: &Fs, st: &mut FsState, ino: u64) {
-    let idle = match st.held_leases.borrow_mut().get_mut(&ino) {
+    let (idle, revoked) = match st.held_leases.borrow_mut().get_mut(&ino) {
         Some(l) if l.mode == LEASE_MODE_STABLE => {
             l.reader_refs = l.reader_refs.saturating_sub(1);
-            l.reader_refs == 0
+            (l.reader_refs == 0, l.revoked)
         }
-        _ => false,
+        _ => (false, false),
     };
     if idle {
         let fs = fs.clone();
         compio::runtime::spawn(async move {
-            compio::time::sleep(pin_linger()).await;
+            // A revoked slot is shared with nobody, so lingering would only
+            // keep GETs of the object answered 503.
+            if !revoked {
+                compio::time::sleep(pin_linger()).await;
+            }
             let mut st = fs.lock().await;
             release_if_idle(&mut st, ino).await;
         })

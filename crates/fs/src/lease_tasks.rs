@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
-use autumn_rpc::lease_rpc::{EVENT_LEASE_REVOKED, EVENT_META_CHANGED, MODE_DIR_DELEG, MODE_WRITE};
+use autumn_rpc::lease_rpc::{EVENT_LEASE_REVOKED, EVENT_META_CHANGED, MODE_DIR_DELEG, MODE_STABLE, MODE_WRITE};
 
 use crate::state::{FsState, FuseLease};
 
@@ -46,17 +46,24 @@ type Held = RefCell<HashMap<u64, FuseLease>>;
 /// revoked: its writes fail and its flush carries the epoch it had, which the
 /// partition refuses. Dropped, the flush would go out anonymous over whoever
 /// holds the lease now.
+///
+/// A STABLE slot with readers stays revoked for the same shape of reason: one
+/// removed here and taken again by the next GET would read to the S3 GET
+/// streaming under it as its own pin, across a gap in which a writer or the
+/// reclaimer could have been granted the file. The last reader's release
+/// takes it out (`objects::release_if_idle`).
 pub fn lease_not_held(
     held: &Held,
     meta_invalidated: &RefCell<HashSet<u64>>,
     invalidator: Option<&InodeInvalidator>,
     ino: u64,
 ) {
-    tracing::warn!(ino, "heartbeat: lease not held; dropping it and the inode's cache");
+    tracing::warn!(ino, "heartbeat: lease not held; giving it up and dropping the inode's cache");
     {
         let mut held = held.borrow_mut();
         match held.get_mut(&ino) {
             Some(l) if l.mode == MODE_WRITE => l.revoked = true,
+            Some(l) if l.mode == MODE_STABLE && l.reader_refs > 0 => l.revoked = true,
             _ => {
                 held.remove(&ino);
             }
@@ -74,7 +81,8 @@ pub fn lease_not_held(
 /// at the next open). A WRITE slot stays: the poll says nothing about the
 /// write lease, which the heartbeat still renews and marks revoked when not
 /// held. Dropping it handed the lease to the next client that asked and
-/// failed the writer's open fd. Returns the dropped inos.
+/// failed the writer's open fd. A STABLE slot with readers stays revoked for
+/// the reason `lease_not_held` gives. Returns the dropped inos.
 pub fn drop_after_lost_poll(
     held: &Held,
     inos: &[u64],
@@ -85,7 +93,14 @@ pub fn drop_after_lost_poll(
     {
         let mut held = held.borrow_mut();
         for ino in inos {
-            if held.get(ino).is_some_and(|l| l.mode != MODE_WRITE) {
+            let kept = held.get_mut(ino).map(|l| match l.mode {
+                MODE_STABLE if l.reader_refs > 0 => {
+                    l.revoked = true;
+                    true
+                }
+                mode => mode == MODE_WRITE,
+            });
+            if kept == Some(false) {
                 held.remove(ino);
                 dropped.push(*ino);
             }
@@ -334,8 +349,9 @@ impl Tasks {
 /// - heartbeat: every `--lease-heartbeat-secs` (5 s), renews every held lease;
 ///   not held invalidates the inode's cached meta and kernel pages (nothing
 ///   is pushed to a holder the partition no longer lists) and drops a READ
-///   slot; a WRITE slot stays `revoked` so its writes fail with EIO and its
-///   flush carries the epoch it had, which the partition refuses.
+///   slot; a WRITE slot, and a STABLE one with readers, stay `revoked` — a
+///   writer's writes then fail with EIO and its flush carries the epoch it
+///   had, which the partition refuses, and a pinned GET stops.
 /// - polls: once a second the held leases are grouped by partition, and each
 ///   partition with holdings gets a long poll of its own. Each event marks its
 ///   inode for a meta re-read (`meta_invalidated`) and calls
@@ -433,6 +449,29 @@ mod tests {
         assert!(held[&42].revoked && !held[&99].revoked);
         assert!(evict_revoked_held_leases(&[42], &mut held).is_empty(), "a second revoke is not new");
         assert!(held.contains_key(&42));
+    }
+
+    /// A pin an S3 GET is streaming under is kept, revoked, by both paths
+    /// that give a lease up: the `Pin` it holds names no more than this slot,
+    /// so a slot removed here and taken again by the next GET would read to
+    /// that one as its own pin. With no reader left it is removed as before.
+    #[test]
+    fn a_stable_slot_with_readers_is_revoked_and_kept() {
+        let stale = RefCell::new(HashSet::new());
+        for lost_poll in [false, true] {
+            let held = RefCell::new(HashMap::from([(1, lease(MODE_STABLE)), (2, lease(MODE_STABLE))]));
+            held.borrow_mut().get_mut(&2).expect("the idle slot").reader_refs = 0;
+            match lost_poll {
+                true => assert_eq!(drop_after_lost_poll(&held, &[1, 2], &stale, None), vec![2], "the idle slot is dropped"),
+                false => {
+                    lease_not_held(&held, &stale, None, 1);
+                    lease_not_held(&held, &stale, None, 2);
+                }
+            }
+            let held = held.borrow();
+            assert!(held[&1].revoked, "the pinned slot is revoked (lost_poll {lost_poll})");
+            assert!(!held.contains_key(&2), "the idle slot is removed (lost_poll {lost_poll})");
+        }
     }
 
     /// A lost poll drops only the READ slots it names; a WRITE slot stays.

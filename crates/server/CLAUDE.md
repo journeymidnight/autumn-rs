@@ -360,6 +360,88 @@ without it: the form post deleted the object).
   retry; a mount writing an inline object does not, and the GET returns what
   the inode holds. A pin the heartbeat finds gone ends the body with an error rather than
   risk a changed file.
+- **The pin is PROVED at the partition before the body's last chunk**
+  (`Pin::held_throughout`, one `heartbeat_one` per pinned GET). The slot in
+  `held_leases` is not proof: `pin_locked` SHARES one without asking the
+  partition anything, and `Pin::alive` reads only that slot, which lags the
+  partition by up to `--lease-heartbeat-secs` (5 s). So a GET arriving after
+  the partition forgot the lease — it reopened, or the TTL lapsed unrenewed —
+  used to stream under a pin that protects nothing while the reclaimer was
+  granted EXCLUSIVE and deleted the data; and for a PLAIN file (one the mount
+  or `autumn.Fs` wrote, which is what a weight or checkpoint read back through
+  S3 is) a deleted extent reads back as a sparse hole, so the body ran to its
+  full `Content-Length` and the client got a 200 whose every byte was a hole.
+  Reproduced and ablated: 1 MiB declared, 1 MiB arrived, none of it the file
+  (`s3_gateway_http::a_get_does_not_serve_zeros_for_data_reclaimed_under_its_pin`,
+  one chunk, so the whole body is withheld; a longer body has its earlier
+  chunks on the wire already and ends short of its length instead).
+  An object this gateway wrote is segmented, and a segmented file's chunks are
+  `strict` (`read::fill_region`), so those always failed loudly instead.
+  Held NOW means held CONTINUOUSLY since the grant — a forgotten reader lease
+  never comes back on its own, and no slot of a pinned inode is taken out from
+  under a live pin (below) — so one answer covers every chunk already sent,
+  which is why it is asked once, at the end, for one round trip whatever the
+  object's size. The version is NOT compared: a REPLACE or another reader
+  moves the name's version with the pin held, and surviving an overwrite is
+  the point of the pin. An unprovable pin ends the body short of its declared
+  length rather than completing it, and CopyObject proves its source the same
+  way before `finish_and_publish` — a copy writes those bytes down durably
+  under a fresh ETag, with nothing left to fail afterwards. Inline objects
+  take no pin and pay nothing; a pinned object gains one round trip to the
+  partition holding its inode, whatever its size. Measured on the path that
+  pays it most — 200 sequential 64 KiB ranged GETs of one pinned object, one
+  worker, loopback, DEBUG build, alternating builds: 1.49-1.50 ms each
+  without the confirm, 1.75-1.86 with, so about +0.28 ms or +19%. A release
+  build on the cluster is not measured and that figure is not comparable to
+  the perf baselines; what it bounds is the shape of the cost, one metadata
+  round trip against three.
+  Residual: the partition answers whether this client holds the NAME, not the
+  mode, so a worker that holds a writer slot of its own on the inode (its own
+  overwrite's REPLACE, restored by a reopen that forgot the reader) reads as
+  held. A writer slot refuses another client's WRITE and EXCLUSIVE just as
+  STABLE does, so it protects the body for as long as it is held; what it
+  cannot rule out is a slot taken AFTER the damage. A mode-specific answer is
+  a wire change and was not made for it.
+- **A revoked STABLE slot is kept, not removed** (`lease_tasks::lease_not_held`,
+  `drop_after_lost_poll`, as a WRITE slot already was). A slot removed with
+  readers still on it is taken again by the next GET, and the bodies streaming
+  under the old one cannot tell that slot from their own — across a gap in
+  which a writer or the reclaimer could have been granted the file. Kept and
+  revoked, it fails `Pin::alive`, is refused to a new GET (503 `SlowDown`) and
+  goes out on the last reader's release, which is also what hands over a file
+  unlinked meanwhile. A slot with NO reader left is removed as before, so an
+  inode parked in `unlinked_open` during the linger still waits for a sweep. That release skips the linger (it is shared with nobody,
+  so lingering would only answer 503 longer), and a confirm answered a
+  definitive "not held" revokes the slot itself rather than leaving the next
+  GETs to pile onto it until the heartbeat notices.
+- **An overwrite keeps the pin on the inode it RETIRES.** A release names a
+  client and a NAME, not a mode (`registry::release` empties every holder map
+  for the client), so `publish::retire`'s release of its REPLACE on the
+  replaced inode took the GET's STABLE on it with it — on the very worker
+  streaming that inode, and an overwrite is the one thing a GET is meant to
+  survive. `retire` now keeps the lease when the drop left the inode with no
+  name AND this session pins it: only the reclaimer wants such an inode, and
+  the pin refuses the reclaimer anyway, so the kept REPLACE costs almost
+  nothing (a publisher that read the old dirent before the swap and asks for
+  REPLACE after it now gets 409 where it used to lose the CAS and retry) and
+  `release_if_idle` gives up both. Everywhere else `release_lease` still
+  releases — a swap that did NOT land (a stale `If-Match`, a lost CAS, an
+  unknown outcome) leaves the name on `o`, where another client's overwrite
+  is refused by a REPLACE and never was by a pin — and revokes the slot, so
+  no pin and no later ranged GET stands on a lease this worker just gave up.
+  In-flight GETs of such an inode on this worker are cut short; the release
+  is what costs them that, not the revoke, which only makes them fail at
+  their next chunk instead of at their last. A revoked slot with no reader
+  left is taken over by the next GET (`pin_locked`) rather than answering 503
+  until the linger fires.
+  Tests: `an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds` and
+  `a_swap_that_did_not_land_gives_the_replace_back`, each red with the other
+  side's rule in its place. Both are proxies: no body is in flight, the
+  lingering slot stands in for one, so neither exercises `held_throughout`.
+  Test: `s3_gateway_http::an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds`
+  (red without it: the retired inode is granted to another client outright;
+  what it pins is that the release was skipped, which with an all-or-nothing
+  release is the same thing).
 - **Conditional reads** follow RFC 9110 order (If-Match, else
   If-Unmodified-Since; If-None-Match, else If-Modified-Since), which is what S3
   does; `Last-Modified` is an IMF-fixdate (it was ISO 8601, which is not an
@@ -420,8 +502,9 @@ without it: the form post deleted the object).
 - **Known limits.** DeleteObjects deletes its keys one at a time (each is
   metadata only). What a hand-off cannot reclaim yet waits for a periodic
   sweep: a file another worker, gateway or mount still holds; an aborted or
-  completed upload with a part still in flight; a file parked for a pin that
-  the heartbeat found lost. With `--sweep-interval-secs 0` this gateway never
+  completed upload with a part still in flight. A file parked for a pin the
+  heartbeat found lost is no longer one of them — that slot is kept, revoked,
+  so its last release still runs the hand-off. With `--sweep-interval-secs 0` this gateway never
   reclaims those; only another gateway that runs sweeps does. A publish whose outcome is unknown is settled only when the worker's
   session is recovered, i.e. after a gateway restart; until then a retry of that
   Complete on the same worker is `ConditionalRequestConflict`.

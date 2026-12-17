@@ -1018,7 +1018,11 @@ lease (its TTL ran out, or it reopened and this was a reader), and later writer 
 so it marks, calls the kernel invalidator, and deletes the READ slot; the WRITE slot stays and is set `revoked` (the same shape as a revoke
 pushed to it): later writes get EIO, and flush still carries the original epoch and is refused. If it were deleted, `write_lease_for` would
 fall back to ANON and dirty data would overwrite the current lease-holding writer unchecked (the two cases in
-`crates/manager/tests/fuse_lease_loss.rs`). This handling is in `lease_tasks::lease_not_held`, shared by the background heartbeat and the
+`crates/manager/tests/fuse_lease_loss.rs`). A STABLE slot with `reader_refs` on it stays and is set `revoked` too, here and after a lost
+poll: the S3 GETs streaming under it hold a pin naming no more than that slot, so one deleted here and taken again by the next GET would
+read to them as their own pin, across a gap in which a writer or the reclaimer could have been granted the file — and a reclaimed extent
+reads back as a hole, which is content a client cannot tell from zeros (`crates/server/CLAUDE.md`, autumn-s3). The last reader's release
+takes it out. This handling is in `lease_tasks::lease_not_held`, shared by the background heartbeat and the
 binding's manual `heartbeat()`. No re-read while this session holds the write lease or the inode is dirty (the cached size may be ahead of
 the KV; accepting a smaller one is the data deletion `get_inode_uncached` describes). Both the mount and the binding go through here.
 
@@ -1232,14 +1236,18 @@ not by read-then-write. Readers see only all of the old file or all of the new o
   this client's own EXCLUSIVE, so the same identity reclaiming outside the lock would delete data that a GET pinned on this worker after the name disappeared
   is still reading; with a different identity the pin blocks it as an ordinary lease conflict. For the same reason, the handoff must happen after this client releases
   its lease on that inode — otherwise its own REPLACE conflicts with the receiver's EXCLUSIVE and reclaim falls to the sweep.
+  `retire` skips that release when the drop left the inode with no name and this session pins it: a release names a client and a name, not a mode, so it
+  would give up the pin an S3 GET of the retired inode streams under, and only the receiver wants an unnamed inode — which the pin refuses anyway, so the
+  kept REPLACE costs nothing and `objects::release_if_idle` gives up both. Every other caller still releases (the name still leads to the inode, where a
+  REPLACE refuses another client's overwrite and a pin never did) and revokes the slot, so no pin stands on a lease this session gave up.
   When unset (FUSE, Python, system tests) reclaim always happens in place, and `remove_unreachable_inode` behaves unchanged;
   the Retire branch of dead-session recovery also reclaims in place. A failed in-place reclaim in `retire` only logs a WARN and deletes the Retire
   record as usual: the tombstone is already written, and the sweep will find it.
   The handoff covers only cases that "can be reclaimed now"; the following still rely on the periodic sweep (with `--sweep-interval-secs 0` this
   gateway never reclaims, and it must wait for another gateway with sweeping on): files still held by another worker / gateway / mount (after the handoff,
   EXCLUSIVE conflicts and the tombstone stays); objects in a final upload that a live session still has pending (`cleanup` leaves the upload record);
-  when the heartbeat finds a pin lost (`NotHeld`) it deletes it straight from `held_leases` without going through the release path, so that inode in `unlinked_open`
-  is not handed over.
+  an upload whose part is still in flight; a pin the heartbeat finds lost with no reader on it (one WITH readers keeps its slot, revoked, so the last
+  reader's release still runs the hand-off).
 - Known limitations: recovery judges by "whether the dirent points at it";
   if a publisher crashes between the CAS and deleting the record, and someone renames the name away before recovery, it is misjudged as unpublished and
   undone; Retire recovery does not decrement nlink on an inode someone changed after the crash (a leak). `flush_inode` clears `dirty` before `put_inode`, so after a FUSE_FLUSH

@@ -28,7 +28,7 @@ use bytes::BytesMut;
 use crate::ino_lease::{self as lease, AcquireResult};
 use autumn_client::ClusterClient;
 use crate::ino_lease::InoLease;
-use autumn_rpc::lease_rpc::{MODE_REPLACE as LEASE_MODE_REPLACE, MODE_WRITE as LEASE_MODE_WRITE};
+use autumn_rpc::lease_rpc::{MODE_REPLACE as LEASE_MODE_REPLACE, MODE_STABLE as LEASE_MODE_STABLE, MODE_WRITE as LEASE_MODE_WRITE};
 
 use crate::key;
 use crate::meta::{self, S_IFMT, S_IFREG};
@@ -551,11 +551,18 @@ async fn retire(state: &mut FsState, parent: u64, name: &[u8], o: u64, lease: In
         }
     }
     let r = drop_name_of(state, o, lease).await;
-    release_lease(state, o).await;
+    // No name leads to it now, so only the reclaimer wants it — and this
+    // worker's pin refuses the reclaimer anyway, so keeping the REPLACE
+    // beside it costs nothing, while giving it up would give up the pin too.
+    // `objects::release_if_idle` gives up both. Where the name still leads to
+    // `o` (every other caller) the REPLACE must go: another client's
+    // overwrite of that name is refused by it, and never was by a pin.
+    let pinned = state.held_leases.borrow().get(&o).is_some_and(|l| l.mode == LEASE_MODE_STABLE && !l.revoked);
+    if !(pinned && matches!(r, Ok(Dropped::LastName { .. }))) {
+        release_lease(state, o).await;
+    }
     match r {
         Ok(dropped) => {
-            // After the release: this client's REPLACE would stop a
-            // background reclaimer, which is another client.
             if let Dropped::LastName { reclaim: true, .. } = dropped {
                 crate::extent::reclaim_now_or_later(state, o).await;
             }
@@ -763,6 +770,15 @@ async fn hold_replace(state: &mut FsState, ino: u64) -> std::result::Result<(), 
 }
 
 async fn release_lease(state: &mut FsState, ino: u64) {
+    // A release names a client and a name, not a mode, so it gives up every
+    // mode this session holds on the inode — an S3 GET's STABLE pin included.
+    // Revoke the slot rather than leave a pin, or the next ranged GET
+    // sharing it, standing on a lease that is gone.
+    if let Some(l) = state.held_leases.borrow_mut().get_mut(&ino) {
+        if l.mode == LEASE_MODE_STABLE {
+            l.revoked = true;
+        }
+    }
     let cluster = state.client.clone();
     let id = state.client_id.clone();
     if let Err(e) = lease::release(&cluster, &id, ino).await {
