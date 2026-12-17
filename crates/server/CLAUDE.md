@@ -371,10 +371,31 @@ without it: the form post deleted the object).
   or `autumn.Fs` wrote, which is what a weight or checkpoint read back through
   S3 is) a deleted extent reads back as a sparse hole, so the body ran to its
   full `Content-Length` and the client got a 200 whose every byte was a hole.
-  Reproduced and ablated: 1 MiB declared, 1 MiB arrived, none of it the file
-  (`s3_gateway_http::a_get_does_not_serve_zeros_for_data_reclaimed_under_its_pin`,
-  one chunk, so the whole body is withheld; a longer body has its earlier
-  chunks on the wire already and ends short of its length instead).
+  Reproduced and ablated twice. With ONE chunk the whole body is withheld:
+  1 MiB declared, 1 MiB arrived, none of it the file
+  (`a_get_does_not_serve_zeros_for_data_reclaimed_under_its_pin`). And with
+  earlier chunks ALREADY ON THE WIRE, which is what that one cannot reach:
+  64 MiB declared, the body cut short of it, and the gateway's own
+  `could not prove its pin` line asserted — a body ends short for half a
+  dozen other reasons, so without that line the test says only that
+  something cut it. Ablated, all 64 MiB arrive with a 48 MiB tail of holes
+  and a 200 (`a_get_cut_mid_body_never_completes_one_that_carries_holes`).
+  How much of the cut body reaches the client is not a property of the fix
+  (hyper aborts the connection and the queued chunks can go with it), so no
+  number is recorded for it. What the proof gives is therefore not "no holes
+  on the wire" — the chunks read after the data went are already sent — but
+  "no COMPLETED body carries one".
+  Blocking the worker's read-ahead is what makes that test possible, and it
+  is the SOCKETS that have to be blocked, not the gateway: the send queue
+  grows to `net.ipv4.tcp_wmem`'s max and the client's window to twice its
+  `SO_RCVBUF`, so the object has to be bigger than
+  `tcp_wmem_max + 2*SO_RCVBUF + CHUNK` (40 MiB here, which is why the test is
+  64 MiB and asserts that inequality against the live sysctl). The reply
+  budget is only the ceiling above that (40% of `--ucx-regpool-cap-bytes`,
+  halved per worker, about 400 chunks). An `SO_RCVBUF` set AFTER the connect
+  does not work — the window is already advertised and `SOCK_RCVBUF_LOCK` is
+  what turns `tcp_moderate_rcvbuf` off — and a small
+  `--ucx-regpool-cap-bytes` makes a large read FAIL rather than wait.
   An object this gateway wrote is segmented, and a segmented file's chunks are
   `strict` (`read::fill_region`), so those always failed loudly instead.
   Held NOW means held CONTINUOUSLY since the grant — a forgotten reader lease
@@ -436,12 +457,11 @@ without it: the form post deleted the object).
   until the linger fires.
   Tests: `an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds` and
   `a_swap_that_did_not_land_gives_the_replace_back`, each red with the other
-  side's rule in its place. Both are proxies: no body is in flight, the
-  lingering slot stands in for one, so neither exercises `held_throughout`.
-  Test: `s3_gateway_http::an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds`
-  (red without it: the retired inode is granted to another client outright;
-  what it pins is that the release was skipped, which with an all-or-nothing
-  release is the same thing).
+  side's rule in its place. Both stand on a lingering slot rather than a body
+  in flight, so neither exercises `held_throughout` itself; the two GET tests
+  above do. What the first pins is that the release was SKIPPED (red without
+  it: the retired inode is granted to another client outright), which with an
+  all-or-nothing release is the same as the pin surviving.
 - **Conditional reads** follow RFC 9110 order (If-Match, else
   If-Unmodified-Since; If-None-Match, else If-Modified-Since), which is what S3
   does; `Last-Modified` is an IMF-fixdate (it was ISO 8601, which is not an

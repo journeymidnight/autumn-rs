@@ -78,16 +78,24 @@ fn fs_cluster_with_ps(
 }
 
 fn spawn_gateway(mgr_addr: SocketAddr, addr: SocketAddr, stderr: std::process::Stdio) -> Gateway {
-    spawn_gateway_with(mgr_addr, addr, stderr, &[])
+    spawn_gateway_with(mgr_addr, addr, std::process::Stdio::null(), stderr, &[])
 }
 
-/// `spawn_gateway` with extra `autumn-s3` flags.
-fn spawn_gateway_with(mgr_addr: SocketAddr, addr: SocketAddr, stderr: std::process::Stdio, extra: &[&str]) -> Gateway {
+/// `spawn_gateway` with extra `autumn-s3` flags. Both streams are the
+/// caller's: a panic goes to stderr, `tracing_subscriber::fmt` to stdout, so a
+/// test that reads the gateway's own account of a request wants the second.
+fn spawn_gateway_with(
+    mgr_addr: SocketAddr,
+    addr: SocketAddr,
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+    extra: &[&str],
+) -> Gateway {
     Gateway(
         std::process::Command::new(support_binary_path("autumn-s3"))
             .args(["--manager", &mgr_addr.to_string(), "--listen", "127.0.0.1", "--port", &addr.port().to_string(), "--workers", "1"])
             .args(extra)
-            .stdout(std::process::Stdio::null())
+            .stdout(stdout)
             .stderr(stderr)
             .spawn()
             .expect("spawn autumn-s3"),
@@ -132,6 +140,35 @@ fn keep_alive(c: &mut TcpStream, head: &str, body: &[u8]) -> (u16, Vec<u8>) {
     let mut out = vec![0u8; len];
     c.read_exact(&mut out).unwrap();
     (code, out)
+}
+
+/// A connection whose receive buffer is set BEFORE the connect, so the window
+/// it advertises is small from the first segment and a body the test stops
+/// reading blocks the gateway instead of landing in kernel buffers.
+fn connect_throttled(addr: SocketAddr) -> TcpStream {
+    use std::os::unix::io::FromRawFd;
+    let size: libc::c_int = 16 << 10;
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(fd >= 0, "socket: {}", std::io::Error::last_os_error());
+        let rc = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            std::ptr::addr_of!(size).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        assert_eq!(rc, 0, "SO_RCVBUF: {}", std::io::Error::last_os_error());
+        let sa = libc::sockaddr_in {
+            sin_family: libc::AF_INET as libc::sa_family_t,
+            sin_port: addr.port().to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from_ne_bytes([127, 0, 0, 1]) },
+            sin_zero: [0; 8],
+        };
+        let rc = libc::connect(fd, std::ptr::addr_of!(sa).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t);
+        assert_eq!(rc, 0, "connect: {}", std::io::Error::last_os_error());
+        TcpStream::from_raw_fd(fd)
+    }
 }
 
 /// The response head alone: its status code and `Content-Length`. The body is
@@ -370,7 +407,7 @@ fn a_get_does_not_serve_zeros_for_data_reclaimed_under_its_pin() {
     // The first GET's pin is kept by the linger, no heartbeat renews it, and
     // no sweep reclaims behind the test: the deletes below are the test's.
     let flags = ["--lease-heartbeat-secs", "600", "--sweep-interval-secs", "0", "--pin-linger-ms", "600000"];
-    let _gw = spawn_gateway_with(mgr_addr, addr, std::process::Stdio::null(), &flags);
+    let _gw = spawn_gateway_with(mgr_addr, addr, std::process::Stdio::null(), std::process::Stdio::null(), &flags);
     wait_listening(addr);
 
     let body: Vec<u8> = (0..SIZE).map(|i| (i % 255 + 1) as u8).collect();
@@ -429,7 +466,7 @@ fn an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds() {
     let (mgr, _dirs) = fs_cluster(274);
     let addr = pick_addr();
     // The linger keeps the GET's slot, as a body in flight would.
-    let _gw = spawn_gateway_with(mgr, addr, std::process::Stdio::null(), &["--pin-linger-ms", "600000"]);
+    let _gw = spawn_gateway_with(mgr, addr, std::process::Stdio::null(), std::process::Stdio::null(), &["--pin-linger-ms", "600000"]);
     wait_listening(addr);
     let body = vec![7u8; 8 << 10];
     let mut c = TcpStream::connect(addr).unwrap();
@@ -473,7 +510,7 @@ fn an_overwrite_keeps_the_pin_a_get_of_the_replaced_inode_holds() {
 fn a_swap_that_did_not_land_gives_the_replace_back() {
     let (mgr, _dirs) = fs_cluster(275);
     let addr = pick_addr();
-    let _gw = spawn_gateway_with(mgr, addr, std::process::Stdio::null(), &["--pin-linger-ms", "600000"]);
+    let _gw = spawn_gateway_with(mgr, addr, std::process::Stdio::null(), std::process::Stdio::null(), &["--pin-linger-ms", "600000"]);
     wait_listening(addr);
 
     // Over the inline threshold, so the GET below pins it.
@@ -507,4 +544,106 @@ fn a_swap_that_did_not_land_gives_the_replace_back() {
         // lease again rather than waiting out the linger.
         assert_eq!(keep_alive(&mut c, "GET /b/k HTTP/1.1\r\nHost: x\r\n\r\n", b""), (200, body.clone()));
     });
+}
+
+/// The proof reached with earlier chunks ALREADY ON THE WIRE, which is what
+/// the other tests cannot do. The client sets its receive window before its
+/// connect, so the worker's read-ahead blocks on the socket.
+///
+/// What a completed body may never carry is a byte that is not the file. It
+/// does not undo the holes already sent: the chunks read before the data went
+/// are the file, the ones read after it are zeros and are gone, and the last
+/// chunk is where the pin is asked for. So the honest outcome is a body cut
+/// short of its declared length, and the gateway's own line for that cut is
+/// what this asserts — a body can end short for half a dozen other reasons.
+#[test]
+fn a_get_cut_mid_body_never_completes_one_that_carries_holes() {
+    const SIZE: usize = 64 << 20;
+    const RCVBUF: usize = 16 << 10;
+    // `autumn_s3::CHUNK`, which a binary does not export.
+    const CHUNK: usize = 8 << 20;
+    // The worker must not get the WHOLE body away before the data goes, and
+    // what lets it run ahead is the sockets, not the gateway: its send queue
+    // grows to tcp_wmem's max and the client's window to twice SO_RCVBUF.
+    let wmem_max: usize = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_wmem")
+        .expect("tcp_wmem")
+        .split_whitespace()
+        .nth(2)
+        .and_then(|v| v.parse().ok())
+        .expect("tcp_wmem max");
+    let queued = wmem_max + 2 * RCVBUF + CHUNK;
+    assert!(queued < SIZE, "this host queues up to {queued} bytes, so raise SIZE above it (tcp_wmem max {wmem_max})");
+
+    let ps_flags = ["--lease-ttl-secs", "4", "--lease-validate-ttl-ms", "1000", "--lease-validate-timeout-ms", "500"];
+    let (mgr_addr, _dirs, _ps) = fs_cluster_with_ps(281, &ps_flags);
+    let addr = pick_addr();
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("autumn-s3.log");
+    let flags = ["--lease-heartbeat-secs", "600", "--sweep-interval-secs", "0", "--pin-linger-ms", "600000"];
+    let _gw = spawn_gateway_with(
+        mgr_addr,
+        addr,
+        std::fs::File::create(&log).unwrap().into(),
+        std::fs::OpenOptions::new().append(true).open(&log).unwrap().into(),
+        &flags,
+    );
+    wait_listening(addr);
+
+    let body: Vec<u8> = (0..SIZE).map(|i| (i % 255 + 1) as u8).collect();
+    let ino = compio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut st = FsState::new(&mgr_addr.to_string()).await.unwrap();
+        let bucket = dir::resolve(&mut st, "/b").await.unwrap().expect("the bucket");
+        let (ino, _) = dir::create(&mut st, bucket, OsStr::new("big"), 0o644).await.unwrap();
+        autumn_fs::write::write(&mut st, ino, 0, &body).await.unwrap();
+        autumn_fs::write::flush_inode(&mut st, ino, autumn_fs::write::FlushReport::ToApplication).await.unwrap();
+        lease::release(&st.client, &st.client_id, ino).await.unwrap();
+        ino
+    });
+
+    let mut g = connect_throttled(addr);
+    write!(g, "GET /b/big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    assert_eq!(read_head(&mut g), (200, SIZE), "the GET's head");
+    let mut got = vec![0u8; 64 << 10];
+    g.read_exact(&mut got).unwrap();
+
+    // In the order production reaches it: the pin lapses unrenewed, and only
+    // then is the reclaimer granted the EXCLUSIVE it deletes under — a grant
+    // that is itself the proof the pin is gone.
+    std::thread::sleep(Duration::from_secs(6));
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let mut st = FsState::new(&mgr_addr.to_string()).await.unwrap();
+        let reclaimer = LeaseHolder::new(autumn_rpc::lease_rpc::CLIENT_KIND_TOOL, "reclaimer");
+        let held = match lease::acquire(&st.client, &reclaimer, ino, LEASE_MODE_EXCLUSIVE).await.unwrap() {
+            AcquireResult::Granted(g) => autumn_fs::ino_lease::InoLease { ino, lease_epoch: g.version },
+            other => panic!("the pin did not lapse, so nothing could reclaim under it: {}", match other {
+                AcquireResult::Conflict { message } => message,
+                AcquireResult::RevokePending { .. } => "a revoke is pending".to_string(),
+                _ => "no inode".to_string(),
+            }),
+        };
+        autumn_fs::extent::delete_all_extents_with(&mut st, ino, held).await.unwrap();
+    });
+
+    let mut buf = [0u8; 64 << 10];
+    let ended = loop {
+        match g.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => break Err(e),
+        }
+    };
+    let good = got.iter().zip(&body).take_while(|(a, b)| a == b).count();
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        got.len() < SIZE,
+        "a body of {} bytes arrived whole, {good} of it the file ({ended:?})",
+        got.len()
+    );
+    // And it was cut by the proof, not by one of the other ways a body ends.
+    assert!(
+        said.contains("could not prove its pin"),
+        "the body was cut after {} bytes ({ended:?}) but the gateway does not say the pin was why:\n{said}",
+        got.len()
+    );
 }
