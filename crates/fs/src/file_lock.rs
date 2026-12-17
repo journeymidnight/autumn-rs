@@ -136,6 +136,10 @@ pub fn leased(table: &Table) -> Vec<u64> {
 /// a lock it already has makes no further request, and the application cannot
 /// be told its `flock` is gone (POSIX has no channel for it). Refused — another
 /// mount took it in the meantime — all that is left is to say so.
+///
+/// A mount calls it on the inode's serial loop, like every other change here
+/// (`FsState::regain_on_owner`): beside an `unlock` it left the partition a
+/// lease no entry named, held until its TTL.
 pub async fn regain(cx: &Ctx, ino: u64) {
     let want = {
         let mut table = cx.table.borrow_mut();
@@ -147,6 +151,9 @@ pub async fn regain(cx: &Ctx, ino: u64) {
         cx.table.borrow_mut().remove(&ino);
         return;
     };
+    while REGAIN_TEST_HOLD.load(std::sync::atomic::Ordering::Relaxed) == ino {
+        compio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
     match ino_lease::acquire_lock(&cx.client, &cx.holder, ino, want.mode()).await {
         Ok(AcquireResult::Granted(_)) => {
             if let Some(l) = cx.table.borrow_mut().get_mut(&ino) {
@@ -158,12 +165,18 @@ pub async fn regain(cx: &Ctx, ino: u64) {
     }
 }
 
-/// Give every lock lease back (a clean unmount), so another mount is not
-/// refused for the rest of a TTL. The table is cleared whatever happens: the
-/// mount is going away.
-pub async fn give_back_all(cx: &Ctx) {
-    let inos: Vec<u64> = leased(&cx.table);
-    cx.table.borrow_mut().clear();
+/// Give back the lock leases of the inodes `mine` names (a clean unmount), so
+/// another mount is not refused for the rest of a TTL. Their entries go
+/// whatever happens: the mount is going away. A shard names only the inodes it
+/// owns: another shard may be inside a request on one of its own, and an entry
+/// removed under it leaves that request's grant unrecorded.
+pub async fn give_back_all(cx: &Ctx, mine: impl Fn(u64) -> bool) {
+    let inos: Vec<u64> = {
+        let mut table = cx.table.borrow_mut();
+        let leased = table.iter().filter(|(ino, l)| mine(**ino) && l.lease.is_some()).map(|(ino, _)| *ino).collect();
+        table.retain(|ino, _| !mine(*ino));
+        leased
+    };
     for ino in inos {
         if let Err(e) = ino_lease::release_lock(&cx.client, &cx.holder, ino).await {
             tracing::warn!(ino, error = %e, "flock: releasing a lock lease at unmount");
@@ -302,6 +315,10 @@ async fn relax(cx: &Ctx, ino: u64) -> Result<(), ()> {
 /// (0: none).
 #[doc(hidden)]
 pub static DOWNGRADE_TEST_REFUSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test only: `regain` of this inode stops before its ask (0: none).
+#[doc(hidden)]
+pub static REGAIN_TEST_HOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn refused_by_test(ino: u64) -> bool {
     DOWNGRADE_TEST_REFUSE.load(std::sync::atomic::Ordering::Relaxed) == ino

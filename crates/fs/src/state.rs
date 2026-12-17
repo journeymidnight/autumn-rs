@@ -130,6 +130,10 @@ pub struct FsState {
     /// shards: the local holders and the kind held on each file's lock lease,
     /// whose name is NOT the write fence's (`ino_lease::lock_name`).
     pub file_locks: crate::file_lock::Table,
+    /// Where a lock lease the heartbeat finds lost is asked for again
+    /// (`file_lock::regain`). A mount enqueues it on the inode's shard, the
+    /// only place that inode's locks change; unset, the heartbeat asks inline.
+    pub regain_on_owner: RegainOnOwner,
     /// The directories whose DIR_MUTATE sits in `held_leases`, with its last
     /// use (`dir_lease`); the heartbeat task releases one idle for
     /// `dir_lease::IDLE`.
@@ -331,6 +335,9 @@ pub fn note_seen(seen: &RefCell<HashMap<u64, std::time::Instant>>, ino: u64, at:
     }
 }
 
+/// `FsState::regain_on_owner`, shared by a mount's shards and its lease tasks.
+pub type RegainOnOwner = Rc<RefCell<Option<Box<dyn Fn(u64)>>>>;
+
 /// The shard of `shards` that owns inode `ino` (`FsState::shard`).
 pub fn ino_shard(ino: u64, shards: u64) -> u64 {
     ino % shards.max(1)
@@ -423,6 +430,7 @@ impl FsState {
             client_id,
             held_leases: Rc::new(RefCell::new(HashMap::new())),
             file_locks: Rc::new(RefCell::new(HashMap::new())),
+            regain_on_owner: Rc::new(RefCell::new(None)),
             dir_leases: Rc::new(RefCell::new(HashMap::new())),
             dir_pins: Rc::new(RefCell::new(HashMap::new())),
             dir_granted: Rc::new(RefCell::new(HashMap::new())),
@@ -457,6 +465,7 @@ impl FsState {
             client_id: self.client_id.clone(),
             held_leases: self.held_leases.clone(),
             file_locks: self.file_locks.clone(),
+            regain_on_owner: self.regain_on_owner.clone(),
             dir_leases: self.dir_leases.clone(),
             dir_pins: self.dir_pins.clone(),
             dir_granted: self.dir_granted.clone(),
@@ -474,6 +483,12 @@ impl FsState {
             shard_of: Some((shards, me)),
             ..Self::from_parts(self.client.clone(), self.client_id.clone())
         }
+    }
+
+    /// Whether this state handles `ino`: a shard its own inodes, any other
+    /// state all of them.
+    pub fn owns(&self, ino: u64) -> bool {
+        self.shard_of.is_none_or(|(shards, me)| ino_shard(ino, shards) == me)
     }
 
     /// Hand `r` to the background reclaimer, if this state has one. `false`

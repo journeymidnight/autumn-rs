@@ -2379,10 +2379,11 @@ What to expect:
   as `fcntl` ranges do above.
 
 Regression: `cargo nextest run -p autumn-manager --features fuse-tests
--E 'binary(fuse_flock) or binary(fs_file_locks)'` — the first needs `/dev/fuse`
+-E 'binary(fuse_flock) or binary(fs_file_locks) or binary(fuse_flock_regain)'`
+— the first needs `/dev/fuse`
 and `fusermount3` and takes ~35 s (two cases wait out a lease TTL and the
 blocking deadline, in parallel), the second drives the same locks without a
-kernel mount.
+kernel mount, the third drives the mount's shards without one.
 
 ### `tombstone sweep failed ... no address for partition N (ps_id M)`
 

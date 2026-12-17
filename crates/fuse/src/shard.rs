@@ -105,6 +105,7 @@ pub fn route(req: &FsRequest, shards: u64) -> Option<u64> {
         | Write { ino, .. }
         | Flush { ino, .. }
         | SetLk { ino, .. }
+        | RegainLk { ino }
         | Release { ino, .. }
         | Fsync { ino, .. }
         | FsyncDir { ino, .. }
@@ -137,6 +138,11 @@ impl Shards {
                 Reclaim::Upload(id) => tracing::warn!(id, "an upload reclaim on a mount; nothing here runs it"),
             })
         };
+        // A lock lease the heartbeat finds lost is asked for again on its
+        // inode's shard (`FsState::regain_on_owner`).
+        let to = txs.clone();
+        *base.regain_on_owner.borrow_mut() =
+            Some(Box::new(move |ino| forward(&to[ino_shard(ino, shards) as usize], FsRequest::RegainLk { ino })));
         // Each shard's delegated directories' batches are written with a
         // state of their own, off the shard's request loop.
         let committers = (0..shards)

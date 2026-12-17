@@ -695,7 +695,10 @@ pub async fn handle_request_in(
     // size — and a blocking one comes back here every retry, so draining for
     // it would stall every writer on this shard for as long as someone waits
     // for a lock.
-    if !matches!(req, FsRequest::Write { .. } | FsRequest::Sweep { .. } | FsRequest::SetLk { .. }) {
+    if !matches!(
+        req,
+        FsRequest::Write { .. } | FsRequest::Sweep { .. } | FsRequest::SetLk { .. } | FsRequest::RegainLk { .. }
+    ) {
         if let Err(e) = write::drain_all_pending(state).await {
             tracing::warn!(error = %e, "pending append flush failed (fsync will report it)");
         }
@@ -736,7 +739,7 @@ pub async fn handle_request_in(
             }
             // A clean unmount gives its locks back, so another mount is not
             // refused for the rest of a TTL.
-            autumn_fs::file_lock::give_back_all(&autumn_fs::file_lock::Ctx::of(state)).await;
+            autumn_fs::file_lock::give_back_all(&autumn_fs::file_lock::Ctx::of(state), |ino| state.owns(ino)).await;
             return false;
         }
         FsRequest::Lookup {
@@ -1560,6 +1563,9 @@ pub async fn handle_request_in(
         }
         FsRequest::SetLk { ino, owner, kind, deadline, wait, reply } => {
             set_lk(state, peers, ino, owner, kind, deadline, wait, reply).await;
+        }
+        FsRequest::RegainLk { ino } => {
+            autumn_fs::file_lock::regain(&autumn_fs::file_lock::Ctx::of(state), ino).await;
         }
         FsRequest::Release {
             ino,

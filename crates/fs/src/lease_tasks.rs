@@ -186,6 +186,7 @@ struct Tasks {
     seen: Rc<RefCell<HashMap<u64, std::time::Instant>>>,
     stale: Rc<RefCell<HashSet<u64>>>,
     locks: crate::file_lock::Table,
+    regain_on_owner: crate::state::RegainOnOwner,
     invalidator: Option<InodeInvalidator>,
 }
 
@@ -295,8 +296,19 @@ impl Tasks {
                 Ok((true, _)) => {}
                 Ok((false, _)) => {
                     tracing::warn!(ino, "flock: the partition no longer holds this mount's lock lease; asking again");
-                    let cx = crate::file_lock::Ctx::new(self.client.clone(), self.holder.clone(), self.locks.clone());
-                    crate::file_lock::regain(&cx, ino).await;
+                    // On the inode's shard when there are shards: its locks
+                    // change nowhere else.
+                    let routed = match self.regain_on_owner.borrow().as_ref() {
+                        Some(to_owner) => {
+                            to_owner(ino);
+                            true
+                        }
+                        None => false,
+                    };
+                    if !routed {
+                        let cx = crate::file_lock::Ctx::new(self.client.clone(), self.holder.clone(), self.locks.clone());
+                        crate::file_lock::regain(&cx, ino).await;
+                    }
                 }
                 Err(e) => tracing::warn!(ino, error = %e, "flock: lock lease heartbeat transient"),
             }
@@ -379,6 +391,7 @@ pub fn spawn_lease_background_tasks(state: &FsState, invalidator: Option<InodeIn
         seen: state.lease_seen.clone(),
         stale: state.meta_invalidated.clone(),
         locks: state.file_locks.clone(),
+        regain_on_owner: state.regain_on_owner.clone(),
         invalidator,
     };
     let beat = tasks.clone();

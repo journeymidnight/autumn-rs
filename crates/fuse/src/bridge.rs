@@ -275,6 +275,11 @@ pub enum FsRequest {
         wait: Duration,
         reply: Reply<()>,
     },
+    /// The partition no longer holds `ino`'s lock lease: ask for it again
+    /// (`file_lock::regain`), on the inode's shard like `SetLk`.
+    RegainLk {
+        ino: u64,
+    },
     Release {
         ino: u64,
         /// The fd's open flags, echoed back by the kernel. They name the role

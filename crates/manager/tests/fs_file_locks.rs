@@ -120,8 +120,30 @@ fn an_unmount_gives_its_locks_back() {
         let refused = file_lock::lock(&cb, ino, 2, Kind::Exclusive).await.expect("B asks");
         assert!(!granted(&refused), "B took A's lock: {refused:?}");
 
-        file_lock::give_back_all(&ca).await;
+        file_lock::give_back_all(&ca, |_| true).await;
         assert!(granted(&file_lock::lock(&cb, ino, 2, Kind::Exclusive).await.expect("B asks again")));
         drop(b);
+    });
+}
+
+/// One shard's unmount gives back the locks of the inodes it owns and no
+/// others: another shard may be inside a request on one of its own, and an
+/// entry removed under it leaves that request's grant recorded nowhere.
+#[test]
+fn a_shard_gives_back_only_its_own_locks() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(271, 27101).await;
+        let (mut a, b) = (mount(&mgr).await, mount(&mgr).await);
+        let (ino, _) = dir::create(&mut a, 1, OsStr::new("kernel.lock"), 0o644).await.expect("create");
+        let (owner, other) = (a.shard(ino % 2, 2), a.shard((ino + 1) % 2, 2));
+        let (ca, cb) = (Ctx::of(&a), Ctx::of(&b));
+
+        assert!(granted(&file_lock::lock(&ca, ino, 1, Kind::Exclusive).await.expect("A locks")));
+        file_lock::give_back_all(&ca, |i| other.owns(i)).await;
+        let refused = file_lock::lock(&cb, ino, 2, Kind::Exclusive).await.expect("B asks");
+        assert!(!granted(&refused), "a shard gave back a lock of an inode it does not own: {refused:?}");
+
+        file_lock::give_back_all(&ca, |i| owner.owns(i)).await;
+        assert!(granted(&file_lock::lock(&cb, ino, 2, Kind::Exclusive).await.expect("B asks again")));
     });
 }

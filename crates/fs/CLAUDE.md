@@ -754,7 +754,15 @@ further request. That path is not a backstop but a certainty for SHARED locks:
 a shared hold is memory-only at the partition, and the reopen grace covers only
 a name that exists as a key, which a lock name never does. A refused re-ask is
 all that can be reported (ERROR); the application cannot be told, POSIX has no
-channel for it. `give_back_all` releases them at a clean unmount.
+channel for it. `regain` runs on the inode's serial loop like every other
+change of its locks: a mount's heartbeat hands it to the inode's shard
+(`FsState::regain_on_owner`) rather than asking itself, because an `unlock`
+running inside the ask found no lease to give back, removed the entry, and
+left the grant that followed recorded nowhere, held at the partition until its
+TTL. `give_back_all(cx, mine)` releases at a clean unmount the locks of the
+inodes `mine` names — a shard names the ones it owns (`FsState::owns`), since
+the table is shared and an entry removed under another shard's request loses
+that request's grant the same way.
 
 The mount side (which requests arrive, the retry of a blocking request, the
 release on close) is in `crates/fuse/CLAUDE.md`, "文件锁"; what is supported and

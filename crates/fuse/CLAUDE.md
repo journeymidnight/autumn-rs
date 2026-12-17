@@ -631,6 +631,13 @@ grant 加一次 release。排他锁会写 `OP_LEASE` 记录（writer slot），�
   锁名字不是 inode 键，poll 的事件会被 `sort_events` 忽略，所以心跳答 "not held" 是唯一能发现
   锁丢了的地方；发现了就**重新申请**（`file_lock::regain`）—— 还持着锁的人不会再发请求，
   没别的路径会去补。被拒才打 ERROR，应用无从得知（POSIX 没这个通道）。
+  **重新申请也在 inode 的属主分片上做**：心跳任务只把 `FsRequest::RegainLk` 投给它
+  （`FsState::regain_on_owner`，`Shards::spawn` 装上；没有分片的前端没装，心跳就地申请）。
+  原来在心跳任务上直接 `regain`：它先把 `lease` 置空再 await 申请，这时插进来的 unlock 看到
+  没有租约可还、删掉表项，随后落地的 grant 没处记——分区上留一个没人续租也没人释放的锁租约，
+  别的挂载被拒到 TTL（评审发现）。一次 reopen 会让那个分区上每把共享锁都走这条路。
+  代价：申请现在占着属主分片（分区不通时到 RPC 预算）；分片卡住超过一个心跳周期时，同一个
+  inode 会被投多个 `RegainLk`，每个多问一次（推断，未复现，没加去重）。
   共享锁在分区 reopen 时一定会丢（共享持有在 PS 侧只在内存，而 reopen 的 grace 只给
   "作为键存在"的名字，锁名字从不作为键写入），所以这条路径不是兜底，是必经的。
 - 降级（`LOCK_EX` → `LOCK_SH`）不是原子的，`flock(2)` 自己就这么写：release 是整个名字一起还，
@@ -639,13 +646,17 @@ grant 加一次 release。排他锁会写 `OP_LEASE` 记录（writer slot），�
   评审抓到的就是这里：原来只打 WARN 还答成功，于是两个挂载都以为自己持有，且永久 ——
   还持着锁的人不会再发请求，`leased()` 也不再看这个 inode。
 - 干净卸载（`Destroy`）会把锁租约还回去（`give_back_all`），别的挂载不用等满一个 TTL。
+  Destroy 发给每个分片，**每个分片只还自己拥有的 inode 的锁**（`FsState::owns`）：表是共享的，
+  整张清掉会把别的分片正在处理的 inode 的表项一起删掉，那边的 `regain` 落地后同样没处记。
+  代价：已经停掉（panic）的分片的锁没人还，等 TTL。
 
 测试：`crates/manager/tests/fuse_flock.rs`（两个真实挂载：跨挂载排他与共享、同挂载第二个 fd、
 锁名字不是写围栏、关 fd 还锁、阻塞请求在对方释放后返回、没人放手时 30 s 后答 EAGAIN、
 挂载被 kill 后按租约 TTL 放锁）和 `crates/manager/tests/fs_file_locks.rs`（不需要 libfuse：
-降级被拒要告诉调用方、丢了的租约会重新申请、卸载把锁还回去）。消融七项各自红：
+降级被拒要告诉调用方、丢了的租约会重新申请、卸载把锁还回去、一个分片只还自己的锁）。消融七项各自红：
 INIT 不带标志、本地表不判、不要租约、`release` 不投解锁 `SetLk`、降级被拒仍答成功、
-`regain` 不重新申请、卸载不释放。
+`regain` 不重新申请、卸载不释放。`crates/manager/tests/fuse_flock_regain.rs`（直接驱动分片：
+`REGAIN_TEST_HOLD` 把重新申请停在申请之前，这时发的 unlock 必须等它，之后别的挂载拿得到排他锁）。
 
 ### 写租约推迟到第一个字节（`write::ensure_write_lease`）
 

@@ -128,5 +128,9 @@ required-features = ["fuse-tests"]
 name = "fuse_flock"
 required-features = ["fuse-tests"]
 
+[[test]]
+name = "fuse_flock_regain"
+required-features = ["fuse-tests"]
+
 [lints]
 workspace = true
