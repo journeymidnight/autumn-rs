@@ -2596,7 +2596,9 @@ for one tick is out of `physical_used` and out of `raw_free` alike, while the
 logical scan still counts its extents, so pricing from it would read cheap and
 offer more than fits (measured on 3 ENs with one killed: 3.0x read as 2.0x,
 390.7 GB offered where 260.5 GB fit). Such a snapshot is charged the last whole
-price against its own free space, so a node going away shrinks `avail`. The
+price against its own free space, so a node going away shrinks `avail`; so is a
+snapshot with no logical size in it yet (a new manager leader before its first
+scan), both halves, so `used` there is the footprint at that price. The
 price is not assumed:
 a cluster bootstrapped `--replication 1+0` reports all of its free space, one at
 `5+0` a fifth of it. Two consequences worth knowing before reading the number:

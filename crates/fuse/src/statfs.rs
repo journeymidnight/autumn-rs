@@ -124,7 +124,8 @@ enum Answer {
     /// A whole snapshot that priced its own bytes: remember both.
     Priced(Price, StatfsData),
     /// A triple that must not become the remembered one (a fresh cluster, or a
-    /// partial snapshot charged the last whole price).
+    /// snapshot charged the last whole price: a partial one, or one with no
+    /// logical size yet).
     Plain(StatfsData),
     /// Nothing to say — the caller answers with what it was told last.
     Unpriceable,
@@ -146,10 +147,17 @@ fn decide(df: &ClusterDfResp, last: Option<Price>) -> Answer {
             return Answer::Priced(price, triple(used, price.fits_in(df.raw_free)));
         }
         if logical == 0 {
-            // A fresh cluster: nothing stored, so there is no ratio to take and
-            // nothing to de-amplify — what it holds, in physical bytes, which
-            // is its own bytes and never a neighbour's.
-            return Answer::Plain(triple(df.physical_used, df.raw_free));
+            // No logical size in this snapshot, so no ratio to take from it.
+            return Answer::Plain(match last {
+                // The manager has not scanned yet (a new leader): the stored
+                // bytes still cost what they did, so both halves are charged
+                // the last price. `used` is then the footprint de-amplified,
+                // dead bytes included.
+                Some(price) => triple(price.fits_in(df.physical_used), price.fits_in(df.raw_free)),
+                // A fresh cluster: what it holds, in physical bytes, which is
+                // its own bytes and never a neighbour's.
+                None => triple(df.physical_used, df.raw_free),
+            });
         }
     }
     // Partial, or whole but not yet able to price its own bytes (a multi-shard
@@ -287,6 +295,20 @@ mod tests {
     fn a_fresh_cluster_reports_what_it_holds() {
         let s = priced(&whole(0, 0, 0), None);
         assert_eq!(bytes(&s), (0, 12 * TIB), "nothing stored, all of it free");
+    }
+
+    /// A whole snapshot whose logical size is not out yet (a new manager
+    /// leader before its first scan) is charged the last price, both halves.
+    /// Unpriced, a three-replica cluster offered three times what fits.
+    #[test]
+    fn a_snapshot_without_a_logical_size_is_charged_the_last_price() {
+        let Answer::Priced(price, _) = decide(&whole(18 * TIB, 6 * TIB, 0), None) else {
+            panic!("a whole snapshot prices its bytes");
+        };
+        let unscanned = whole(18 * TIB, 0, 0);
+        assert_eq!(bytes(&priced(&unscanned, Some(price))), (6 * TIB, 4 * TIB));
+        // It must not become the remembered answer either.
+        assert!(matches!(decide(&unscanned, Some(price)), Answer::Plain(_)));
     }
 
     /// A GC-truncated extent file is shorter than the `sealed_length` the
