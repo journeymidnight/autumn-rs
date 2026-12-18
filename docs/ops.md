@@ -1550,8 +1550,10 @@ directory is not a durability point.** The close answers before the file's
 batch is written (the batch starts ~2 ms after the directory's first change,
 or at 64 files / 64 MiB); a daemon or host crash in between loses the file,
 and a batch refused later is reported as EIO on fds still open, on a stat or
-reopen of those files and on the directory's next `fsync`, never to a program
-that already closed the file. `sync` / `syncfs` do not reach the daemon. A
+reopen of those files and on the directory's next `fsync` — the fsync that
+discovers the loss included, so a success from `fsync(dirfd)` means the
+changes it covered were written — never to a program that already closed the
+file. `sync` / `syncfs` do not reach the daemon. A
 program that needs the file durable fsyncs it (or the directory) and checks
 the result; `--dir-delegation false` (k8s: `AUTUMN_FUSE_DIR_DELEGATION=false`)
 makes every close durable again (with `--write-behind` off, its default), at

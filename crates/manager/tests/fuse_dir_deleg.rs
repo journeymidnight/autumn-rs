@@ -1310,6 +1310,45 @@ fn a_slow_heartbeat_elsewhere_does_not_hold_a_delegation_up() {
     });
 }
 
+/// The fsync that FINDS the delegation lost is the one that reports it.
+/// A FSYNCDIR arriving while the delegation still looks held passes the
+/// entry's check of the writeback error, and the probe behind it is what
+/// finds the delegation gone and discards the changes -- so answering that
+/// one `Ok` says those changes are durable at the moment they were thrown
+/// away. Linux reports a writeback error to the call that discovers it.
+#[test]
+fn the_fsync_that_finds_the_delegation_lost_reports_it() {
+    use autumn_fs::lease_tasks::HEARTBEAT_TEST_FAIL;
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(287).await;
+        autumn_fs::params().lease_heartbeat_secs.set(1);
+        // Never written while the test runs: what the loss discards.
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        create(&m, d, "f").await;
+        // Its heartbeats fail, so the slot is not dropped and the mount
+        // stops being shown the delegation; then the partition forgets it.
+        HEARTBEAT_TEST_FAIL.store(d, Relaxed);
+        compio::time::sleep(Duration::from_secs(7)).await;
+        ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
+        HEARTBEAT_TEST_FAIL.store(0, Relaxed);
+        // The premise: the fsync below is what gives the delegation up. The
+        // idle give-back would also lose the changes, and then the entry
+        // check reports them and this passes without the fix.
+        assert!(m.shards.delegations().held(d), "it was given back first; nothing left for the fsync to find");
+        let sent = Instant::now();
+        let first = send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await;
+        // Probes answer again, and this one answers NOT HELD at once, so the
+        // give-up took that arm and not the one that waits out `until`.
+        assert!(sent.elapsed() < Duration::from_secs(3), "the fsync waited {:?}, so it gave up on the deadline instead", sent.elapsed());
+        assert!(!m.shards.delegations().held(d), "the delegation was kept, so nothing was lost here");
+        assert!(first.is_err(), "the fsync that lost the directory's changes answered Ok");
+        // Once, as Linux's errseq is: the next one is clean.
+        send(&m, |reply| FsRequest::FsyncDir { ino: d, reply }).await.expect("reported twice");
+    });
+}
+
 // ── Batches written in the background ──
 
 /// Waits up to `secs` for `name` to be stored under `d`.

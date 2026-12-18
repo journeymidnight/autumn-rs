@@ -59,9 +59,15 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
         _ => req,
     };
     // On the directory's own shard, so a wait holds up that shard alone.
-    if let Some(dir) = peers.deleg.governing_held(&req) {
-        until_shown_held(state, &peers.deleg, dir).await;
-    }
+    let req = match peers.deleg.governing_held(&req) {
+        Some(dir) => {
+            until_shown_held(state, &peers.deleg, dir).await;
+            // The check above ran before the loss existed: that wait is
+            // what gives the delegation up and discards the changes.
+            answer_lost(&peers.deleg, req)?
+        }
+        None => req,
+    };
     let req = Box::pin(local_here(state, req, peers)).await?;
     // Served on another shard now (a directory delegated or written since
     // this request was routed here).
