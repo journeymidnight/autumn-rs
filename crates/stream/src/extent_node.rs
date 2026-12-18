@@ -2241,12 +2241,9 @@ fn is_short_read(e: &anyhow::Error) -> bool {
         .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
 }
 
+#[cfg(test)]
 async fn file_pread(file: Rc<CompioFile>, offset: u64, len: usize) -> Result<Vec<u8>> {
-    let f: &CompioFile = &file;
-    let buf = vec![0u8; len];
-    let BufResult(result, buf) = f.read_exact_at(buf, offset).await;
-    result.map_err(|e| anyhow::anyhow!(e))?;
-    Ok(buf)
+    file_pread_onto(&file, offset, Vec::with_capacity(len), len).await
 }
 
 thread_local! {
@@ -2310,24 +2307,22 @@ fn ec_encode_stripe_bytes() -> usize {
     en_params().ec_stripe_bytes.get()
 }
 
-/// Chunked pread for full-extent reads (recovery / EC convert / etc.).
-/// Single-shot reads <= FILE_IO_CHUNK_BYTES bypass the loop.
-async fn file_pread_chunked(file: Rc<CompioFile>, offset: u64, len: usize) -> Result<Vec<u8>> {
-    if len <= FILE_IO_CHUNK_BYTES {
-        return file_pread(file, offset, len).await;
-    }
-    let mut buf = Vec::with_capacity(len);
+/// Read `len` bytes at `offset` onto the end of `buf`, whose capacity must
+/// already hold them (no zeroing, no second buffer), at most
+/// `FILE_IO_CHUNK_BYTES` per pread.
+async fn file_pread_onto(file: &CompioFile, offset: u64, mut buf: Vec<u8>, len: usize) -> Result<Vec<u8>> {
+    use compio::buf::{IntoInner, IoBuf};
+    let end = buf.len() + len;
+    assert!(end <= buf.capacity(), "pread of {len} bytes past the buffer's capacity");
+    let f: &CompioFile = file;
     let mut cur = offset;
-    let stop = offset + len as u64;
-    while cur < stop {
-        let want = ((stop - cur) as usize).min(FILE_IO_CHUNK_BYTES);
-        let part = file_pread(file.clone(), cur, want).await?;
-        let got = part.len() as u64;
-        buf.extend_from_slice(&part);
-        if got == 0 {
-            break;
-        }
-        cur += got;
+    while buf.len() < end {
+        let at = buf.len();
+        let want = (end - at).min(FILE_IO_CHUNK_BYTES);
+        let BufResult(result, slice) = f.read_exact_at(buf.slice(at..at + want), cur).await;
+        buf = slice.into_inner();
+        result.map_err(|e| anyhow::anyhow!(e))?;
+        cur += want as u64;
     }
     Ok(buf)
 }
@@ -10561,21 +10556,11 @@ impl ExtentNode {
                         let avail = (sealed_length as usize)
                             .saturating_sub(start)
                             .min(stripe_len);
-                        let mut buf = vec![0u8; stripe_len];
-                        let mut got = 0usize;
-                        if avail > 0 {
-                            let read = file_pread_chunked(ecf.clone(), start as u64, avail)
-                                .await
-                                .map_err(|e| {
-                                (
-                                    StatusCode::Internal,
-                                    format!("read extent {extent_id} @ {start}: {e}"),
-                                )
-                            })?;
-                            let n = read.len().min(stripe_len);
-                            buf[..n].copy_from_slice(&read[..n]);
-                            got = n.min(avail);
-                        }
+                        let mut buf = file_pread_onto(&ecf, start as u64, Vec::with_capacity(stripe_len), avail)
+                            .await
+                            .map_err(|e| (StatusCode::Internal, format!("read extent {extent_id} @ {start}: {e}")))?;
+                        let got = buf.len();
+                        buf.resize(stripe_len, 0);
                         // One entry per buffer. Only bytes actually read are
                         // checked; a short read leaves its block incomplete,
                         // not "rotted".

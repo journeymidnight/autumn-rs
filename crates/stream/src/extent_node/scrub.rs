@@ -249,7 +249,8 @@ impl ExtentNode {
             if !wait.is_zero() {
                 compio::time::sleep(wait).await;
             }
-            let read = file_pread(Rc::clone(&file), start, (end - start) as usize).await;
+            let len = (end - start) as usize;
+            let read = file_pread_onto(&file, start, Vec::with_capacity(len), len).await;
             if self.replaced_since(extent_id, &entry, generation) {
                 return skipped("its content was replaced while it was being scrubbed");
             }
