@@ -1619,7 +1619,13 @@ fn a_sync_meeting_a_batch_in_flight_has_the_next_batch_take_the_open_file() {
             assert!(released.elapsed() < Duration::from_secs(2), "the open file waited for the next sync");
             compio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(named(&mut probe, d, "a").await, None);
+        // A batch writes its names before it removes any, so the unlink's
+        // name outlives the file's by that much; what it must not wait for
+        // is the next sync.
+        while named(&mut probe, d, "a").await.is_some() {
+            assert!(mounted.elapsed() < every * 2, "the unlink queued behind the flight is still there at {:?}: it waited for the next sync, or its batch failed", mounted.elapsed());
+            compio::time::sleep(Duration::from_millis(10)).await;
+        }
         close(&m, log).await;
     });
 }
