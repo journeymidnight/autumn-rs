@@ -211,14 +211,50 @@ once: ~0.45× of a 1 MiB append per replica, ≤0.06× at 8 MiB.</p>
   <code>PartitionRequest.bulk_value</code>, <code>WriteOp::Put</code>, the WAL record's
   segments and the append's <code>PreparedPayload</code> body — so the PS→EN send hands
   UCX the same registration the client's value arrived in.</li>
-  <li>The memtable copy is the one place the write path copies on purpose: an entry owns
-  its bytes so that the memtable never pins a connection's receive buffer, and a read hit
-  then clones a refcount rather than the value.</li>
+  <li>The memtable copy is the one place the write path copies on purpose; §3.1 is what
+  decides it.</li>
   <li>An unregistered body is cut into pieces of at most 4 MiB and staged a few at a time
   (window 4), so a 1 GiB SST to three replicas holds 3 × 4 × 4 MiB of staging rather than
   3 GiB. Registered pieces skip both the cut and the window.
   <span class="src">rpc/src/frame.rs <code>encode_am_frame</code>; transport/src/lib.rs <code>post_frame_values</code></span></li>
 </ul>
+
+<h3>3.1 Three size tiers at the PS, and the one thing that separates them</h3>
+
+<p>A received value is in one of three states by the time the PS is done with it, and the
+cut points are <code>VALUE_THROTTLE</code> (4096 bytes, exactly: 4096 is inline, 4097 is a
+pointer) and <code>BULK_MIN_BYTES</code>:</p>
+
+<table>
+<tr><th>Value size</th><th>Where it lands</th><th>Application copies</th>
+    <th>What is pinned, until when</th></tr>
+<tr><td>≤ 4 KiB</td><td>the decoder's read window, as a slice</td>
+    <td class="n"><span class="cost">1</span><br><span class="src">into the memtable</span></td>
+    <td>the window — until the append lands <em>and</em> Phase 3 has run</td></tr>
+<tr><td>4 KiB – 64 KiB</td><td>the decoder's read window, as a slice</td>
+    <td class="n"><span class="zero">0</span></td>
+    <td>the window — until the append lands</td></tr>
+<tr><td>&gt; 64 KiB</td><td>a pool buffer, received into directly</td>
+    <td class="n"><span class="zero">0</span><br><span class="src">beyond the prefix, §1</span></td>
+    <td>the pool buffer — until the append lands and the last clone drops</td></tr>
+</table>
+
+<p>One variable separates them: <span class="k">whether anything that outlives the request
+holds a reference to the bytes.</span> Over 4 KiB the memtable holds a
+<code>ValuePointer</code> and nothing long-lived touches the value at all, so the slice is
+released the moment the append completes — the middle tier is the only one that is both
+copy-free and leaves nothing pinned. At or under 4 KiB the entry holds the value itself,
+and an entry can live for hours.</p>
+
+<p><span class="k">The copy is not there to free the window sooner.</span> It happens in
+Phase 3 (<code>finish_write_batch</code>), which runs <em>after</em> the append has landed,
+so the window was pinned for that whole time regardless. Without the copy the window would
+not be released later — it would be held for as long as the entry lives, so one memtable
+entry would pin a live connection's receive buffer indefinitely. What bounds the pinning
+meanwhile is the per-connection in-flight cap: a connection holds at most that many
+requests, so at most that many windows and pool buffers.
+<span class="src">partition-server/src/background.rs <code>finish_write_batch</code>;
+partition-server/src/lib.rs <code>VALUE_THROTTLE</code></span></p>
 
 <h2>4. The read path, hop by hop</h2>
 
@@ -423,8 +459,8 @@ so the block needs memory of its own:</p>
   <li><span class="k">Small UCX active messages are staged too.</span> On rc_mlx5 a value
   from 515 B up is sent zero-copy, i.e. registered, so the PS's small
   <code>MSG_GET_AM</code> replies each pay a pool buffer and a copy.</li>
-  <li><span class="k">The memtable owns its values</span> (§3), and a flush copies each
-  value out again when it builds its iterator items.</li>
+  <li><span class="k">The memtable owns its inline values</span> (§3.1), and a flush
+  copies each value out again when it builds its iterator items.</li>
   <li><span class="k">A client reading into unregistered memory over UCX</span> pays the
   landing copy (§4.2). Registering the memory once removes it.</li>
   <li><span class="k">A block the SST cache keeps</span> is copied once as the frame is
