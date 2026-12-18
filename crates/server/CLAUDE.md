@@ -343,7 +343,9 @@ without it: the form post deleted the object).
   recovery would ever look at it.
 - **A GET pins what it streams** (`objects::open_for_get`; an inline object
   is not streamed and is not pinned, see the lock bullet below). It takes a STABLE
-  lease before reading the metadata, so the headers and every byte are one
+  lease whose grant CARRIES the inode (`lease::acquire_with_value`: the
+  partition reads the key after installing the grant, which is the order a
+  read after the pin has), so the headers and every byte are one
   version, and no other client can write it in place or reclaim its data
   until the body is done or the client goes away. A delete or overwrite still
   succeeds at once — only the data waits (verified: a 40 MiB GET survives a
@@ -360,6 +362,44 @@ without it: the form post deleted the object).
   retry; a mount writing an inline object does not, and the GET returns what
   the inode holds. A pin the heartbeat finds gone ends the body with an error rather than
   risk a changed file.
+- **The grant is where a fresh pin's inode comes from** (`Taken::Granted`). A
+  GET that TAKES a pin reads the inode once, for its inline check, and the
+  grant answers the rest (neither a CopyObject source nor a GET that takes a
+  revoked idle slot over makes that check, so those read it not at all); one that SHARES this
+  worker's slot took no grant and reads it under the pin, also once (it
+  skipped the inline check). So the two cost the same, and a GET that takes a
+  pin costs one metadata round trip fewer than it did. The partition finding
+  no inode gives back everything this client holds on the name
+  (`LEASE_NOT_FOUND`), so nothing is pinned and nothing is unpinned, and the
+  walk is redone — the same 404 as before, by a different route. Its read
+  after the grant can fail with the GRANT STANDING (`LEASE_UNAVAILABLE`), and
+  any other error leaves it unknown whether one stands, so EVERY error gives
+  the name back rather than leave it to its TTL. Through a revoked slot and
+  the ordinary `release_if_idle`, not a send of its own: a release names the
+  client and the NAME, so one sent outside the state lock could land after the
+  next GET's fresh grant and drop it, and that GET's body would then be cut
+  short by its own pin check. The release waits for the lock in a task, so the
+  failed request returns at once, though the worker still spends that
+  release's budget under the lock -- what serializing it costs. The heartbeat
+  is not what gives such a slot back: it skips revoked slots. Counted on the
+  partition's served reads (`autumn_ps_get_duration_seconds_count`): a 64 KiB
+  object's GET is 4 reads (its name, its inode, two of its body) whether it
+  takes a pin or shares one, and taking one was 5. The test takes the fresh
+  pin on a NAME NEVER READ BEFORE and the shared one on the object just read,
+  with the linger set to ten minutes: a pair made by waiting a linger out, or
+  read across a 2 s linger that lapses under a loaded suite, is two fresh pins
+  instead (4 == 4 with the change, 5 == 5 without), and the equality then
+  holds on either build
+  (`s3_gateway_http::a_get_that_takes_a_pin_reads_the_inode_with_its_grant`,
+  red as 5 against 4 with the grant's value dropped). Measured release on the
+  3-EN cluster (warp, 8 workers, 20 s, alternating binaries): with
+  `--pin-linger-ms 0`, so every GET takes a fresh pin, 64 KiB c32 goes
+  35.7-37.2K -> 39.9-43.5K obj/s: the two ranges are DISJOINT, +14% between
+  their middles and +7% between the closest pair. 1 MiB and 16 MiB show no
+  signal (10.5-10.8 vs 10.4-11.4K; 434-499 either way). At the DEFAULT linger,
+  where warp's repeated GETs of 2000 objects share pins, 64 KiB is equal
+  (42.3K vs 43.1K) — the gain is only where a pin is TAKEN, which is what
+  attributes it to the grant rather than to anything else in the build.
 - **The pin is PROVED at the partition before the body's last chunk**
   (`Pin::held_throughout`, one `heartbeat_one` per pinned GET). The slot in
   `held_leases` is not proof: `pin_locked` SHARES one without asking the
@@ -412,10 +452,13 @@ without it: the form post deleted the object).
   partition holding its inode, whatever its size. Measured on the path that
   pays it most — 200 sequential 64 KiB ranged GETs of one pinned object, one
   worker, loopback, DEBUG build, alternating builds: 1.49-1.50 ms each
-  without the confirm, 1.75-1.86 with, so about +0.28 ms or +19%. A release
-  build on the cluster is not measured and that figure is not comparable to
-  the perf baselines; what it bounds is the shape of the cost, one metadata
-  round trip against three.
+  without the confirm, 1.75-1.86 with, so about +0.28 ms or +19%. A DEBUG
+  build overstates that by an order of magnitude: release, on the 3-EN
+  cluster through warp (8 workers, alternating binaries, 2 rounds each),
+  64 KiB GETs cost 3534 -> 3191 obj/s at 1 concurrent (+30 us an object,
+  -9.7%) and 44.2K -> 38.6K at 32 (-12.7%); 1 MiB -3.1%; 16 MiB within a
+  spread that says nothing. What the confirm costs is therefore one
+  metadata round trip where a GET already makes three.
   Residual: the partition answers whether this client holds the NAME, not the
   mode, so a worker that holds a writer slot of its own on the inode (its own
   overwrite's REPLACE, restored by a reopen that forgot the reader) reads as
@@ -589,9 +632,11 @@ autumn-s3 --manager <host:port> [--listen 0.0.0.0] [--port 9000] [--workers N]
   client. An object whose whole content is inline in its inode (1 to 4096
   bytes; an empty object has no inline data and is pinned) is answered from
   that one get, with no pin: one get is one version and there is no data to
-  reclaim under it. Only a larger object takes the lock, to pin, and pays one
-  more inode get for the inline check, skipped when this worker already pins
-  it (a streamer's ranged GETs of one file). With every lookup and the pin under the lock a worker served one GET at
+  reclaim under it. Only a larger object takes the lock, to pin, and reads the
+  inode once more for the inline check — skipped when this worker already
+  pins it (a streamer's ranged GETs of one file), where the read under the
+  pin pays instead (the grant bullet above). With every lookup and the pin
+  under the lock a worker served one GET at
   a time: 4 KiB GETs (warp, 8 workers, RF 2) were 14.5K / 15.9K / 15.8K obj/s
   at 8 / 32 / 64 concurrent, now 22.8K / 28.7K / 28.6K. The limit is now the
   partition holding the `fs/` metadata (90% of a core while all of it sat in

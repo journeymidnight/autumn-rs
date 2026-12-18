@@ -6,6 +6,8 @@
 //!   keep-alive connection do not each wait for the client's delayed ACK;
 //! - a GET of an inline object reads it whole and takes no lease, while a
 //!   larger object is pinned for its body;
+//! - a GET that TAKES a pin gets the inode with the grant, so it reads no more
+//!   keys than one that shares this worker's pin;
 //! - a GET whose pin the partition no longer holds does not serve the zeros a
 //!   reclaimed extent reads back as;
 //! - a tree of another fs schema is refused at start.
@@ -544,6 +546,76 @@ fn a_swap_that_did_not_land_gives_the_replace_back() {
         // lease again rather than waiting out the linger.
         assert_eq!(keep_alive(&mut c, "GET /b/k HTTP/1.1\r\nHost: x\r\n\r\n", b""), (200, body.clone()));
     });
+}
+
+/// One `autumn_ps_*` series off the partition server's own `/metrics`.
+fn ps_metric(addr: SocketAddr, name: &str) -> u64 {
+    let (code, text) = http(addr, "GET", "/metrics");
+    assert_eq!(code, 200, "metrics on {addr}");
+    let line = text.lines().find(|l| l.split_whitespace().next() == Some(name)).unwrap_or_else(|| panic!("{name} missing"));
+    line.split_whitespace().nth(1).unwrap().parse::<f64>().unwrap() as u64
+}
+
+/// A pin's grant carries the inode the partition read AFTER installing it
+/// (`acquire_with_value`), which is the one thing the read after the pin was
+/// for, so a GET that TAKES a pin reads the inode once: for its inline check.
+/// A GET that SHARES this worker's slot skips that check and reads the inode
+/// under the pin instead — also once.
+///
+/// So the two cost the SAME, and that equality is the assertion: with the
+/// grant carrying no value the taking GET reads the inode twice and the
+/// sharing one still once. Counted on the partition server's own reads
+/// (`autumn_ps_get_duration_seconds_count`, one per served read request).
+/// Two objects of one size in one warm bucket, so the walk and the body
+/// cancel and only the inode is left — a relative count, because what the
+/// body costs is not what this is about.
+///
+/// The first GET of an object can only take a fresh pin, and a second GET of
+/// the object just read shares one for as long as the linger holds its slot —
+/// so the linger is set to TEN MINUTES, not to the 2 s default. Both halves
+/// matter: waiting a pin out instead of using a fresh name would make a
+/// slipped linger read as two fresh pins (4 == 4 with the change, 5 == 5
+/// without), and a 2 s linger under a loaded full suite could lapse between
+/// the two GETs and read the same way. Either slip leaves the equality true
+/// on both builds, so the test would pass green with the grant's value
+/// dropped.
+#[test]
+fn a_get_that_takes_a_pin_reads_the_inode_with_its_grant() {
+    let mport = pick_addr().port().to_string();
+    let ps_flags = ["--metrics-port", &mport];
+    let (mgr_addr, _dirs, _ps) = fs_cluster_with_ps(282, &ps_flags);
+    let metrics: SocketAddr = format!("127.0.0.1:{mport}").parse().unwrap();
+    let addr = pick_addr();
+    // No sweep reads a key behind the test, and no linger can lapse between
+    // the two GETs that are counted (see the comment above).
+    let flags = ["--sweep-interval-secs", "0", "--pin-linger-ms", "600000"];
+    let _gw = spawn_gateway_with(mgr_addr, addr, std::process::Stdio::null(), std::process::Stdio::null(), &flags);
+    wait_listening(addr);
+
+    let n = 64 << 10;
+    let body: Vec<u8> = (0..n).map(|i| (i * 7) as u8).collect();
+    let mut c = TcpStream::connect(addr).unwrap();
+    for name in ["one", "two"] {
+        let put = format!("PUT /b/{name} HTTP/1.1\r\nHost: x\r\nContent-Length: {n}\r\n\r\n");
+        assert_eq!(keep_alive(&mut c, &put, &body).0, 200, "PUT {name}");
+    }
+
+    // The first GET caches the bucket directory, so what is counted below is
+    // a warm walk; it also leaves `one` pinned for the linger.
+    let (one, two) = ("GET /b/one HTTP/1.1\r\nHost: x\r\n\r\n", "GET /b/two HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert_eq!(keep_alive(&mut c, one, b"").0, 200, "the warming GET");
+
+    let before = ps_metric(metrics, "autumn_ps_get_duration_seconds_count");
+    assert_eq!(keep_alive(&mut c, one, b""), (200, body.clone()), "the GET that shares the pin");
+    let shared_at = ps_metric(metrics, "autumn_ps_get_duration_seconds_count");
+    assert_eq!(keep_alive(&mut c, two, b""), (200, body), "the GET that takes one");
+    let fresh_at = ps_metric(metrics, "autumn_ps_get_duration_seconds_count");
+
+    let (shared, fresh) = (shared_at - before, fresh_at - shared_at);
+    assert_eq!(fresh, shared, "taking a pin read {fresh} keys, sharing one {shared}");
+    // The absolute count as well, so a read added to BOTH legs cannot pass
+    // the equality: the name, the inode, and two of a 64 KiB body.
+    assert_eq!(fresh, 4, "a 64 KiB GET is its name, its inode and two body reads, not {fresh}");
 }
 
 /// The proof reached with earlier chunks ALREADY ON THE WIRE, which is what

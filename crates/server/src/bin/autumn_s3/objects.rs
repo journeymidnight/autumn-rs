@@ -305,9 +305,21 @@ impl Drop for Pin {
     }
 }
 
+/// What [`pin_locked`] did with the lease, and so whether its caller still
+/// has to read the inode.
+enum Taken {
+    /// This worker's slot was already there; the inode is not read with it.
+    Shared,
+    /// A fresh grant, carrying the inode as the partition read it AFTER
+    /// installing the lease (`with_value`).
+    Granted(Option<Vec<u8>>),
+    /// The partition has no such inode (nothing is held).
+    Gone,
+}
+
 /// Take (or share) this worker's STABLE lease on `ino`. Under the state lock,
 /// so acquire and release never interleave for one inode.
-async fn pin_locked(st: &mut FsState, ino: u64) -> Result<(), OpenError> {
+async fn pin_locked(fs: &Fs, st: &mut FsState, ino: u64) -> Result<Taken, OpenError> {
     // A revoked slot protects nothing and there is one slot per inode, so a
     // GET can only wait for the bodies still under it; with none left, take
     // the slot over rather than answer 503 until the linger fires (the task it
@@ -333,20 +345,55 @@ async fn pin_locked(st: &mut FsState, ino: u64) -> Result<(), OpenError> {
         None => false,
     };
     if shared {
-        return Ok(());
+        return Ok(Taken::Shared);
     }
     let (client, id) = (st.client.clone(), st.client_id.clone());
-    match lease::acquire(&client, &id, ino, LEASE_MODE_STABLE).await.map_err(|e| anyhow!("pin {ino}: {e}"))? {
+    let asked = lease::acquire_with_value(&client, &id, ino, LEASE_MODE_STABLE).await;
+    let asked = match asked {
+        Ok(a) => a,
+        Err(e) => {
+            // The read after the grant can fail with the GRANT STANDING
+            // (`LEASE_UNAVAILABLE`), and any other error leaves it unknown
+            // whether one stands, so the name is given back rather than left
+            // to its TTL (one this client holds nothing on gives back
+            // nothing). Through a slot and the ordinary release, not a send
+            // of its own: a release names the client and the NAME, so one
+            // sent outside this lock could land after the next GET's fresh
+            // grant and drop it. Revoked with no reader, the slot is served
+            // to nobody, and the next GET takes it over (`idle_revoked`)
+            // under a grant of its own. The heartbeat neither renews nor
+            // drops it (it skips revoked slots), so this task is the only
+            // thing that gives it back. The task waits for the lock, so the
+            // failed request returns at once -- the worker does spend the
+            // release's budget under the lock, which is what serializing it
+            // costs.
+            st.held_leases.borrow_mut().insert(
+                ino,
+                FuseLease { writer_refs: 0, reader_refs: 0, mode: LEASE_MODE_STABLE, lease_epoch: 0, revoked: true },
+            );
+            let fs = fs.clone();
+            compio::runtime::spawn(async move {
+                let mut st = fs.lock().await;
+                release_if_idle(&mut st, ino).await;
+            })
+            .detach();
+            return Err(anyhow!("pin {ino}: {e}").into());
+        }
+    };
+    match asked {
         AcquireResult::Granted(info) => {
             st.held_leases.borrow_mut().insert(
                 ino,
                 FuseLease { writer_refs: 0, reader_refs: 1, mode: LEASE_MODE_STABLE, lease_epoch: info.version, revoked: false },
             );
-            Ok(())
+            Ok(Taken::Granted(info.value))
         }
         AcquireResult::Conflict { message } => Err(OpenError::Busy(message)),
         AcquireResult::RevokePending { eta } => Err(OpenError::Busy(format!("a revoke is pending for {eta:?}"))),
-        AcquireResult::NotFound => Err(OpenError::Busy("no inode".to_string())),
+        // `with_value`: the partition found no inode and gave back everything
+        // this client held on the name, so there is nothing to unpin. The
+        // name may still lead somewhere — look again.
+        AcquireResult::NotFound => Ok(Taken::Gone),
     }
 }
 
@@ -480,8 +527,15 @@ enum Pinned {
 /// Pin `ino` and read its metadata under the pin.
 async fn pin(fs: &Fs, ino: u64) -> Result<Pinned, OpenError> {
     let mut st = fs.lock().await;
-    pin_locked(&mut st, ino).await?;
-    match inode_meta(&mut st, ino).await {
+    // The grant read the inode after installing the lease, which is the one
+    // thing the read below is for: the headers and the body are then one
+    // version. A shared slot took no grant, so it still costs a read.
+    let meta = match pin_locked(fs, &mut st, ino).await? {
+        Taken::Gone => return Ok(Pinned::Gone),
+        Taken::Granted(Some(v)) => schema::decode_inode_meta(&v).map(Some).map_err(|e| anyhow!("inode {ino}: {e}")),
+        Taken::Granted(None) | Taken::Shared => inode_meta(&mut st, ino).await,
+    };
+    match meta {
         Ok(Some(m)) if !is_dir(&m) => {
             let held = st.held_leases.clone();
             Ok(Pinned::Object(Opened { stat: stat_of(ino, &m), pin: Pin { fs: fs.clone(), ino, held } }))
