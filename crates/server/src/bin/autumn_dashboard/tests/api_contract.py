@@ -225,6 +225,16 @@ def run():
                 http(route, body, expected=400)
             config = {'name':name,'switches':switches,'interval':2,'cooldown':0,'max_actions':1}
             assert http('/api/policies/upsert', config)['ok']
+            # A description is free text, and it reaches autumn-op's command
+            # line. One spelled like a global flag must be STORED, not eaten:
+            # before `op_argv` put `--` before the command, this set the
+            # global --manager (last wins) and an unauthenticated caller
+            # pointed a cluster-secret-bearing autumn-op wherever it liked.
+            # The real binary, so an autumn-op that does not know the marker
+            # fails here too.
+            armed = '--manager=127.0.0.1:1'
+            assert http('/api/policies/upsert', {**config,'desc':armed})['ok']
+            assert next(p for p in http('/api/policies')['policies'] if p['name']==name)['desc'] == armed
             initial = http('/api/policies')
             assert initial['mode'] == 'off' and not initial['active']
             # Start selects and runs in one HTTP request.

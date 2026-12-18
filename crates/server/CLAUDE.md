@@ -162,7 +162,27 @@ No new dependency, wire format, or data-path work is added by this integration.
   posts a `text/plain` change with a foreign `Origin` and sends a foreign Host
   (red with the layer's check removed: the rebalance ran).
 - Policy write bodies are typed; invalid booleans, integers, switch names and
-  option-like policy names fail before spawning the CLI. HTML event arguments
+  option-like policy names fail before spawning the CLI. A policy's `desc` is
+  free text, so it is not screened: `Config::op_argv` puts `--` between this
+  process's own global flags and the command, which is what keeps autumn-op
+  from reading anything in the command as a global flag. It used to read
+  plenty — autumn-op takes a global anywhere on the line (`crates/params`,
+  `Positional::Anywhere`), so `--desc --manager=<theirs>` made the global
+  `--manager` theirs, last-wins: an unauthenticated caller made a process
+  holding the cluster secret authenticate to an address of their choosing.
+  The secret does not cross the wire (`autumn_rpc::peer_auth` proves it with
+  an HMAC over both nonces), so what they get is a proof over nonces they
+  picked; turning that into an Admin session on the real cluster is the open
+  `PEER_AUTH` channel-binding question, not something measured here.
+  `--cluster-secret-file=` and `--credential-file=` went the same way, and the
+  error echoed through the 502 says whether a path on this host exists and
+  parses — never its contents. The dashboard and the `--autumn-op` binary must
+  therefore be upgraded together: an older one reads `--` as its command and
+  fails every call with usage (loud, and nothing runs). Tests:
+  `a_description_cannot_set_a_global_flag_of_autumn_op` parses the composed
+  argv with autumn-op's OWN global pass (red either way the marker is taken
+  out: without it in `op_argv`, and without `--` in the parser, where it
+  reports the manager as the attacker's). HTML event arguments
   encode both JS strings and HTML delimiters/entities.
 - Each policy row offers Start (`{active:name}` → `auto-policy start`); the
   controller's Stop sends `{enabled:false}` (`deactivate`). Start's

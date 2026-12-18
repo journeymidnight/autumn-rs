@@ -233,7 +233,9 @@ pub enum Positional {
     /// Flags are taken wherever they stand; every other word, flag-like or
     /// not, is returned in order (for a subcommand parser to read). A
     /// command's flag value spelled exactly like a global flag is taken as
-    /// that flag.
+    /// that flag, so a caller composing a line out of data from elsewhere
+    /// puts `--` before it: the marker ends this pass. autumn-op and
+    /// autumn-convert.
     Anywhere,
 }
 
@@ -256,6 +258,13 @@ pub fn parse(
     let mut i = 0;
     while i < argv.len() {
         let arg = argv[i].as_str();
+        // Everything after `--` is the caller's, whatever it looks like. A
+        // caller composing a line out of data from elsewhere needs that:
+        // otherwise a value spelled like a global flag is taken as one.
+        if positional == Positional::Anywhere && arg == "--" {
+            rest.extend_from_slice(&argv[i + 1..]);
+            break;
+        }
         let flag_like = arg.starts_with('-') && arg != "-";
         if !flag_like {
             match positional {
@@ -460,6 +469,21 @@ mod tests {
         let (out, a, count) = run("ls --port 5 -l --count 2 /x --id 3", Positional::Anywhere).unwrap();
         assert_eq!(out, Parsed::Rest(argv("ls -l /x")));
         assert_eq!((a.id.get(), a.port.get(), count), (3, 5, 2));
+    }
+
+    /// `--` ends the global pass: what follows is the caller's, whatever it
+    /// looks like. A caller that composes a command line out of data from
+    /// somewhere else (the dashboard's HTTP body) needs this -- without it a
+    /// value spelled like a global flag is taken as that flag, so the data
+    /// decides where the command connects and which files it reads.
+    #[test]
+    fn a_marker_ends_the_global_flags() {
+        let (out, a, _) = run("--id 3 ls --port 5 -- --port=6 --host evil -x", Positional::Anywhere).unwrap();
+        assert_eq!(out, Parsed::Rest(argv("ls --port=6 --host evil -x")));
+        assert_eq!((a.port.get(), a.host.get().as_str()), (5, "0.0.0.0"));
+        // The marker itself is consumed, and only in this mode.
+        assert_eq!(run("--id 3 ls --", Positional::Anywhere).unwrap().0, Parsed::Rest(argv("ls")));
+        assert_eq!(run("--id 3 --", Positional::Refuse).err().as_deref(), Some("unknown argument \"--\""));
     }
 
     #[test]

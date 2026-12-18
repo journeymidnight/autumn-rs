@@ -80,29 +80,42 @@ fn scrape_timeout() -> Duration {
 }
 
 impl Config {
-    /// Run `autumn-op --manager .. --transport .. --cluster-secret-file .. --json <args>`
+    /// The argv of `run_op`: this dashboard's own global flags, then `--`,
+    /// then the command. **The marker is load-bearing.** autumn-op takes a
+    /// global flag anywhere on the line, so without it a command argument
+    /// spelled like one is taken as that flag (`crates/params`,
+    /// `Positional::Anywhere`) -- and a policy's `desc` is free text from an
+    /// unauthenticated HTTP body. `--desc --manager=<theirs>` made the global
+    /// `--manager` theirs (last wins), so a process holding the cluster
+    /// secret authenticated to an address they chose. The secret itself never
+    /// crosses the wire (`autumn_rpc::peer_auth`: an HMAC over both nonces);
+    /// what they get is a proof over nonces they picked, and whether that
+    /// relays into an Admin session on the real cluster is the open
+    /// `PEER_AUTH` channel-binding question, not something measured here.
+    fn op_argv(&self, args: &[String]) -> Vec<String> {
+        let mut argv = vec![
+            "--manager".into(),
+            self.manager.clone(),
+            "--transport".into(),
+            self.transport.clone(),
+            "--cluster-secret-file".into(),
+            self.cluster_secret_file.clone(),
+            "--json".into(),
+            "--".into(),
+        ];
+        argv.extend_from_slice(args);
+        argv
+    }
+
+    /// Run `autumn-op --manager .. --transport .. --cluster-secret-file .. --json -- <args>`
     /// off the async runtime; returns (combined output, success).
     async fn run_op(&self, args: Vec<String>) -> (String, bool) {
-        let (manager, transport, bin, secret_file) = (
-            self.manager.clone(),
-            self.transport.clone(),
-            self.autumn_op.clone(),
-            self.cluster_secret_file.clone(),
-        );
+        let (bin, argv) = (self.autumn_op.clone(), self.op_argv(&args));
         compio::runtime::spawn_blocking(move || {
             let mut cmd = std::process::Command::new(&bin);
-            cmd.arg("--manager")
-                .arg(&manager)
-                .arg("--transport")
-                .arg(&transport)
-                .arg("--cluster-secret-file")
-                .arg(&secret_file)
-                .arg("--json")
+            cmd.args(&argv)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
-            for a in &args {
-                cmd.arg(a);
-            }
             let mut child = match cmd.spawn() {
                 Ok(c) => c,
                 Err(e) => return (format!("failed to exec {bin}: {e}"), false),
@@ -250,8 +263,10 @@ fn reshape_policies(out: String, ok: bool) -> Response<Body> {
     json_resp(StatusCode::OK, body.to_string())
 }
 
-/// A policy name becomes a positional CLI argument; leading flags would be
-/// interpreted by autumn-op's parser instead of naming a policy.
+/// A policy name becomes a positional CLI argument; a leading `-` would make
+/// it the command parser's flag rather than the name (past the `--` of
+/// `op_argv` it can no longer reach the global pass), and the error that
+/// follows says nothing useful.
 fn valid_policy_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.starts_with('-')
 }
@@ -874,12 +889,58 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fold_scrape, parse_metrics_targets};
+    use super::{fold_scrape, parse_metrics_targets, Config};
     use crate::metrics_store::{MetricsStore, Scope};
     use anyhow::anyhow;
     use std::time::Duration;
 
     const TEXT: &str = "# TYPE autumn_ps_sst_tables gauge\nautumn_ps_sst_tables 3\n";
+
+    fn config() -> Config {
+        Config {
+            manager: "10.1.1.1:9001".into(),
+            transport: "tcp".into(),
+            autumn_op: "autumn-op".into(),
+            cluster_secret_file: "/run/secret".into(),
+            metrics_interval: Duration::from_secs(10),
+            metrics_retention: Duration::from_secs(3600),
+        }
+    }
+
+    /// A policy description is free text from an unauthenticated HTTP body,
+    /// and it reaches autumn-op's command line. Parsed with autumn-op's OWN
+    /// global pass, one spelled like a global flag must leave every global
+    /// where this process put it -- above all the manager it connects to and
+    /// the file it reads the cluster secret from.
+    #[test]
+    fn a_description_cannot_set_a_global_flag_of_autumn_op() {
+        use autumn_params::{op::OpParams, Positional};
+        let theirs = "--manager=10.9.9.9:1";
+        let argv = config().op_argv(&[
+            "auto-policy".into(),
+            "upsert".into(),
+            "p".into(),
+            "--switches".into(),
+            "gc".into(),
+            "--desc".into(),
+            theirs.into(),
+            "--cluster-secret-file=/etc/shadow".into(),
+        ]);
+        let g = OpParams::default();
+        let rest = match autumn_params::parse(&argv, &[&g], Positional::Anywhere) {
+            Ok(autumn_params::Parsed::Rest(rest)) => rest,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(g.manager.get(), "10.1.1.1:9001", "the description chose the manager");
+        assert_eq!(
+            g.cluster_secret_file.get(),
+            Some(std::path::PathBuf::from("/run/secret")),
+            "the description chose the secret file"
+        );
+        // And it still reaches the command, as the description it is.
+        assert!(rest.contains(&theirs.to_string()), "the description was eaten: {rest:?}");
+        assert_eq!(rest.first().map(String::as_str), Some("auto-policy"));
+    }
 
     #[test]
     fn a_failed_scrape_leaves_a_gap_in_the_cluster_view() {

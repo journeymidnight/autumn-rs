@@ -1247,6 +1247,16 @@ a view is linkable.
 Manual actions map to the allow-listed `autumn-op` subcommands (`split` / `gc` /
 `compact` / `merge` / `force-ec-convert` / `rebalance`).
 
+**The dashboard has no caller auth, so treat its port as the cluster secret**
+(`kubectl port-forward`, or bind it to loopback). What it runs is an
+allow-list, and nothing a caller sends can change where that `autumn-op` goes:
+the command line carries `--` between the dashboard's own global flags and the
+command, so a free-text field cannot be read as a global flag. To check it by
+hand, create a policy whose description is `--manager=127.0.0.1:1` and confirm
+it is stored as the description (`autumn-op auto-policy status`) rather than
+refused or silently ignored — a refusal means the screening came back, and an
+empty description means the value was eaten as a flag again.
+
 Partition rows list `start` (inclusive) and `end` (exclusive) on two lines, each
 cut in the middle (`…`) to fit the column. To check the layout, use neighboring
 ranges with a long common prefix, resize the window, and scroll to the last

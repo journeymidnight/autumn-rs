@@ -86,5 +86,26 @@ order for the command parser; a command's flag value spelled exactly like a
 global flag is taken as that flag). Commands and their own flags stay
 hand-parsed in the binary.
 
+**`--` ends the global pass** (`Anywhere` only; the marker is consumed, and
+every word after it is handed back verbatim). That last sentence above is the
+reason it exists: a caller composing a command line out of data from somewhere
+else cannot tell what the data will be read as. The dashboard builds
+`auto-policy upsert … --desc <free text from an unauthenticated HTTP body>`,
+and `--desc --manager=<theirs>` set the GLOBAL `--manager` (nothing refuses a
+second occurrence — `finish` checks required flags and the cross-check, and a
+`Fixed<String>` setter overwrites, so the last wins), so a process holding the
+cluster secret authenticated to an address the caller chose;
+`--cluster-secret-file=` and `--credential-file=` went the same way. The
+secret itself never crosses the wire (`autumn_rpc::peer_auth`, an HMAC over
+both nonces); what the caller gets is a proof over nonces they picked, and
+whether that relays into an Admin session is the open `PEER_AUTH`
+channel-binding question. So `Config::op_argv` puts `--` after its own
+globals. Humans are unaffected: nothing types the marker, and `autumn-convert`
+— the only other `Anywhere` caller — is passed none (a `--` there lands in its
+subcommand slot and fails the same way it did before).
+`no_command_flag_shadows_a_global_flag` is the other half of this and stays —
+it keeps a command from NAMING a global flag, which is about autumn-op's own
+spelling, not about what a value may contain.
+
 Fast mode (`--policy-fast-mode`) is a set of manager parameter defaults: the
 manager applies it before the pass so an explicit flag still wins.
