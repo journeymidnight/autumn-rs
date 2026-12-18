@@ -421,7 +421,7 @@ pub use ucx::UcxTransport;
 #[cfg(feature = "ucx")]
 pub use ucx::{
     am_received_counts as ucx_am_received_counts, check_library as check_ucx_library, orphan_counts as ucx_orphan_counts,
-    recv_counts as ucx_recv_counts,
+    recv_counts as ucx_recv_counts, stream_sent_no_memh as ucx_stream_sent_no_memh,
     register_memory, RegisteredMem,
 };
 
@@ -430,6 +430,12 @@ pub use ucx::{
 /// across features; it is always `None` on TCP-only builds.
 #[cfg(not(feature = "ucx"))]
 pub enum RegisteredMem {}
+
+/// No stream send goes to UCX without the `ucx` feature.
+#[cfg(not(feature = "ucx"))]
+pub fn ucx_stream_sent_no_memh() -> u64 {
+    0
+}
 
 static GLOBAL: OnceLock<Box<dyn AutumnTransport>> = OnceLock::new();
 

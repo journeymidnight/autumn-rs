@@ -429,5 +429,18 @@ async fn an_append_larger_than_a_pool_buffer_arrives_in_parts() {
     let shard = crc32c::crc32c(&706u64.to_le_bytes()) & 0xff;
     let disk = std::fs::read(dir.path().join(format!("{shard:02x}/extent-706.dat"))).unwrap();
     assert!(disk == body, "the bytes on disk are the append");
+
+    // A recovery source read: one 256 MiB chunk with block crcs, which rides
+    // the stream behind its frame head and is staged in pool-sized pieces.
+    let read_len = autumn_transport::POOL_MAX_BUFFER_BYTES;
+    let before = (autumn_transport::regpool_snapshot().out_of_pool_total, autumn_transport::ucx_stream_sent_no_memh());
+    let req = rkyv_encode(&ReadReq::new(706, 1, 0, read_len as u64, READ_EXACT, PayloadRef::in_dat()).with_crcs());
+    let frame = client.send_frame(autumn_rpc::frame::Frame::request(1 << 30, MSG_READ, req)).await.unwrap().await.unwrap();
+    assert_eq!(frame.payload[0], CODE_OK);
+    let resp: ReadResp = rkyv_decode(&frame.payload[1..]).unwrap();
+    check_read_block_crcs(0, frame.value.bytes(), &resp.block_crcs).unwrap();
+    assert!(frame.value.bytes().as_ref() == &body[..read_len], "the read returns the bytes on disk");
+    let after = (autumn_transport::regpool_snapshot().out_of_pool_total, autumn_transport::ucx_stream_sent_no_memh());
+    assert_eq!(after, before, "the reply was staged through heap memory sent without a memh");
     drop(server);
 }

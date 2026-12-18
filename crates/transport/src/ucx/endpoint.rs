@@ -781,6 +781,9 @@ async fn ucx_send_vectored<T: IoVectoredBuf>(ep: &UcxEp, buf: T) -> BufResult<us
     BufResult(r, buf)
 }
 
+/// Stream sends handed to UCX without a memh (a heap staging buffer), process-wide.
+pub(crate) static STREAM_SENT_NO_MEMH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// A stream send leaves from a registered pool slab, the parts copied in,
 /// with the slab's `memh`. Handed the caller's memory, UCX sends 478 bytes and
 /// up zero-copy and registers every buffer through its cache, which misses on
@@ -806,6 +809,9 @@ async fn ucx_send_staged<'a, I: Iterator<Item = &'a [u8]>>(ep: &UcxEp, parts: im
     }
     let ptr = slab.filled().as_ptr();
     let memh = slab.reg().map_or(ptr::null_mut(), |r| r.memh());
+    if memh.is_null() {
+        STREAM_SENT_NO_MEMH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut payload = ManuallyDrop::new(slab);
 
     let slot = slot_acquire();

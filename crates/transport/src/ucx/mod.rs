@@ -31,6 +31,11 @@ pub fn recv_counts() -> (u64, u64) {
     (endpoint::RECV_IN_PLACE.get(), endpoint::RECV_VIA_CALLBACK.get())
 }
 
+/// Stream sends handed to UCX without a memh, process-wide.
+pub fn stream_sent_no_memh() -> u64 {
+    endpoint::STREAM_SENT_NO_MEMH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// This thread's `(operations dropped mid-flight, of those freed since, orphan
 /// list scans)`.
 pub fn orphan_counts() -> (u64, u64, u64) {

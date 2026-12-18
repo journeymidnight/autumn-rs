@@ -577,7 +577,16 @@ connection's writer task, where waiting for a budget would hold up that
 connection's pings too, and a peer that stops reading would keep its staged
 sends — and so a budget shared with other connections — from coming back.
 Stream sends carry parts under 64 KiB, bounded per connection by its submit
-queue.
+queue, and the servers' replies, which `write_reply` (autumn-rpc) writes at
+most ~12 MiB at a time: an extent node's 256 MiB background read reply is
+staged a piece at a time, never as one heap buffer over the largest chunk.
+`ucx_stream_sent_no_memh()` counts stream sends handed to UCX without a memh
+(a heap staging buffer: over 256 MiB, or an overflow mapping that failed). Test: stream `prepared_append.rs`
+`an_append_larger_than_a_pool_buffer_arrives_in_parts` reads 256 MiB back with
+block crcs and checks neither that nor `out_of_pool_total` moved (red when
+`write_reply` writes the reply in one piece). Request frames send value
+parts of 64 KiB and up as active messages, so only a ctrl over 256 MiB (none
+in practice) would still be staged on the heap.
 
 `ucx_send` / `ucx_send_vectored` copy the parts into one pool buffer and send it
 with its chunk's memh (`ucx_send_staged`). Handed the caller's memory, UCP Stream

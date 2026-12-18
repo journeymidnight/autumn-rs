@@ -278,6 +278,10 @@ cargo test --release -p autumn-transport --features ucx --test ucx_dropped_recv
 # 4: a stream send out of .rodata (unregistrable) arrives: stream sends go out
 #    of the registered pool, never the caller's memory.
 cargo test --release -p autumn-transport --features ucx --test ucx_send_staged
+# 5: a 256 MiB background (recovery) read reply over UCX is staged through pool
+#    buffers: out_of_pool_total and ucx_stream_sent_no_memh stay 0.
+AUTUMN_TEST_UCX_BIND='[<roce-ip>]:0' cargo test --release -p autumn-stream \
+  --features autumn-transport/ucx --test prepared_append an_append_larger_than_a_pool_buffer_arrives_in_parts
 ```
 
 Perf-check on UCX 1.20.1 vs the UCX 1.16 baselines, over a day of runs on a
