@@ -1517,9 +1517,11 @@ reply carries a failure as a `CODE_*` byte: translate the handler's `StatusCode`
 with `partition_rpc::code_for_status`, never `status as u8` (the spaces diverge above 3;
 a cast once turned a GC-pinned read's `Unavailable` into a terminal "value too large"). Net application copies of a VP value on `get_into` = **1**
 (the client-side pool→dest memcpy; the PS/EN hops add none beyond each
-receive's transport copy — the
-recv-into-caller-dest primitive that made it 0 was removed for cancel-safety +
-timeout-ability, see autumn-rpc CLAUDE "Why pooled-only"). Cancel-safety of the
+receive's transport copy). A borrowed `&mut [u8]` is what costs that copy, not
+the path: a caller that OWNS the memory for the call lends it instead and pays
+none (`get_many_into_raw`, autumn-rpc "Receiving into caller memory"), which is
+`unsafe` because the receive must be over before the caller touches the memory
+again. Cancel-safety of the
 registered recv lives in the read_loop that OWNS the `PooledBuf` (returns it to
 the pool on cancel).
 

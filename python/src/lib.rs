@@ -870,8 +870,9 @@ impl Region {
 }
 
 /// This process's UCX active-message byte counts: values sent with a
-/// registration (`sent_memh`), without one (`sent_no_memh`, only values over
-/// 256 MiB), and those copied into a pool buffer first because they had none
+/// registration (`sent_memh`), without one (`sent_no_memh`, only a value whose
+/// staging buffer could not be registered — one over 256 MiB is refused, not
+/// sent), and those copied into a pool buffer first because they had none
 /// (`staged`); bytes of values read into memory outside a registered region,
 /// which land in a pool buffer and are copied in (`landed`), and of those
 /// received straight into a registered region (`in_place`). All 0 on TCP.

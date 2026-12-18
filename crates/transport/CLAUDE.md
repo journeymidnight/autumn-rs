@@ -1,5 +1,8 @@
 # Transport buffer ownership
 
+Where every byte of a value is copied on each hop, per transport, with the code
+behind each claim: `docs/zero_copy_design.html`.
+
 One process-wide pool (`ucx/regpool.rs`) serves both transports. It is made of
 chunks: anonymous mappings (64 MiB, or a power of two up to 256 MiB for a larger
 request; larger still is a plain heap buffer, `out_of_pool_total`), registered
@@ -170,9 +173,15 @@ constructing UcxTransport does not enable regpool registration.
 ## UCX library version and two worked-around defects
 
 `init_with(Ucx)` exits 2 on UCX < 1.17 (`check_library`, `ucp_get_version`); the
-Python binding checks first and raises. An active-message value that is not a
-`RegBytes` from a pool slab is sent with no memh, so its memory goes through
-UCX's registration cache (stream sends leave from the registered pool, below).
+Python binding checks first and raises. Memory handed to UCX without a memh goes
+through UCX's registration cache, and every path that could do so is closed (an
+active-message value with no memh is staged into a pool buffer and sent with its
+chunk's memh, stream sends leave from the pool, AM receives are posted with one):
+what remains is a buffer whose own memory could not be registered or mapped —
+a stream send's staging buffer over the largest chunk or from a failed overflow
+mapping (`ucx_stream_sent_no_memh`), and a landing buffer whose mapping failed
+(`register_failed_total`, `out_of_pool_total`). An AM value over the largest
+chunk is refused, not sent.
 In 1.16 the cache's worker fast path (`ucs_rcache_lookup_unsafe`, non-atomic
 refcount under the context mt_lock only) raced the memory-event callback, which
 invalidated regions on whatever thread called `munmap`/`madvise` (jemalloc purges);

@@ -4643,8 +4643,9 @@ impl ClusterClient {
     ///
     /// Honors `rpc_timeout` — the pooled recv is cancel-safe (a timed-out
     /// call's buffer returns to the pool), so this is a bounded RPC like
-    /// every other SDK call. (The old recv-into-caller-dest primitive,
-    /// `call_into_dest`, forbade any per-call timeout and was removed.)
+    /// every other SDK call. What costs the copy is the borrowed `&mut [u8]`,
+    /// not the path: a caller that owns the memory for the call lends it
+    /// instead (`get_many_into_raw`, `call_into_dest`) and pays none.
     pub async fn get_into(
         &self,
         key: &[u8],
