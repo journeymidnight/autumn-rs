@@ -348,14 +348,14 @@ impl SstReader {
             return Ok(b);
         }
         // The bulk read leaves the block out of the frame CRC: its own CRC is
-        // checked on decode. Copied out of the pool buffer because the cache
-        // keeps the block past this request; receiving into fresh memory
-        // instead would make UCX register it on every miss.
+        // checked on decode. The cache keeps the block past this request, so
+        // it is read into memory of its own (copied out of a pool buffer on
+        // UCX, where fresh memory would be registered on every miss).
         let raw = match sc
-            .read_value_into_pooled(extent_id, abs, bo.block_len as u64)
+            .read_value_owned(extent_id, abs, bo.block_len as u64)
             .await
         {
-            Ok(Some((pb, _))) => Bytes::copy_from_slice(pb.filled()),
+            Ok(Some(raw)) => raw,
             declined => {
                 if let Err(e) = declined {
                     tracing::debug!(

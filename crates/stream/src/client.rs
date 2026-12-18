@@ -515,8 +515,15 @@ pub(crate) async fn read_checked(
 }
 
 /// The reason a `MSG_READ` reply gives (its ctrl after the code).
-fn read_message(z: &autumn_rpc::client::BulkResp) -> String {
-    crate::extent_rpc::rkyv_decode::<ReadResp>(&z.ctrl).map(|r| r.message).unwrap_or_default()
+fn read_message(ctrl: &[u8]) -> String {
+    crate::extent_rpc::rkyv_decode::<ReadResp>(ctrl).map(|r| r.message).unwrap_or_default()
+}
+
+/// A value `read_value_bulk` received: into a pool buffer (`len` bytes of it),
+/// or into memory of its own.
+enum BulkValue {
+    Pooled(autumn_rpc::PooledBuf, usize),
+    Owned(Bytes),
 }
 
 /// structured sentinel for "VP points past manager-recorded
@@ -729,7 +736,7 @@ async fn read_extent_direct(
         return Err(anyhow!(
             "direct read from {addr} extent={extent_id}: code={} ({})",
             crate::extent_rpc::code_description(z.code),
-            read_message(&z)
+            read_message(&z.ctrl)
         ));
     }
     let mut value = bytes::Bytes::from_owner(z.buf);
@@ -4892,7 +4899,7 @@ impl StreamClient {
             // READ_EXACT: CODE_OK means the buffer holds exactly `length` bytes.
             Ok(z) if z.code == CODE_OK => Ok(Some((z.buf, length as usize))),
             Ok(z) => {
-                tracing::debug!(extent_id, shard, code = z.code, message = %read_message(&z), "EC bulk read non-OK; using the copy path");
+                tracing::debug!(extent_id, shard, code = z.code, message = %read_message(&z.ctrl), "EC bulk read non-OK; using the copy path");
                 self.extent_info_cache.remove(&extent_id);
                 Ok(None)
             }
@@ -4956,6 +4963,30 @@ impl StreamClient {
         offset: u64,
         length: u64,
     ) -> Result<Option<(autumn_rpc::PooledBuf, usize)>> {
+        Ok(self.read_value_bulk(extent_id, offset, length, false).await?.map(|v| match v {
+            BulkValue::Pooled(pb, n) => (pb, n),
+            BulkValue::Owned(_) => unreachable!("asked for a pooled value"),
+        }))
+    }
+
+    /// `read_value_into_pooled` for a caller that keeps the value (the SST
+    /// block cache): `Ok(None)` on the same terms. On TCP a replicated read is
+    /// received into memory of the value's own (`ConnPool::call_into_owned`),
+    /// so keeping it costs no copy out of a pool buffer; on UCX, and for an EC
+    /// shard, the value comes into a pool buffer and is copied out.
+    pub async fn read_value_owned(&self, extent_id: u64, offset: u64, length: u64) -> Result<Option<Bytes>> {
+        let owned = !autumn_rpc::runtime_transport_is_ucx();
+        Ok(match self.read_value_bulk(extent_id, offset, length, owned).await? {
+            // A reply shorter than asked for is the copy path's to report
+            // (`READ_EXACT` never answers one under `CODE_OK`); slicing it
+            // here would abort the process.
+            Some(BulkValue::Pooled(pb, n)) => pb.filled().get(..n).map(Bytes::copy_from_slice),
+            Some(BulkValue::Owned(b)) => Some(b),
+            None => None,
+        })
+    }
+
+    async fn read_value_bulk(&self, extent_id: u64, offset: u64, length: u64, owned: bool) -> Result<Option<BulkValue>> {
         // both transports use this fast path now. The value is received into a
         // pooled buffer by the rpc read_loop — UCX Stream unpacks into it, TCP
         // reads into it — so its only copy is the receive itself (no
@@ -4978,7 +5009,7 @@ impl StreamClient {
             return Ok(None);
         }
         if ex.ec_converted {
-            return self.ec_shard_into_pooled(extent_id, offset, length, &ex).await;
+            return Ok(self.ec_shard_into_pooled(extent_id, offset, length, &ex).await?.map(|(pb, n)| BulkValue::Pooled(pb, n)));
         }
         let addrs = self.replica_addrs_for_extent(&ex).await?;
         // WAL self-heal A1: serve only avali-eligible slots, healthy
@@ -5006,25 +5037,33 @@ impl StreamClient {
                 READ_EXACT,
                 PayloadRef::for_extent(loc, slot as u32),
             ));
-            match self
-                .pool
-                // BUG-READ-TIMEOUT-STORM: size-scale (was fixed 3 s). `length`
-                // is chunk-bounded ≤ read_chunk_bytes by the caller.
-                .call_into_pooled(addr, MSG_READ, req, self.config.read_deadline().for_len(length))
-                .await
-            {
+            // BUG-READ-TIMEOUT-STORM: size-scale (was fixed 3 s). `length`
+            // is chunk-bounded ≤ read_chunk_bytes by the caller.
+            let deadline = self.config.read_deadline().for_len(length);
+            let reply = if owned {
+                self.pool
+                    .call_into_owned(addr, MSG_READ, req, length as usize, deadline)
+                    .await
+                    .map(|r| (r.code, r.ctrl, BulkValue::Owned(r.value)))
+            } else {
+                self.pool
+                    .call_into_pooled(addr, MSG_READ, req, deadline)
+                    .await
+                    .map(|z| (z.code, z.ctrl, BulkValue::Pooled(z.buf, length as usize)))
+            };
+            match reply {
                 // READ_EXACT (extent_node `build_read_future`): a read that
                 // cannot serve the FULL requested range returns a non-OK code,
                 // never CODE_OK + a short payload — so CODE_OK here implies the
                 // buffer holds exactly `length` bytes.
-                Ok(z) if z.code == CODE_OK => return Ok(Some((z.buf, length as usize))),
-                Ok(z) => {
+                Ok((code, _, value)) if code == CODE_OK => return Ok(Some(value)),
+                Ok((code, ctrl, _)) => {
                     // eversion mismatch / EN-side error → bail to the copy path
                     // (it refetches ExtentInfo + re-routes EC). buf drops → pool.
                     tracing::debug!(
                         extent_id,
-                        code = z.code,
-                        message = %read_message(&z),
+                        code,
+                        message = %read_message(&ctrl),
                         "bulk proxy read non-OK; falling back to copy path"
                     );
                     self.extent_info_cache.remove(&extent_id);

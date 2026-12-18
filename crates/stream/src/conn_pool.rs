@@ -59,6 +59,14 @@ pub struct PinnedRecv {
     _conn: Rc<RpcClient>,
 }
 
+/// A value reply received by `ConnPool::call_into_owned`.
+pub struct OwnedResp {
+    pub code: u8,
+    /// The reply ctrl after its code.
+    pub ctrl: Bytes,
+    pub value: Bytes,
+}
+
 impl std::future::Future for PinnedRecv {
     type Output = Result<autumn_rpc::Frame, futures::channel::oneshot::Canceled>;
 
@@ -287,6 +295,33 @@ impl ConnPool {
             Err(_) => {
                 self.evict(sock);
                 Err(anyhow!("call_into_pooled timed out after {:?}", timeout))
+            }
+        }
+    }
+
+    /// `call_into_pooled` that receives a value of up to `len` bytes into an
+    /// allocation of the RECEIVE's own, which the caller is handed: the
+    /// transport's receive copy lands there (a small TCP reply decoded with
+    /// its frame is copied in once) and nothing is copied out of a pool
+    /// buffer. For TCP only: on UCX that memory is unregistered.
+    pub async fn call_into_owned(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Bytes,
+        len: usize,
+        timeout: Duration,
+    ) -> Result<OwnedResp> {
+        let sock = parse_addr(addr)?;
+        // Connect outside `timeout`, as in `call_timeout`.
+        let client = self.get_client(sock).await?;
+        match client.call_into_owned(msg_type, payload, len, Some(timeout)).await {
+            Ok(r) => Ok(OwnedResp { code: r.code, ctrl: r.ctrl, value: Bytes::from(r.value) }),
+            Err(e) => {
+                if e.is_connection_error() {
+                    self.evict(sock);
+                }
+                Err(anyhow::Error::new(e))
             }
         }
     }

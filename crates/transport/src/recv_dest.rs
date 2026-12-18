@@ -10,7 +10,7 @@
 //! operation's completion lands even when the future is dropped, and the
 //! caller's [`Released`] resolves only once the `RecvDest` is dropped.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
@@ -21,6 +21,11 @@ use std::task::{Context, Poll, Waker};
 struct ReleaseState {
     done: Cell<bool>,
     waker: Cell<Option<Waker>>,
+    /// Memory the receive owns (`RecvDest::owning`), and what it wrote into
+    /// it. Both the dest and the handle hold this state, so the allocation
+    /// outlives whichever is dropped first.
+    owned: RefCell<Option<Vec<u8>>>,
+    filled: Cell<usize>,
 }
 
 /// `cap` bytes at `ptr`, lent to one receive. Dropping it ends the loan.
@@ -46,8 +51,36 @@ impl RecvDest {
         (RecvDest { ptr, cap, filled: 0, state: state.clone() }, Released(state))
     }
 
+    /// A dest over `len` bytes of its OWN, for a caller that wants the value
+    /// in an allocation it keeps. Nothing outside holds that memory, so a
+    /// caller that gives up — a dropped future, a cancelled task — frees
+    /// nothing under a receive that may still be writing; the bytes come back
+    /// through [`OwnedRecv::take`], which waits for the loan to end first.
+    pub fn owning(len: usize) -> (RecvDest, OwnedRecv) {
+        let mut buf = Vec::<u8>::with_capacity(len);
+        let ptr = buf.as_mut_ptr();
+        let state = Rc::new(ReleaseState::default());
+        *state.owned.borrow_mut() = Some(buf);
+        // SAFETY: the allocation is in `state`, which both halves hold, so it
+        // lives as long as either; only the dest writes it, and `take` reads
+        // it after the dest is gone.
+        let dest = RecvDest { ptr, cap: len, filled: 0, state: state.clone() };
+        (dest, OwnedRecv { state })
+    }
+
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    /// Copy a whole value in and record its length. The one write path that
+    /// needs no `SetLen` at its call site.
+    pub fn put(&mut self, src: &[u8]) {
+        assert!(src.len() <= self.cap, "a value past the lent memory");
+        // SAFETY: the region is ours while `self` lives, and `src` is another
+        // allocation, so the copy cannot overlap. Writing through the pointer
+        // forms no reference to memory that is not initialized yet.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr, src.len()) };
+        self.filled = src.len();
     }
 
     /// The whole lent region.
@@ -59,6 +92,7 @@ impl RecvDest {
 
 impl Drop for RecvDest {
     fn drop(&mut self) {
+        self.state.filled.set(self.filled);
         self.state.done.set(true);
         if let Some(w) = self.state.waker.take() {
             w.wake();
@@ -69,6 +103,27 @@ impl Drop for RecvDest {
 impl Released {
     pub fn is_released(&self) -> bool {
         self.0.done.get()
+    }
+}
+
+/// The other half of [`RecvDest::owning`]: the memory the receive owns, taken
+/// back once nothing writes it.
+pub struct OwnedRecv {
+    state: Rc<ReleaseState>,
+}
+
+impl OwnedRecv {
+    /// Waits for the dest to be dropped, then gives the memory back holding
+    /// the bytes the receive reported (`SetLen`, which every write path
+    /// records).
+    pub async fn take(self) -> Vec<u8> {
+        Released(self.state.clone()).await;
+        let mut buf = self.state.owned.borrow_mut().take().unwrap_or_default();
+        let filled = self.state.filled.get().min(buf.capacity());
+        // SAFETY: the receive wrote `filled` bytes at the start of this
+        // allocation and said so through `SetLen`; nothing writes it now.
+        unsafe { buf.set_len(filled) };
+        buf
     }
 }
 

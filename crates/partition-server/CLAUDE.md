@@ -1336,7 +1336,7 @@ blocks — which silently served one cluster's data to another.) Recovery opens 
 (last-4-bytes → meta region) and the WAL replay streams in 64 MB chunked-carry
 (`decode_records_chunk`), so restart RSS = replay-window bound, dataset-independent.
 
-**A cache miss is a bulk read** (`read_value_into_pooled`, an exact `MSG_READ`),
+**A cache miss is a bulk read** (`read_value_owned`, an exact `MSG_READ`),
 falling back to `read_bytes_from_extent` for whatever the bulk path declines
 (an EC block across two shards or on a Suspected shard's node, a stale layout,
 failed replicas); an EC block inside one data shard is a bulk read of that
@@ -1344,15 +1344,29 @@ shard. The block travels as the frame's value, so
 no frame CRC covers it — the block's own CRC32C, checked on decode with a reread
 from the other copies, is its integrity check (the `autumn-rpc` CRC rule). The
 copy path put the block in ctrl, so the same bytes went through two CRC passes.
-The block is copied out of the pool buffer, since the cache keeps it past the
-request (the fallback copies its reply too: `read_bytes_from_extent` hands back
-the received value, which can share an allocation with other frames); receiving straight into memory the cache owns would save that copy on
-TCP but make UCX register fresh memory on every miss. A block holds at most
-64 KiB of entries plus its footer (entry offsets, count, CRC); a block of 4 KiB
-values is ~62 KiB, under TCP's receive-into-pool threshold, so on TCP its reply
-is decoded in place and copied into the pool buffer first: one more copy than
-the copy path made. A block of small entries can run a little past 64 KiB and
-is received straight into the pool buffer. The gain below is the CRC pass. The bulk path never hedges
+**On TCP the block lands in the memory the cache keeps**
+(`read_value_owned` → `ConnPool::call_into_owned` → `RpcClient::call_into_owned`):
+the block's `Vec` belongs to the receive, so the value is put there once and
+nothing is copied out of a pool buffer afterwards. On UCX the reply still goes
+to a pool buffer and is copied out, because that memory is registered and a
+fresh `Vec` per miss is not ("UCX is never handed memory to register itself").
+A block holds at most 64 KiB of entries plus its footer (entry offsets, count,
+CRC), so a block of 4 KiB values is ~62 KiB. That is UNDER TCP's
+receive-into-pool threshold, so the frame is decoded whole either way and the
+copy the owned path removes is the SECOND one — pool buffer into the cache —
+not the decoder's (`finish_into_dest_from_frame` puts the decoded value
+straight into the block's memory). Measured (TCP, 8 partitions, 16 x depth 8,
+4 KiB, compacted before the read, 12 s of PS stacks): the memcpy under
+`sst_lookup_paged_retry` — the copy out of the pool buffer — is 8.8% of PS
+samples on the pooled path and GONE on the owned one, read_loop's own memcpy
+4.9% → 11.1%, so the decode copy is what is left, and the pool buffer's
+acquire and drop (0.96%) go too. Throughput and PS CPU per read are unchanged
+(306.0K vs 302.6K reads/s, 22.8 vs 22.6 us): 58-62% of the read's CPU is the
+syscall, and the box was not PS-bound. A value the memory cannot take is
+received into a pool buffer and copied in, which a block read cannot reach —
+it asks for exactly `block_len`. The fallback copy path
+(`read_bytes_from_extent`) copies its reply too: it hands back the received
+value, which can share an allocation with other frames. The gain below is the CRC pass. The bulk path never hedges
 (`autumn-ps --read-hedge-ms`, off by default); the copy path does.
 
 What a miss costs is what separates a flushed 4 KiB read from a memtable one.

@@ -656,6 +656,22 @@ to completion (the SDK API over it is `unsafe`, `get_many_into_raw`, used by
 `BatchClient`, which aborts the process if a job panics: an abandoned receive
 could otherwise write a page after Python has it back).
 
+**A caller that KEEPS the value asks for memory of the receive's own**
+(`call_into_owned(msg_type, payload, len, timeout) -> OwnedResp`,
+`RecvDest::owning`). It is the same machinery with the ownership the other way
+round: nothing outside holds the allocation, so there is no contract for the
+caller to keep — a future dropped mid-value frees nothing, the read loop
+finishes into memory only it can see, and the connection is not ended to make
+the memory safe. That is why this one is SAFE and `call_into_dest` is not, and
+why callers whose future is dropped in ordinary operation (the partition
+server's SST block cache, whose GETs die with a client connection) use it. A
+value longer than `len` is received into a pool buffer and copied in, so the
+answer always carries the whole value. Test:
+`tests/owned_call_drop.rs::the_memory_outlives_a_caller_that_gives_up` (a
+size-watching allocator: the buffer is still live after the caller's future is
+dropped and freed once the receive ends; red with the allocation in the
+caller's frame).
+
 On UCX against a wire-76 cluster the SDK sends `MSG_GET_AM` instead and the
 value comes as an active message that UCX moves by rendezvous into the memory
 (registered by the caller) or a pool buffer it is copied out of (below, and

@@ -358,7 +358,12 @@ pending orphan costs 200 later ping-pongs no list scan.
 owned `IoBufMut`; its drop resolves the paired `Released`. Ownership is the
 whole safety argument: compio keeps an owned buffer until a dropped read's
 completion lands, so `Released` resolving means nothing writes the memory any
-more. `ReadHalf::read_exact_into_dest` is the TCP read; it marks the first
+more. `RecvDest::owning(len)` is the same loan over memory the DEST owns, for a
+caller that wants the value in an allocation it keeps: both halves hold the
+release state the allocation lives in, so whichever is dropped first frees
+nothing, and `OwnedRecv::take` waits out the loan before handing the memory
+over with the bytes the receive recorded. `put` copies a whole value in
+through the pointer and records its length. `ReadHalf::read_exact_into_dest` is the TCP read; it marks the first
 `filled` bytes initialized before slicing (compio's `slice` asserts the start
 is within the initialized length). UCX has no such read: a posted stream recv
 cannot be cancelled. `UcxReadHalf::recv_data_with(f)` instead takes what UCX

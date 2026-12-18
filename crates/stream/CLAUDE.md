@@ -1448,6 +1448,8 @@ during replay, and `MSG_ROLL_TAILS` then rolls unpinned (no worker yet)
 | `read_bytes_from_extent(extent_id, offset, length)` | Read from extent (details below); the bytes are the reply's value as received (`Bytes`, no copy) whenever one reply covers the range — a caller that keeps them past the request (the SST block cache) copies them out, since a small reply can share its receive allocation with other frames |
 | `read_committed_bytes_from_extent(...)` | Like the plain read but `length` CLAMPED to the committed end (details below) |
 | `extent_read_descriptor(extent_id)` | `Direct{eversion, replica addrs}` (replicated — read any), `Ec{eversion, shard addrs, data_shards, sealed_length}` (shard `i` lives at entry `i`, read its own slice — no RS decode needed to SERVE, only to RECONSTRUCT), or `NotDirect(..)` — a DECLINE, not an `Err`, so a caller can log the routine ones quietly and the impossible one loudly (`NotDirect::log`); genuine faults stay `Err`. Replicated drops Suspected addresses; EC declines outright if any data-shard node is Suspected, because a shard has no second home |
+| `read_value_into_pooled(extent, offset, length)` | Bulk value read into a read_loop-owned pool buffer; `Ok(None)` where the caller must use the copy path |
+| `read_value_owned(extent, offset, length)` | The same read for a caller that KEEPS the value: on TCP put into an allocation of the receive's own (no copy out of a pool buffer), pooled-and-copied on UCX and for an EC shard |
 | `read_extent_value_direct(pool, addr, …)` (free fn) | One-shot exact `MSG_READ` for a client holding a value's position; short read = Err |
 | `read_extent_value_landed(pool, addr, …, ptr, region)` (unsafe free fn) | The same read as `MSG_READ_AM`: the value lands at `ptr` (in place inside `region`); `Landed::NotHere` when the memory cannot take an AM value; errors read as the plain read's |
 | `read_last_extent_data(stream_id)` | Read last non-empty extent |
@@ -1542,6 +1544,28 @@ replicas before falling back. That is the right order — a refusal from ONE nod
 says nothing about the others — and the fallback is unchanged. Neither
 `is_connect_failure` nor `is_liveness_timeout` matches this text, so the
 note-29 damping and the note-34 address-forgetting are untouched.
+
+**A caller that KEEPS the value reads it owned on TCP**
+(`read_value_owned`, the SST block cache's path). Both read methods are one
+body (`read_value_bulk`, `BulkValue::Pooled | Owned`); the owned one asks
+`ConnPool::call_into_owned` → `RpcClient::call_into_owned` for a value in an
+allocation of the RECEIVE's own, so the value is put there once and nothing is
+copied out of a pool buffer. It is TCP-only, decided per call from
+`runtime_transport_is_ucx()`: UCX would have to register that memory per miss,
+which it is never handed ("UCX is never handed memory to register itself"). An
+EC shard read stays pooled on both transports.
+
+**The memory belongs to the receive, not to the caller** — that is the whole
+difference from `call_into_dest`, and it is what makes a safe method possible.
+A partition server drops the in-flight GETs of a connection that resets, and a
+reload drops them too, so this future IS dropped in ordinary operation; with
+the allocation in the caller's future, the read loop would then write up to
+~62 KiB into freed heap (`crates/rpc/tests/owned_call_drop.rs` watches the
+allocation across the drop, and is red that way). With it in the loan
+(`RecvDest::owning`), a caller that gives up frees nothing, the receive
+finishes into memory nobody else holds, and the connection — which also
+carries this partition's appends — is not ended to make the memory safe.
+Measured in `crates/partition-server/CLAUDE.md`, "SST on-demand paging".
 
 **Bulk read of an EC extent** (`read_value_into_pooled` → `ec_shard_into_pooled`):
 a range inside one data shard whose node is not Suspected is one

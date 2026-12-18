@@ -53,13 +53,12 @@ use crate::frame::{Frame, FrameDecoder};
 // raw — its integrity is the transport's (UCX NIC ICRC / TCP kernel segment
 // checksum; the per-value crc was measured at ~20% of a core @ 8 MiB).
 //
-// The recv-into-CALLER-dest sibling (`call_into_dest`, raw `*mut u8` + optional
-// explicit `RegisteredMem`) was REMOVED: its cancel-safety contract (dest must
-// outlive the call, no per-call timeout ever) made it the one SDK RPC that
-// could hang unboundedly, its `reg` was always `None` in production (implicit
-// rcache registration), and the default-on EN-direct read path had already
-// switched to pooled-recv-plus-memcpy deliberately. Callers needing the value
-// at a specific address copy out of the returned `PooledBuf` (one memcpy).
+// Two siblings receive the value outside a pool buffer. `call_into_dest`
+// lends the CALLER's memory (`RecvDest`), which is why it has a timeout and
+// an abort: the memory is not ours, so the call must not return while the
+// read loop can still write it. `call_into_owned` asks for memory of the
+// receive's own, for a caller that will keep the value; nothing outside holds
+// it, so a caller that gives up frees nothing under the loop.
 
 /// Minimum value size at which the **TCP** `call_into_pooled` read path recvs
 /// the value straight into a `PooledBuf` (compio owned read) instead of
@@ -132,6 +131,24 @@ pub struct DestResp {
     pub ctrl: Bytes,
     pub value_len: usize,
     pub spill: Option<autumn_transport::PooledBuf>,
+}
+
+/// A `call_into_owned` answer: the value in the memory the receive owned.
+pub struct OwnedResp {
+    pub code: u8,
+    pub message: String,
+    pub ctrl: Bytes,
+    pub value: Vec<u8>,
+}
+
+impl std::fmt::Debug for OwnedResp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnedResp")
+            .field("code", &self.code)
+            .field("message", &self.message)
+            .field("value_len", &self.value.len())
+            .finish()
+    }
 }
 
 impl std::fmt::Debug for DestResp {
@@ -730,6 +747,37 @@ impl RpcClient {
         }
         released.await;
         outcome
+    }
+
+    /// `call_into_dest` that receives into memory of ITS OWN — `len` bytes for
+    /// a caller that will KEEP the value rather than lend a buffer it already
+    /// has. Safe where `call_into_dest` is not: the memory belongs to the
+    /// receive (`RecvDest::owning`), so a caller whose future is dropped frees
+    /// nothing under a read loop that may still be writing. A value longer
+    /// than `len` is received into a pool buffer and copied in, so the answer
+    /// always carries the whole value.
+    pub async fn call_into_owned(
+        &self,
+        msg_type: u8,
+        payload: Bytes,
+        len: usize,
+        timeout: Option<Duration>,
+    ) -> Result<OwnedResp, RpcError> {
+        let (dest, owned) = autumn_transport::RecvDest::owning(len);
+        let slot = Rc::new(DestSlot::default());
+        *slot.dest.borrow_mut() = Some(dest);
+        let outcome = self.call_into_slot(msg_type, payload, &slot, timeout).await;
+        drop(slot.dest.borrow_mut().take());
+        if let Some(abort) = slot.abort.borrow_mut().take() {
+            abort.abort();
+        }
+        let mut value = owned.take().await;
+        let r = outcome?;
+        if let Some(pb) = r.spill {
+            value.clear();
+            value.extend_from_slice(pb.filled());
+        }
+        Ok(OwnedResp { code: r.code, message: r.message, ctrl: r.ctrl, value })
     }
 
     async fn call_into_slot(
@@ -2005,6 +2053,8 @@ async fn recv_value_into_dest(
             .await?;
         rx_progress.set(rx_progress.get().wrapping_add(1));
     }
+    // SAFETY: the loop above wrote `[0, value_len)` of the region.
+    unsafe { compio::buf::SetLen::set_len(&mut dest, value_len) };
     Ok(dest)
 }
 
@@ -2035,7 +2085,7 @@ fn copy_into_dest(
 ) -> Option<autumn_transport::PooledBuf> {
     match dest {
         Some(mut d) if pb.len() <= d.cap() => {
-            d.region_mut()[..pb.len()].copy_from_slice(pb.as_ref());
+            d.put(pb.as_ref());
             None
         }
         _ => Some(pb),
@@ -2134,7 +2184,7 @@ fn finish_into_dest_from_frame(tx: DestWaiter, slot: &DestSlot, ctrl: &[u8], val
     let dest = slot.dest.borrow_mut().take();
     let spill = match dest {
         Some(mut d) if value.len() <= d.cap() => {
-            d.region_mut()[..value.len()].copy_from_slice(value);
+            d.put(value);
             None
         }
         _ => {

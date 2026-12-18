@@ -46,7 +46,7 @@ pub use lend::{lend, with_lent_pages, Region, Returned};
 /// The largest buffer the pool hands out; a larger value is not sent or
 /// received over UCX as one piece.
 pub use regpool::MAX_CHUNK_BYTES as POOL_MAX_BUFFER_BYTES;
-pub use recv_dest::{RecvDest, Released};
+pub use recv_dest::{OwnedRecv, RecvDest, Released};
 
 /// Values at least this long take the bulk paths: the SDK's bulk reads and
 /// writes (`bulk_worthwhile`), the TCP receive into a pool buffer, and over UCX
