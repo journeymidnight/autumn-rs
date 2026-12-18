@@ -1452,6 +1452,7 @@ during replay, and `MSG_ROLL_TAILS` then rolls unpinned (no worker yet)
 | `read_value_owned(extent, offset, length)` | The same read for a caller that KEEPS the value: on TCP put into an allocation of the receive's own (no copy out of a pool buffer), pooled-and-copied on UCX and for an EC shard |
 | `read_extent_value_direct(pool, addr, …)` (free fn) | One-shot exact `MSG_READ` for a client holding a value's position; short read = Err |
 | `read_extent_value_landed(pool, addr, …, ptr, region)` (unsafe free fn) | The same read as `MSG_READ_AM`: the value lands at `ptr` (in place inside `region`); `Landed::NotHere` when the memory cannot take an AM value; errors read as the plain read's |
+| `read_extent_value_into(pool, addr, …, ptr)` (unsafe free fn) | The same read off the STREAM, received into `[ptr, ptr + length)` (`call_into_dest`): the TCP form of a landing read, the kernel copy its only one. A timeout mid-value ends the connection; a failed connect drops the dest before awaiting its release, which nothing but that drop resolves (`tests/read_into_refused.rs`) |
 | `read_last_extent_data(stream_id)` | Read last non-empty extent |
 | `punch_holes(stream_id, extent_ids[])` | GC: remove extents from a stream |
 | `truncate(stream_id, extent_id)` | Remove all extents before extent_id |

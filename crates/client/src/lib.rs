@@ -782,6 +782,29 @@ static REACHABILITY_FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Heals that did not end in a direct read, so the caller read through the PS.
 static HEALS_GAVE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Values an extent node put straight into the caller's memory, and values it
+/// sent into a pool buffer that was then copied in. A landed read and a copied
+/// one hand the caller the same bytes, so nothing else separates them, and the
+/// landing is exactly the kind of path that can go dead silently (a filter
+/// that stops matching, a cluster below the AM wire version).
+static DIRECT_LANDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIRECT_COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How the direct-read path delivered the values it read from extent nodes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DirectReadStats {
+    /// Values received into the caller's own memory.
+    pub landed: u64,
+    /// Values copied in from the read's buffer.
+    pub copied: u64,
+}
+
+/// A snapshot of the direct-read counters.
+pub fn direct_read_stats() -> DirectReadStats {
+    use std::sync::atomic::Ordering::Relaxed;
+    DirectReadStats { landed: DIRECT_LANDED.load(Relaxed), copied: DIRECT_COPIED.load(Relaxed) }
+}
+
 /// What the direct-read path has had to heal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HealStats {
@@ -4116,11 +4139,12 @@ impl ClusterClient {
     /// With `land`, a value that fits is read with `MSG_READ_AM` over UCX
     /// (cluster at `WIRE_VERSION_WITH_READ_AM`), straight into that memory.
     async fn read_redirect_replicas(&self, resp: &ValuePosition, land: Option<LandAt<'_>>) -> DirectReadOutcome {
-        let land = land.filter(|l| {
-            resp.value_len <= l.len as u64
-                && autumn_rpc::runtime_transport_is_ucx()
-                && self.negotiated_cluster_wire.get() >= autumn_rpc::WIRE_VERSION_WITH_READ_AM
-        });
+        let land = land.filter(|l| resp.value_len <= l.len as u64);
+        // The AM form lands in registered memory with no receive copy; the
+        // stream form lends the memory to the read instead. Either way the
+        // value is not copied out of a pool buffer.
+        let am = autumn_rpc::runtime_transport_is_ucx()
+            && self.negotiated_cluster_wire.get() >= autumn_rpc::WIRE_VERSION_WITH_READ_AM;
         let n = resp.replica_addrs.len();
         if n == 0 {
             return DirectReadOutcome::Failed;
@@ -4144,7 +4168,7 @@ impl ClusterClient {
             let landed = match land {
                 // SAFETY: `LandAt`'s contract, and the read runs to completion
                 // before the next replica is tried.
-                Some(l) => unsafe {
+                Some(l) if am => unsafe {
                     autumn_stream::read_extent_value_landed(
                         &self.en_pool,
                         addr,
@@ -4161,6 +4185,20 @@ impl ClusterClient {
                     autumn_stream::Landed::In(n) => Some(n),
                     autumn_stream::Landed::NotHere => None,
                 }),
+                // SAFETY: the same contract.
+                Some(l) => unsafe {
+                    autumn_stream::read_extent_value_into(
+                        &self.en_pool,
+                        addr,
+                        resp.extent_id,
+                        resp.eversion,
+                        resp.value_offset,
+                        resp.value_len,
+                        l.ptr,
+                    )
+                }
+                .await
+                .map(Some),
                 None => Ok(None),
             };
             let read = match landed {
@@ -4496,9 +4534,16 @@ impl ClusterClient {
         pos: &ValuePosition,
         land: LandAt<'_>,
     ) -> std::result::Result<Option<usize>, AutumnError> {
+        use std::sync::atomic::Ordering::Relaxed;
         match self.read_position_with_stale_heal(bound, 0, 0, pos, Some(land)).await? {
-            Some(DirectValue::Landed(n)) => Ok(Some(n)),
-            Some(DirectValue::Bytes(v)) => Ok(Some(unsafe { copy_into_raw(land.ptr, land.len, &v) })),
+            Some(DirectValue::Landed(n)) => {
+                DIRECT_LANDED.fetch_add(1, Relaxed);
+                Ok(Some(n))
+            }
+            Some(DirectValue::Bytes(v)) => {
+                DIRECT_COPIED.fetch_add(1, Relaxed);
+                Ok(Some(unsafe { copy_into_raw(land.ptr, land.len, &v) }))
+            }
             None => unsafe { self.get_range_into_raw(key, land.ptr, land.len, land.region) }.await,
         }
     }

@@ -326,6 +326,47 @@ impl ConnPool {
         }
     }
 
+    /// `call_into_pooled` that receives the value into memory the CALLER owns
+    /// and keeps (`RpcClient::call_into_dest`).
+    ///
+    /// # Safety
+    /// `dest`'s memory must stay valid and untouched by anyone else until the
+    /// returned future completes, and that future must run to completion: a
+    /// caller that drops it leaves a read loop that may still write there.
+    /// Where a caller cannot promise both, `call_into_owned` is the safe form.
+    pub async unsafe fn call_into_dest(
+        &self,
+        addr: &str,
+        msg_type: u8,
+        payload: Bytes,
+        dest: autumn_transport::RecvDest,
+        released: autumn_transport::Released,
+        timeout: Duration,
+    ) -> Result<autumn_rpc::client::DestResp> {
+        let sock = parse_addr(addr)?;
+        // Connect outside `timeout`, as in `call_timeout`.
+        let client = match self.get_client(sock).await {
+            Ok(c) => c,
+            Err(e) => {
+                // `Released` resolves from the dest's DROP, and nothing was
+                // lent here, so the dest has to go first: awaiting it while
+                // this frame still owns the dest never resolves.
+                drop(dest);
+                released.await;
+                return Err(e);
+            }
+        };
+        match client.call_into_dest(msg_type, payload, dest, released, Some(timeout)).await {
+            Ok(r) => Ok(r),
+            Err(e) => {
+                if e.is_connection_error() {
+                    self.evict(sock);
+                }
+                Err(anyhow::Error::new(e))
+            }
+        }
+    }
+
     /// Send an RPC with payload already split into parts (zero-copy).
     pub async fn call_vectored(
         &self,

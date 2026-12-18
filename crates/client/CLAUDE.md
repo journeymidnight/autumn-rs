@@ -29,9 +29,19 @@ item's memory is read with `MSG_READ_AM` (`read_extent_value_landed`) when the
 connection is UCX and the cluster is at `WIRE_VERSION_WITH_READ_AM`: the node
 sends the value as the active message the client tagged, so inside `region` it
 arrives in place (counted in `am::in_place_bytes`), outside it in a pool
-buffer copied in (`am::landed_bytes`). The memory cannot take an AM value
-(unregistered and over 256 MiB, or TCP) → the ordinary `MSG_READ` and one
-copy. Values in the batch reply are copied, a not-found item reads nothing, a
+buffer copied in (`am::landed_bytes`). **On TCP the value is received into the
+item's memory off the stream instead** (`read_extent_value_into`, the same
+exact `MSG_READ` through `RpcClient::call_into_dest`), so there is no copy out
+of a pool buffer there either — the kernel copy into the memory is the only one
+left. Only TCP: a cluster this client is admitted by is always at
+`WIRE_VERSION_WITH_READ_AM` (the client window starts above it), and over UCX a
+read reply of 64 KiB or more comes as a frame value, which lands in a pool
+buffer whichever form asked for it. The memory a value is longer than falls
+back to the ordinary `MSG_READ` and one copy. Both forms lend CALLER memory, so
+both carry `get_range_into_raw`'s contract — the memory stays valid and the
+future runs to completion — and on the stream form a timeout mid-value ends the
+connection (autumn-rpc, "Receiving into caller memory").
+Values in the batch reply are copied, a not-found item reads nothing, a
 declined item or a failed direct read goes through `get_range_into_raw`
 (`MSG_GET_AM` over UCX), and an item the batch did not answer gets its own
 `MSG_GET` with `direct` first. A value over 256 MiB cannot be sent as an AM

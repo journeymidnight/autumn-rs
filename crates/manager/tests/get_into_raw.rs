@@ -103,10 +103,21 @@ fn reads_land(direct: bool, part: u64, ps_id: u16) {
         }
         let mrefs: Vec<&[u8]> = mkeys.iter().map(|k| k.as_slice()).collect();
         for round in ["memtable", "sst"] {
+            let before = autumn_client::direct_read_stats();
             let (got, bufs) = read(&c, direct, &mrefs, &vec![1 << 20; 32]).await;
             for i in 0..32 {
                 assert_eq!(got[i], Some(1 << 20), "{round} {i}");
                 assert!(bufs[i] == many[i], "{round}: value {i} differs");
+            }
+            // A landed read and a copied one hand back the same bytes, so only
+            // the counters separate them — and only on TCP, where the stream
+            // form is the one under test (over UCX `landed` would move through
+            // `MSG_READ_AM` with this form removed).
+            if direct && round == "sst" {
+                assert!(!autumn_rpc::runtime_transport_is_ucx(), "this landing is the TCP one");
+                let s = autumn_client::direct_read_stats();
+                assert_eq!(s.copied, before.copied, "every value landed: {before:?} -> {s:?}");
+                assert!(s.landed >= before.landed + 32, "{before:?} -> {s:?}");
             }
             if round == "memtable" {
                 ps_flush(&ps, part).await;

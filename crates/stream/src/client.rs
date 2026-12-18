@@ -677,6 +677,51 @@ pub async unsafe fn read_extent_value_landed(
     out
 }
 
+/// `read_extent_value_direct` whose value lands at `[ptr, ptr + length)` off
+/// the STREAM: the same exact `MSG_READ`, received straight into that memory
+/// (`RpcClient::call_into_dest`), so nothing is copied out of a pool buffer.
+/// This is the TCP form: the kernel copy into the memory is the only one left.
+/// `read_extent_value_landed` is the UCX one — a cluster this client is
+/// admitted by always speaks `MSG_READ_AM` (the client window starts above
+/// `WIRE_VERSION_WITH_READ_AM`), and over UCX a read reply of 64 KiB or more
+/// comes as a frame value, which lands in a pool buffer whatever this does.
+///
+/// # Safety
+/// As `read_extent_value_landed`, and one more: a timeout mid-value ENDS the
+/// connection rather than leave a receive writing memory the caller took back,
+/// so every other request on it fails.
+#[allow(clippy::too_many_arguments)]
+pub async unsafe fn read_extent_value_into(
+    pool: &crate::ConnPool,
+    addr: &str,
+    extent_id: u64,
+    eversion: u64,
+    offset: u64,
+    length: u64,
+    ptr: *mut u8,
+) -> Result<usize> {
+    let req = rkyv_encode(&ReadReq::new(extent_id, eversion, offset, length, READ_EXACT, PayloadRef::in_dat()));
+    let deadline = IoDeadline { base: DEFAULT_READ_BASE_TIMEOUT, floor_bytes_per_sec: DEFAULT_READ_FLOOR_BYTES_PER_SEC }
+        .for_len(length);
+    // SAFETY: the caller's contract.
+    let (dest, released) = unsafe { autumn_transport::RecvDest::new(ptr, length as usize) };
+    // SAFETY: the caller's contract, passed on.
+    let r = unsafe { pool.call_into_dest(addr, MSG_READ, req, dest, released, deadline) }.await?;
+    if r.code != CODE_OK {
+        return Err(anyhow!(
+            "direct read from {addr} extent={extent_id}: code={} ({})",
+            crate::extent_rpc::code_description(r.code),
+            read_message(&r.ctrl)
+        ));
+    }
+    // Neither can happen under `CODE_OK` on an exact read of exactly `length`
+    // bytes; both would hand the caller memory that does not hold the value.
+    if r.spill.is_some() || r.value_len != length as usize {
+        return Err(anyhow!("direct read short from {addr} extent={extent_id}: need {length} got {}", r.value_len));
+    }
+    Ok(r.value_len)
+}
+
 /// One DATA SHARD's sub-range of an EC extent, straight from the node that
 /// holds it.
 ///
