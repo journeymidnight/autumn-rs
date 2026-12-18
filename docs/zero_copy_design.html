@@ -28,7 +28,8 @@
   td.n { text-align: center; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .zero { color: var(--good); font-weight: 600; }
   .cost { color: var(--warn); font-weight: 600; }
-  .src { color: var(--accent); font-size: .8rem; white-space: nowrap; }
+  .src { color: var(--accent); font-size: .8rem; }
+  .src code { background: none; padding: 0; }
   .note { background: var(--code-bg); border-left: 3px solid var(--rule); padding: .7rem .9rem; margin: 1.1rem 0; }
   .note strong { display: block; margin-bottom: .2rem; }
   ul.tight li { margin: .25rem 0; }
@@ -40,10 +41,9 @@
 <h1>How TCP and UCX keep a value out of the CPU</h1>
 <p class="lede">Where every byte of a value is copied on its way between a client, a partition
 server and an extent node — and the mechanism that decides it, per transport.</p>
-<p class="meta">Present state of the tree at <code>718516dd</code>; wire 98, client window
-<code>[98, 98]</code>. Line numbers are that commit's. Every copy and registration
-claim below names the code that makes it true; a claim with no citation is a claim
-to distrust.</p>
+<p class="meta">Present state of the tree; wire 98, client window <code>[98, 98]</code>.
+Every copy and registration claim below names the file and function that makes it
+true; a claim with no citation is a claim to distrust.</p>
 
 <h2>1. What counts as a copy</h2>
 
@@ -75,30 +75,29 @@ rest of this page is about those.</p>
     <td>A value at or above it is worth its own machinery: its own message on the write
     path, a pooled or caller-owned receive on the read path, rendezvous instead of eager
     on UCX. Below it the per-value machinery costs more than the copy it saves.</td>
-    <td class="src">transport/src/lib.rs:55</td></tr>
+    <td class="src">transport/src/lib.rs</td></tr>
 <tr><td><code>MAX_CHUNK_BYTES</code></td><td class="n">256 MiB</td>
     <td>The largest pool buffer, so the largest value that can be staged for a UCX send
     or landed for a UCX receive. Past it the path changes rather than the size.</td>
-    <td class="src">transport/src/ucx/regpool.rs:48</td></tr>
+    <td class="src">transport/src/ucx/regpool.rs</td></tr>
 </table>
 
 <div class="note"><strong>Two qualifications apply to every <span class="zero">0</span>
 in the tables below.</strong>
 <p><span class="k">The buffered prefix.</span> A bulk receive first drains whatever of the
 value already landed in the read window out of the decoder and into the destination
-(<code>drain_into</code>: <span class="src">partition-server/src/lib.rs:5397</span> for a
-write at the PS, <span class="src">rpc/src/client.rs:2024</span> and
-<span class="src">:2132</span> for a pooled read on TCP and UCX,
-<span class="src">:1788</span> for a read into lent memory). That is one copy of at most
+(<code>drain_into</code>: <span class="src">partition-server/src/lib.rs <code>drain_bulk_writes</code></span> for a
+write at the PS, <span class="src">rpc/src/client.rs</span> <code>recv_value_pooled</code> and <code>recv_value_ucx</code> for a pooled read on TCP and UCX,
+<span class="src">rpc/src/client.rs</span> <code>read_loop</code> for a read into lent memory). That is one copy of at most
 one read window — ≤ 64 KiB, and 0.8 % of an 8 MiB value — but at exactly 64 KiB the prefix
 can be the whole value. Over UCX a value of 64 KiB or more travels beside the frame rather
 than on the stream, so there is usually nothing buffered to drain.</p>
 <p><span class="k">64 KiB is a floor, not a preference.</span> Below the cut every form
 falls back to the stream and the decoder: a UCX stream send is copied into a pool buffer
 whatever memh it carries (<code>ucx_send_staged</code>,
-<span class="src">transport/src/ucx/endpoint.rs:795</span>), and a TCP reply under the cut
+<span class="src">transport/src/ucx/endpoint.rs</span>), and a TCP reply under the cut
 is decoded whole and then copied into its destination (<code>bulk_fast_path</code>,
-<span class="src">rpc/src/client.rs:1667</span>). So each <span class="zero">0</span> below
+<span class="src">rpc/src/client.rs</span>). So each <span class="zero">0</span> below
 is a zero <em>at or above</em> 64 KiB.</p></div>
 
 <h2>2. The currency: who owns the memory</h2>
@@ -118,25 +117,25 @@ memory on TCP. <span class="src">transport/src/ucx/regpool.rs</span></p>
   (read data), <code>Staging</code> 20 % (bytes copied in to be sent), and a single
   thread may hold at most half of a use's share. The budgets exist to break a
   cross-process cycle: an append receive must never wait on read replies being fetched.
-  <span class="src">regpool.rs:927-943</span></li>
+  <span class="src">regpool.rs <code>enum Use</code>, <code>USE_SHARE</code></span></li>
   <li><span class="k"><code>RegBytes</code></span>: <code>PooledBuf::freeze</code> turns a
   buffer into bytes that carry their chunk's memh, so a UCX send hands UCX the
   registration instead of making it look the memory up. A slice keeps the memh; an empty
   slice drops it, so a memh never outlives its chunk.
-  <span class="src">regpool.rs:547</span></li>
+  <span class="src">regpool.rs</span></li>
   <li><span class="k"><code>Region</code> and <code>lend</code></span>: caller memory
   registered once and lent to a send or a receive without a copy, with a
   <code>Returned</code> future that resolves when the last clone is gone.
-  <span class="src">transport/src/lend.rs:35, :137</span></li>
+  <span class="src">transport/src/lend.rs</span></li>
   <li><span class="k"><code>Arena</code></span>: registered chunks outside the pool's cap
   and budgets, for values held long — the PS memory tier copies a value in once and every
-  later UCX send of it is unstaged. <span class="src">regpool.rs:876</span></li>
+  later UCX send of it is unstaged. <span class="src">regpool.rs</span></li>
   <li><span class="k"><code>RecvDest</code></span>: memory lent to exactly one receive,
   as an owned buffer. Its paired <code>Released</code> resolves <em>only</em> from the
   dest's <code>Drop</code>, which is the whole safety argument — compio keeps an owned
   buffer until a dropped read's completion lands, so "released" means nothing writes that
   memory any more. <code>RecvDest::owning</code> is the same loan over memory the receive
-  itself owns. <span class="src">transport/src/recv_dest.rs:47, :59, :93</span></li>
+  itself owns. <span class="src">transport/src/recv_dest.rs</span></li>
 </ul>
 
 <div class="note"><strong>UCX is never handed memory to register itself.</strong>
@@ -145,7 +144,7 @@ one: a value that carries a memh passes through, and any other is copied into a 
 buffer and sent with <em>that</em> buffer's memh. An unregistered value larger than a
 chunk is refused outright rather than handed over. The copy is counted
 (<code>am::staged_bytes()</code>, on the regpool log line and in
-<code>/metrics</code>). <span class="src">transport/src/ucx/am.rs:777, :815-836</span>
+<code>/metrics</code>). <span class="src">transport/src/ucx/am.rs <code>Staged::of</code>, <code>send_am</code></span>
 </div>
 
 <h2>3. The write path, hop by hop</h2>
@@ -169,12 +168,12 @@ value's integrity is the transport's plus the storage layer's.</p>
     (<code>Bytes</code>, <code>Vec&lt;u8&gt;</code>)</td>
     <td class="n"><span class="zero">0</span><br><span class="src">writev from it</span></td>
     <td class="n"><span class="cost">1</span><br><span class="src">staged</span></td>
-    <td class="src">ucx/am.rs:777</td></tr>
+    <td class="src">transport/src/ucx/am.rs <code>Staged::of</code></td></tr>
 
 <tr><td><span class="k">PS receives</span> a write of 64 KiB or more</td>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">partition-server/src/lib.rs:5288</td></tr>
+    <td class="src">partition-server/src/lib.rs <code>drain_bulk_writes</code></td></tr>
 
 <tr><td><span class="k">PS → EN</span> append, body segments that carry a memh
     (a value the PS received into a pool buffer)</td>
@@ -186,16 +185,16 @@ value's integrity is the transport's plus the storage layer's.</p>
     (an SST, a WAL batch)</td>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="cost">1 per replica</span></td>
-    <td class="src">transport/src/lib.rs:240-280</td></tr>
+    <td class="src">transport/src/lib.rs <code>post_frame_values</code></td></tr>
 
 <tr><td><span class="k">EN receives</span> the append</td>
     <td class="n"><span class="zero">0</span><sup>*</sup></td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">rpc/src/frame.rs:650, :673</td></tr>
+    <td class="src">rpc/src/frame.rs <code>read_window</code>, <code>finish_read</code></td></tr>
 
 <tr><td><span class="k">Memtable insert</span> of an inline value</td>
     <td class="n" colspan="2"><span class="cost">1</span>, deliberately</td>
-    <td class="src">partition-server/src/background.rs:2550</td></tr>
+    <td class="src">partition-server/src/background.rs <code>finish_write_batch</code></td></tr>
 </table>
 
 <p><sup>*</sup>On TCP the extent node reads into the frame decoder's <em>own</em> buffer
@@ -218,7 +217,7 @@ once: ~0.45× of a 1 MiB append per replica, ≤0.06× at 8 MiB.</p>
   <li>An unregistered body is cut into pieces of at most 4 MiB and staged a few at a time
   (window 4), so a 1 GiB SST to three replicas holds 3 × 4 × 4 MiB of staging rather than
   3 GiB. Registered pieces skip both the cut and the window.
-  <span class="src">rpc/src/frame.rs:384; transport/src/lib.rs:240-280</span></li>
+  <span class="src">rpc/src/frame.rs <code>encode_am_frame</code>; transport/src/lib.rs <code>post_frame_values</code></span></li>
 </ul>
 
 <h2>4. The read path, hop by hop</h2>
@@ -235,17 +234,17 @@ caller's expectation.</p>
 <tr><td>EN reads the value into a pool buffer and sends it as the frame's value</td>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="zero">0</span><br><span class="src">rendezvous, slab memh</span></td>
-    <td class="src">stream/src/extent_node.rs:3762</td></tr>
+    <td class="src">stream/src/extent_node.rs <code>build_read_future</code></td></tr>
 <tr><td>PS receives it (<code>read_value_into_pooled</code>) and passes it on as
     <code>pb.freeze()</code></td>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">stream/src/client.rs:5005</td></tr>
+    <td class="src">stream/src/client.rs <code>read_value_into_pooled</code></td></tr>
 <tr><td>PS builds the reply as two buffers, head and value, written by one
     <code>writev</code> / re-framed with the value beside it</td>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">partition-server/src/lib.rs:5248; rpc/src/am_frame.rs:91</td></tr>
+    <td class="src">partition-server/src/lib.rs <code>push_resp</code>; rpc/src/am_frame.rs <code>AmOut::reframe</code></td></tr>
 </table>
 
 <h3>4.2 Partition server to client</h3>
@@ -257,7 +256,7 @@ caller's expectation.</p>
     <td class="n"><span class="zero">0</span></td>
     <td class="n"><span class="zero">0</span></td>
     <td>The value stays in the pool buffer the read loop received it into.
-    <span class="src">rpc/src/client.rs:703</span></td></tr>
+    <span class="src">rpc/src/client.rs</span></td></tr>
 
 <tr><td><code>get</code></td>
     <td class="n"><span class="cost">1</span></td>
@@ -284,7 +283,7 @@ caller's expectation.</p>
     <td>TCP: received straight into the caller's memory
     (<code>call_into_dest</code>). UCX: <code>MSG_GET_AM</code>, the value lands in place
     with the region's memh.
-    <span class="src">rpc/src/client.rs:733; transport/src/ucx/am.rs:462</span></td></tr>
+    <span class="src">rpc/src/client.rs; transport/src/ucx/am.rs</span></td></tr>
 
 <tr><td>the same, memory <em>outside</em> any region</td>
     <td class="n"><span class="zero">0</span></td>
@@ -306,18 +305,18 @@ altogether.</p>
 <tr><td>UCX, memory inside a registered region — <code>MSG_READ_AM</code>, the node sends
     the value as the active message the client tagged</td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">stream/src/client.rs:622</td></tr>
+    <td class="src">stream/src/client.rs <code>read_extent_value_am</code></td></tr>
 <tr><td>UCX, memory outside a region — the same message, landed in a pool buffer</td>
     <td class="n"><span class="cost">1</span></td>
-    <td class="src">transport/src/ucx/am.rs:462</td></tr>
+    <td class="src">transport/src/ucx/am.rs <code>am::expect</code></td></tr>
 <tr><td>TCP — the same exact <code>MSG_READ</code>, received off the stream into
     <code>[ptr, ptr + length)</code></td>
     <td class="n"><span class="zero">0</span></td>
-    <td class="src">stream/src/client.rs:694</td></tr>
+    <td class="src">stream/src/client.rs <code>read_extent_value_into</code></td></tr>
 <tr><td>Either transport, value longer than the memory — the ordinary
     <code>MSG_READ</code></td>
     <td class="n"><span class="cost">1</span></td>
-    <td class="src">stream/src/client.rs:578</td></tr>
+    <td class="src">stream/src/client.rs <code>read_extent_value</code></td></tr>
 </table>
 
 <div class="note"><strong>Why lending caller memory is <code>unsafe</code>, and what it
@@ -328,7 +327,7 @@ writing memory the caller took back — which fails every other request on that 
 A caller whose future is dropped in ordinary operation must therefore not use it: those
 callers ask for memory of the receive's own (<code>call_into_owned</code>,
 <code>RecvDest::owning</code>), which is safe because nothing outside holds the
-allocation. <span class="src">rpc/src/client.rs:733, :759; recv_dest.rs:59</span></div>
+allocation. <span class="src">rpc/src/client.rs; recv_dest.rs</span></div>
 
 <h3>4.4 SST block cache miss</h3>
 
@@ -340,14 +339,15 @@ so the block needs memory of its own:</p>
   (<code>read_value_owned</code> → <code>call_into_owned</code>), so the value is put
   there as the frame is decoded and nothing is copied out of a pool buffer afterwards:
   one copy, the decode.
-  <span class="src">stream/src/client.rs:5022; stream/src/conn_pool.rs:307;
-  partition-server/src/sstable/reader.rs:355</span></li>
+  <span class="src">stream/src/client.rs <code>read_value_owned</code>;
+  stream/src/conn_pool.rs <code>call_into_owned</code>;
+  partition-server/src/sstable/reader.rs <code>read_block_via</code></span></li>
   <li><span class="k">UCX</span> — the owned form is taken only on TCP
   (<code>let owned = !runtime_transport_is_ucx()</code>,
-  <span class="src">stream/src/client.rs:5023</span>), so the reply is received into a pool
+  <span class="src">stream/src/client.rs</span>), so the reply is received into a pool
   buffer and copied into the block's memory. The copy does not disappear either way: a UCX
   receive into caller memory is not posted into it but copied in from the chunks UCX has
-  queued (<span class="src">rpc/src/client.rs:2045</span>).</li>
+  queued (<span class="src">rpc/src/client.rs <code>recv_value_into_dest</code></span>).</li>
 </ul>
 
 <h2>5. What the two transports do differently</h2>
