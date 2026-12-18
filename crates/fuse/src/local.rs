@@ -69,6 +69,9 @@ pub async fn local(state: &mut FsState, req: FsRequest, peers: &Peers) -> Option
         None => req,
     };
     let req = Box::pin(local_here(state, req, peers)).await?;
+    // A step above may have given the delegation up: the arms that write
+    // the batch first hand their request back, and the loss is theirs.
+    let req = answer_lost(&peers.deleg, req)?;
     // Served on another shard now (a directory delegated or written since
     // this request was routed here).
     if let Some(at) = peers.deleg.served_on(&req) {

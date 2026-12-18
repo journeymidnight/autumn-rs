@@ -669,6 +669,35 @@ fn a_new_file_grown_past_the_memory_cap_goes_to_the_store() {
     });
 }
 
+/// The request that asked for the batch is also the one that finds the
+/// file lost. `on_file`'s arms that write the batch first hand the request
+/// back, and for a name the directory's own shard owns there is no shard
+/// behind it whose entry would answer EIO: it falls through to the stored
+/// path, where the inode the refused batch never wrote is simply absent.
+#[test]
+fn the_setattr_that_loses_the_file_reports_it_on_the_directorys_own_shard() {
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (mgr, _dirs) = boot(288).await;
+        autumn_fuse::params().deleg_batch_delay_ms.set(60_000);
+        let m = mount(mgr).await;
+        let d = delegated_dir(&m, "d").await;
+        // Its inode is the directory's shard's, so nothing forwards it.
+        let name = (0..64).map(|i| format!("f{i}")).find(|n| autumn_fuse::shard::name_shard(d, OsStr::new(n), 4) == d % 4).expect("a name on the directory's shard");
+        let f = open_file(&m, d, &name).await;
+        write(&m, f, 0, b"lost".to_vec()).await;
+        assert_eq!(autumn_fs::state::ino_shard(f, 4), d % 4, "another shard answers for it");
+        // Every write of the batch this SETATTR asks for is refused, so the
+        // wait inside it is what loses the file.
+        ino_lease::release(&m.client, &m.id, d).await.expect("drop it at the partition");
+        // Else the heartbeat gave it up first and the entry check answers,
+        // which passes without the fix.
+        assert!(m.shards.delegations().held(d), "it was given up before the SETATTR");
+        let r = send(&m, |reply| FsRequest::SetAttr { ino: f, mode: None, uid: None, gid: None, size: Some(100 << 20), atime: None, mtime: None, reply }).await;
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("EIO")), "{:?}", r.map(|a| a.size));
+        close(&m, f).await;
+    });
+}
+
 /// A directory's fsync writes its batch.
 #[test]
 fn fsyncdir_writes_the_batch() {
