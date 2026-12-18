@@ -1972,7 +1972,7 @@ pub(crate) fn relocation_verdict(
     decide_relocation(
         in_range(&p.rg, user_key),
         p.inflight_write_keys.contains_key(&inflight_key_hash(user_key)),
-        mem.as_ref().map(|e| (e.op, e.value.as_slice())),
+        mem.as_ref().map(|e| (e.op, &e.value[..])),
         || newer_table_may_hold(&p.sst_readers, readers, user_key),
         scanned,
     )
@@ -2541,13 +2541,13 @@ pub(crate) async fn finish_write_batch(
                 *vp_value_bytes_ref += vp.len;
                 MemEntry {
                     op: entry.op | OP_VALUE_POINTER,
-                    value: vp.encode().to_vec(),
+                    value: Bytes::copy_from_slice(&vp.encode()),
                     expires_at: entry.expires_at,
                 }
             } else {
                 MemEntry {
                     op: entry.op,
-                    value: entry.value.to_vec(),
+                    value: Bytes::copy_from_slice(&entry.value),
                     expires_at: entry.expires_at,
                 }
             };
@@ -4694,7 +4694,7 @@ async fn gc_live_readers(
             .active
             .seek_user_key(user_key)
             .or_else(|| p.imm.iter().rev().find_map(|m| m.seek_user_key(user_key)))
-            .map(|e| (e.op, Bytes::from(e.value), e.expires_at));
+            .map(|e| (e.op, e.value, e.expires_at));
         let current = if mem.is_some() {
             mem
         } else {

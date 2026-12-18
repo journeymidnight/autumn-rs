@@ -826,7 +826,9 @@ impl ValuePointer {
 #[derive(Debug, Clone)]
 pub(crate) struct MemEntry {
     op: u8,
-    value: Vec<u8>,
+    /// Its own allocation (not a slice of a receive buffer); a hit clones a
+    /// reference, not the value.
+    value: Bytes,
     expires_at: u64,
 }
 
@@ -983,7 +985,7 @@ impl Memtable {
             .map(|(k, v)| IterItem {
                 key: k.0.clone(),
                 op: v.op,
-                value: v.value.clone(),
+                value: v.value.to_vec(),
                 expires_at: v.expires_at,
             })
             .collect()
@@ -1576,7 +1578,7 @@ mod bug1_wal_gap_tests {
             // Large value → the memtable holds only the VP pointer, not the value.
             let vp = MemEntry {
                 op: OP_VALUE_POINTER,
-                value: vec![0u8; 24],
+                value: vec![0u8; 24].into(),
                 expires_at: 0,
             };
             let mem_size = key.len() as u64 + 24 + 32; // what enqueue accounts for a VP entry
@@ -10374,13 +10376,13 @@ async fn recover_partition(
                         };
                         MemEntry {
                             op: (op & 0x7f) | OP_VALUE_POINTER,
-                            value: vp.encode().to_vec(),
+                            value: Bytes::copy_from_slice(&vp.encode()),
                             expires_at,
                         }
                     } else {
                         MemEntry {
                             op,
-                            value,
+                            value: value.into(),
                             expires_at,
                         }
                     };
@@ -12425,14 +12427,14 @@ mod tests {
                 k,
                 MemEntry {
                     op: 1,
-                    value: val.into_bytes(),
+                    value: val.into_bytes().into(),
                     expires_at: 0,
                 },
                 50,
             );
         }
         let got = mt.seek_user_key(b"key").expect("key should exist");
-        assert_eq!(got.value, b"value100", "should return newest version");
+        assert_eq!(&got.value[..], b"value100", "should return newest version");
     }
 
     // ── internal-key ordering with embedded 0x00 in user keys ────────────────
@@ -12456,16 +12458,16 @@ mod tests {
                 key_with_ts(uk, seq),
                 MemEntry {
                     op: 1,
-                    value: val.to_vec(),
+                    value: val.to_vec().into(),
                     expires_at: 0,
                 },
                 10,
             );
         }
         let got = mt.seek_user_key(b"a").expect("\"a\" must be found");
-        assert_eq!(got.value, b"shallow");
+        assert_eq!(&got.value[..], b"shallow");
         let got = mt.seek_user_key(b"a\x00b").expect("\"a\\0b\" must be found");
-        assert_eq!(got.value, b"deep");
+        assert_eq!(&got.value[..], b"deep");
     }
 
     #[test]
@@ -12483,7 +12485,7 @@ mod tests {
                 key_with_ts(uk, seq),
                 MemEntry {
                     op: 1,
-                    value: seq.to_string().into_bytes(),
+                    value: seq.to_string().into_bytes().into(),
                     expires_at: 0,
                 },
                 10,
@@ -12521,7 +12523,7 @@ mod tests {
                 key_with_ts(uk, seq),
                 MemEntry {
                     op: 1,
-                    value: val.to_vec(),
+                    value: val.to_vec().into(),
                     expires_at: 0,
                 },
                 10,
@@ -12550,7 +12552,7 @@ mod tests {
                 key_with_ts(format!("key{i:06}").as_bytes(), i + 1),
                 MemEntry {
                     op: 1,
-                    value: b"v".to_vec(),
+                    value: b"v".to_vec().into(),
                     expires_at: 0,
                 },
                 10,
@@ -12572,7 +12574,7 @@ mod tests {
             key_with_ts(b"k1", 1),
             MemEntry {
                 op: 1,
-                value: b"v1".to_vec(),
+                value: b"v1".to_vec().into(),
                 expires_at: 0,
             },
             100,
@@ -12582,7 +12584,7 @@ mod tests {
             key_with_ts(b"k2", 2),
             MemEntry {
                 op: 1,
-                value: b"v2".to_vec(),
+                value: b"v2".to_vec().into(),
                 expires_at: 0,
             },
             200,
@@ -12627,7 +12629,7 @@ mod tests {
                         k,
                         MemEntry {
                             op: 1,
-                            value: v,
+                            value: v.into(),
                             expires_at: 0,
                         },
                         64,
@@ -12680,13 +12682,13 @@ mod tests {
             k_final,
             MemEntry {
                 op: 1,
-                value: b"LAST".to_vec(),
+                value: b"LAST".to_vec().into(),
                 expires_at: 0,
             },
             64,
         );
         let got = mt.seek_user_key(b"final").expect("final key visible");
-        assert_eq!(got.value, b"LAST");
+        assert_eq!(&got.value[..], b"LAST");
     }
 
     // ── in_range tests ported from Go split algorithm tests ─────────────────
@@ -13434,7 +13436,7 @@ fn memtable_snapshot_cost_scales_with_memtable_not_page_size() {
                     key,
                     MemEntry {
                         op: 1,
-                        value: vec![b'v'; val_len],
+                        value: vec![b'v'; val_len].into(),
                         expires_at: 0,
                     },
                     (32 + val_len) as u64,
@@ -15428,7 +15430,7 @@ mod unsettled_delete_seed_tests {
         let m = Memtable::new();
         let entry = |op: u8| MemEntry {
             op,
-            value: vec![1; 24],
+            value: vec![1; 24].into(),
             expires_at: 0,
         };
         m.insert(key_with_ts(b"a", 1), entry(1), 1);

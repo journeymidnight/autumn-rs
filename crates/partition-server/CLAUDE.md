@@ -1307,6 +1307,19 @@ lookups (get, GC liveness) go through `lookup_in_sst_via`.
 `reader::window_tests::a_key_outside_the_range_is_skipped_even_on_a_bloom_false_positive`
 (red without the range check).
 
+### A memtable hit shares the value
+
+`MemEntry.value` is a `Bytes` with an allocation of its own: Phase 3 copies a
+received value in once (`Bytes::copy_from_slice`, so the memtable never pins a
+connection's receive buffer), recovery's replay hands its decoded `Vec` over,
+and a hit clones a reference. It was a `Vec<u8>` cloned on every hit, a
+malloc and a copy of the whole value: ~6.5% of the PS's samples serving 4 KiB
+reads from the memtable (TCP, 8 partitions, 16 x depth 8, bpftrace). One run
+each, alternating builds, write 5 s so the read set stays in the memtable:
+1.070M -> 1.101M reads/s at the same PS CPU (partition threads saturated).
+A flush still copies each value out (`snapshot_sorted` builds `IterItem`s
+with `Vec<u8>` values).
+
 ### SST on-demand paging + bounded block cache
 
 `SstReader` does NOT keep SST bytes resident: production readers (flush / compact
