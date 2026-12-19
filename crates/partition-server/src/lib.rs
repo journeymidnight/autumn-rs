@@ -400,7 +400,28 @@ impl CoalesceWindow {
 
 fn new_block_cache() -> std::sync::Arc<crate::sstable::BlockCache> {
     let cap = params().sst_block_cache_bytes.get();
-    std::sync::Arc::new(crate::sstable::BlockCache::new(cap))
+    std::sync::Arc::new(crate::sstable::BlockCache::new(cap, new_sst_arena()))
+}
+
+/// The PS's one arena: registered 256 MiB chunks, made on demand up to
+/// `--sst-arena-bytes`, outside the registered pool's cap and budgets. Two
+/// users share it, both working in units far above `BULK_MIN_BYTES`, which is
+/// why a memh on their memory is worth having:
+///
+/// * SST building (`SstBuilder::in_arena`) writes each `--sst-segment-bytes`
+///   segment into it, so the flush/compaction append to the extent nodes is
+///   sent as it lies instead of being copied into a pool buffer — one memcpy
+///   of every byte an SST holds, on the thread that sends it.
+/// * the block cache holds the blocks it keeps in it, so a GET served from a
+///   cached block hands UCX the value with the block's memh.
+///
+/// Sharing one arena is what keeps that bounded: the segments of the flushes
+/// in flight are transient and the cached blocks are not, so a single cap over
+/// both is the only figure an operator has to size. When it is full a segment
+/// is written on the heap and a block copied to the heap, each exactly as
+/// before — slower, never wrong.
+fn new_sst_arena() -> std::sync::Arc<autumn_transport::Arena> {
+    std::sync::Arc::new(autumn_transport::Arena::new(params().sst_arena_bytes.get()))
 }
 
 /// staleness predicate: has the live `sst_readers` set changed since a
@@ -1802,7 +1823,7 @@ pub(crate) struct FlushReq {
 
 pub(crate) struct RowAppendReq {
     /// The table's segments (`BuiltSst::segments`), appended as they are.
-    pub(crate) sst_segments: Vec<Bytes>,
+    pub(crate) sst_segments: Vec<autumn_transport::RegBytes>,
     /// `BuiltSst::crc` of those segments.
     pub(crate) sst_crc: u32,
     pub(crate) row_stream_id: u64,
@@ -6773,6 +6794,7 @@ async fn partition_thread_main(
         flush_req_rx,
         row_append_rx,
         row_invalidate_rx,
+        block_cache.arena_handle(),
     )
     .with_context(|| format!("spawn P-sst thread for partition {part_id}"))?;
     // wait for P-sst to confirm its runtime + StreamClient are live
@@ -11037,8 +11059,13 @@ async fn publish_freeze_checkpoint(part: &Rc<RefCell<PartitionData>>) -> Result<
 // SSTable building
 // ---------------------------------------------------------------------------
 
-pub(crate) fn build_sst(imm: &Memtable, vp_extent_id: u64, vp_offset: u64) -> (sstable::BuiltSst, u64) {
-    let mut builder = SstBuilder::new(vp_extent_id, vp_offset, imm.len());
+pub(crate) fn build_sst(
+    imm: &Memtable,
+    vp_extent_id: u64,
+    vp_offset: u64,
+    arena: Option<std::sync::Arc<autumn_transport::Arena>>,
+) -> (sstable::BuiltSst, u64) {
+    let mut builder = SstBuilder::new(vp_extent_id, vp_offset, imm.len()).in_arena(arena.clone());
     let mut last_seq = 0u64;
     imm.for_each(|ikey, me| {
         let ts = parse_ts(ikey);
@@ -11049,7 +11076,7 @@ pub(crate) fn build_sst(imm: &Memtable, vp_extent_id: u64, vp_offset: u64) -> (s
     });
     let wal_dead = imm.wal_dead.lock().clone();
     let mut builder = if builder.is_empty() {
-        SstBuilder::new(vp_extent_id, vp_offset, 0)
+        SstBuilder::new(vp_extent_id, vp_offset, 0).in_arena(arena)
     } else {
         builder
     };
@@ -11837,6 +11864,8 @@ fn spawn_sst_thread(
     flush_req_rx: mpsc::Receiver<FlushReq>,
     row_append_rx: mpsc::Receiver<RowAppendReq>,
     row_invalidate_rx: mpsc::Receiver<RowInvalidateBarrierReq>,
+    // The PS's arena (`new_sst_arena`), where this thread builds its SSTs.
+    arena: Option<std::sync::Arc<autumn_transport::Arena>>,
 ) -> std::io::Result<(std::thread::JoinHandle<()>, BulkReady)> {
     let (ready_tx, ready_rx) = futures::channel::oneshot::channel::<Result<()>>();
     let handle = std::thread::Builder::new()
@@ -11888,7 +11917,7 @@ fn spawn_sst_thread(
                     tracing::warn!(part_id, "P-sst ready signal dropped; exiting");
                     return;
                 }
-                flush_worker_loop(sst_sc, flush_req_rx, row_append_rx, row_invalidate_rx).await;
+                flush_worker_loop(sst_sc, flush_req_rx, row_append_rx, row_invalidate_rx, arena).await;
                 tracing::info!(part_id, "bulk thread exiting");
             });
         })?;
@@ -11910,6 +11939,7 @@ async fn flush_worker_loop(
     flush_req_rx: mpsc::Receiver<FlushReq>,
     row_append_rx: mpsc::Receiver<RowAppendReq>,
     row_invalidate_rx: mpsc::Receiver<RowInvalidateBarrierReq>,
+    arena: Option<std::sync::Arc<autumn_transport::Arena>>,
 ) {
     use futures::future::{select, Either};
 
@@ -11993,9 +12023,10 @@ async fn flush_worker_loop(
                     resp_tx,
                 } = req;
                 let sst_sc = sst_sc.clone();
+                let arena = arena.clone();
                 Some(Box::pin(async move {
                     let result =
-                        do_flush_on_bulk(&sst_sc, imm, vp_eid, vp_off, row_stream_id).await;
+                        do_flush_on_bulk(&sst_sc, imm, vp_eid, vp_off, row_stream_id, arena).await;
                     BulkCompletion::Flush { resp_tx, result }
                 }))
             }
@@ -12008,7 +12039,7 @@ async fn flush_worker_loop(
                 } = req;
                 let sst_sc = sst_sc.clone();
                 Some(Box::pin(async move {
-                    let segments = sst_segments.into_iter().map(Into::into).collect();
+                    let segments = sst_segments;
                     let result = sst_sc.append_segments_with_crc(row_stream_id, segments, sst_crc).await;
                     BulkCompletion::RowAppend { resp_tx, result }
                 }))
@@ -12110,14 +12141,15 @@ async fn do_flush_on_bulk(
     vp_eid: u64,
     vp_off: u64,
     row_stream_id: u64,
+    arena: Option<std::sync::Arc<autumn_transport::Arena>>,
 ) -> Result<(TableMeta, SstReader)> {
     let imm_clone = imm.clone();
-    let (sst, last_seq) = compio::runtime::spawn_blocking(move || build_sst(&imm_clone, vp_eid, vp_off))
+    let (sst, last_seq) = compio::runtime::spawn_blocking(move || build_sst(&imm_clone, vp_eid, vp_off, arena))
         .await
         .map_err(|_| anyhow::anyhow!("SSTable build task failed"))?;
 
     let sst_len = sst.len();
-    let segments = sst.segments.iter().cloned().map(Into::into).collect();
+    let segments = sst.segments.clone();
     let append_result = sst_sc.append_segments_with_crc(row_stream_id, segments, sst.crc()).await?;
     let estimated_size = sst_len;
     // A paged reader from the meta alone — blocks are served on demand from
@@ -12529,7 +12561,7 @@ mod tests {
                 10,
             );
         }
-        let (sst, _last_seq) = build_sst(&mt, 0, 0);
+        let (sst, _last_seq) = build_sst(&mt, 0, 0, None);
         let bytes = sst.to_bytes().to_vec();
         let reader = SstReader::from_bytes(bytes::Bytes::from(bytes)).expect("reader");
         for (uk, want) in [
@@ -12558,7 +12590,7 @@ mod tests {
                 10,
             );
         }
-        let (sst, _) = build_sst(&mt, 0, 0);
+        let (sst, _) = build_sst(&mt, 0, 0, None);
         let bytes = sst.to_bytes().to_vec();
         let reader = SstReader::from_bytes(bytes::Bytes::from(bytes)).expect("reader");
         let fp = (0..20_000u32)
@@ -14541,7 +14573,7 @@ mod invalidate_plumbing_tests {
             }).await.unwrap();
             drop((flush_tx, append_tx, barrier_tx));
             let (_, result) = futures::join!(
-                flush_worker_loop(sc, flush_rx, append_rx, barrier_rx),
+                flush_worker_loop(sc, flush_rx, append_rx, barrier_rx, None),
                 resp_rx,
             );
             assert!(

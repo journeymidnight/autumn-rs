@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use anyhow::{anyhow, Result};
-use bytes::Bytes;
 
 pub const BLOCK_SIZE_TARGET: usize = 64 * 1024; // 64 KB
 pub const MAX_ENTRIES_PER_BLOCK: usize = 1000;
@@ -226,8 +225,9 @@ impl MetaBlock {
 #[derive(Debug)]
 pub struct DecodedBlock {
     /// Raw block bytes (CRC-verified payload, without trailing CRC).
-    /// Stored as `Bytes` so value slices can be returned zero-copy.
-    pub data: Bytes,
+    /// A `RegBytes` so a value slice is zero-copy AND keeps the block's
+    /// registration: a GET served from a cached block hands UCX the memh.
+    pub data: autumn_transport::RegBytes,
     /// Byte offsets of each entry from the start of `data`.
     pub entry_offsets: Vec<u32>,
     /// The block's index key (`BlockOffset.key`), the base of its prefix
@@ -238,9 +238,9 @@ pub struct DecodedBlock {
 impl DecodedBlock {
     /// test helper — fabricate a minimal block for cache unit tests.
     #[cfg(test)]
-    pub fn test_dummy(data: Bytes) -> Self {
+    pub fn test_dummy(data: bytes::Bytes) -> Self {
         Self {
-            data,
+            data: data.into(),
             entry_offsets: vec![0],
             base_key: vec![],
         }
@@ -248,9 +248,10 @@ impl DecodedBlock {
 
     /// Decode a raw block (bytes from SSTable, including the entry_offsets footer and CRC).
     /// `base_key_hint` is the key from BlockOffset (the block's index key, from the MetaBlock).
-    /// `raw` is a `Bytes` slice from the SSTable data — the decoded block keeps a zero-copy
-    /// reference to it so value lookups don't require memcpy.
-    pub fn decode(raw: Bytes, base_key_hint: &[u8]) -> Result<Self> {
+    /// `raw` is a slice of the SSTable data — the decoded block keeps a
+    /// zero-copy reference to it so value lookups don't require memcpy, and
+    /// its memh, if the memory it came from carries one.
+    pub fn decode(raw: autumn_transport::RegBytes, base_key_hint: &[u8]) -> Result<Self> {
         if raw.len() < 8 {
             return Err(anyhow!("block too short: {} bytes", raw.len()));
         }
@@ -321,7 +322,7 @@ impl DecodedBlock {
     /// Decode the entry at index `idx` within this block.
     /// Returns (full_internal_key, op, value_bytes, expires_at).
     /// Value is returned as a zero-copy `Bytes` slice into the block data.
-    pub fn get_entry(&self, idx: usize) -> Result<(Vec<u8>, u8, Bytes, u64)> {
+    pub fn get_entry(&self, idx: usize) -> Result<(Vec<u8>, u8, autumn_transport::RegBytes, u64)> {
         let offset = self.entry_offsets[idx] as usize;
         let data = &self.data;
         if offset + EntryHeader::SIZE > data.len() {

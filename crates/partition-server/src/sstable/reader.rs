@@ -256,7 +256,7 @@ impl SstReader {
                 data.len()
             ));
         }
-        let block = Arc::new(DecodedBlock::decode(data.slice(start..end), &bo.key)?);
+        let block = Arc::new(DecodedBlock::decode(data.slice(start..end).into(), &bo.key)?);
         {
             let mut guard = self.block_cache.lock();
             if let Some(slot) = guard.get_mut(idx) {
@@ -352,7 +352,7 @@ impl SstReader {
         // it is read into memory of its own (copied out of a pool buffer on
         // UCX, where fresh memory would be registered on every miss).
         let raw = match sc
-            .read_value_owned(extent_id, abs, bo.block_len as u64)
+            .read_value_owned(extent_id, abs, bo.block_len as u64, cache.arena())
             .await
         {
             Ok(Some(raw)) => raw,
@@ -369,8 +369,9 @@ impl SstReader {
                     .read_bytes_from_extent(extent_id, abs, bo.block_len as u64)
                     .await?;
                 // Copied for the same reason: the reply may share its receive
-                // allocation with other frames.
-                Bytes::copy_from_slice(&raw)
+                // allocation with other frames. No memh — this path is the
+                // declined/failed one, not where a hot block comes from.
+                autumn_transport::RegBytes::from(Bytes::copy_from_slice(&raw))
             }
         };
         if raw.len() < bo.block_len as usize {
@@ -427,7 +428,7 @@ impl SstReader {
             tried.push(copy.source);
             // Copied: the good one is cached, and a reply may share its
             // receive allocation with other frames.
-            match DecodedBlock::decode(Bytes::copy_from_slice(&copy.bytes), &bo.key) {
+            match DecodedBlock::decode(Bytes::copy_from_slice(&copy.bytes).into(), &bo.key) {
                 Ok(b) => {
                     if good.is_none() {
                         good = Some((Arc::new(b), copy.source));
@@ -612,7 +613,7 @@ impl SstReader {
                 win.len()
             ));
         }
-        Ok(Arc::new(DecodedBlock::decode(win.slice(start..end), &bo.key)?))
+        Ok(Arc::new(DecodedBlock::decode(win.slice(start..end).into(), &bo.key)?))
     }
 
     /// Find the block index whose base key is <= `target_key` (internal-key
@@ -689,7 +690,7 @@ mod window_tests {
             )
             .await
             .unwrap();
-            let cache = crate::sstable::BlockCache::new(1 << 20);
+            let cache = crate::sstable::BlockCache::for_test(1 << 20);
             let got = crate::background::read_sst_entry_via(&r, &absent, &sc, &cache).await;
             assert!(matches!(got, Ok(None)), "{got:?}");
             // A key the corrupted block holds still fails: a read error is
@@ -698,6 +699,23 @@ mod window_tests {
             let got = crate::background::read_sst_entry_via(&r, crate::parse_key(&head), &sc, &cache).await;
             assert!(got.is_err(), "{got:?}");
         });
+    }
+
+    /// A value read out of a block is a slice of the block's own allocation,
+    /// never a copy of it — that is what carries a cached block's memh to the
+    /// GET reply over UCX. Checked by provenance, which holds on both
+    /// transports: the value's bytes lie inside the block's.
+    #[test]
+    fn a_blocks_value_is_a_slice_of_the_block_itself() {
+        let r = multi_block_reader();
+        let blk = r.read_block(0).expect("block 0");
+        let (_k, _op, value, _e) = blk.get_entry(0).expect("entry 0");
+        let base = blk.data.as_ptr() as usize;
+        let v = value.as_ptr() as usize;
+        assert!(
+            v >= base && v + value.len() <= base + blk.data.len(),
+            "the value must be a slice of the block, not a copy of it"
+        );
     }
 
     /// A key outside the table's range is never read, even when the bloom

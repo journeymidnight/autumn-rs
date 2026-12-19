@@ -1350,6 +1350,42 @@ the block's `Vec` belongs to the receive, so the value is put there once and
 nothing is copied out of a pool buffer afterwards. On UCX the reply still goes
 to a pool buffer and is copied out, because that memory is registered and a
 fresh `Vec` per miss is not ("UCX is never handed memory to register itself").
+**That copy lands in the PS's `autumn_transport::Arena`**
+(`BlockCache::arena`, passed to `read_value_owned`), so the block carries its
+chunk's memh: `DecodedBlock.data` is a `RegBytes` and `get_entry` returns a
+slice of it, which keeps the memh all the way to the reply. The
+arena is offered ONLY on UCX: on TCP the owned receive already puts the block
+in memory of its own, so copying into the arena would add back the very copy
+that path removes, and a memh means nothing there
+(`the_arena_is_offered_only_on_ucx`). Its 4 KiB granularity rounds a ~62 KiB
+block up to 64 KiB, so the blocks take a few percent more arena than the cache
+counts; past the arena a block is copied to the heap exactly as before.
+
+What the memh on a cached block does NOT buy is the reply to an ordinary GET:
+an inline value is at most `VALUE_THROTTLE` (4 KiB), and nothing sends a value
+that small as an active message except `MSG_GET_AM` (transport CLAUDE.md, "UCX
+is never handed memory" — measured: a 4 KiB perf-check read phase moves
+`am_staged_bytes_total` by zero). The blocks are in the arena because the PS
+has one arena and this is where its blocks belong, not for a copy on the GET
+path.
+
+**One arena, two users** (`--sst-arena-bytes`, `new_sst_arena`): the blocks the
+cache keeps and the segments of the SSTs being built ("SST segments"). Sizing
+it is the one figure an operator has to get right, because the two compete:
+cached blocks stay, so in steady state the cache holds its own cap
+(`--sst-block-cache-bytes`) of the arena forever, and what is left is what the
+builds in flight can use — a flush needs up to `--flush-mem-bytes` of it and a
+compaction output up to `--compact-max-sst-bytes`, times what runs at once
+(`--ps-bulk-inflight-cap`, `--major-compact-parallelism`). Set at or below the
+cache's cap, the builds get nothing and every SST is staged again. The default
+(1 GiB over a 512 MiB cache) covers the flushes and NOT a large compaction
+output, which falls back to the heap as before; raise it to cover those.
+Chunks are 256 MiB, made on demand, never unmapped, and pinned whole under UCX,
+OUTSIDE `--ucx-regpool-cap-bytes` and its budgets;
+`autumn_ps_sst_arena_used_bytes` is what is handed out and
+`autumn_ps_sst_arena_mapped_bytes` what has been mapped.
+The other three block decodes — the resident reader, the rot reread and the
+compaction window — carry no memh, as they did: none of their values is sent.
 A block holds at most 64 KiB of entries plus its footer (entry offsets, count,
 CRC), so a block of 4 KiB values is ~62 KiB. That is UNDER TCP's
 receive-into-pool threshold, so the frame is decoded whole either way and the
@@ -1614,13 +1650,54 @@ P-log: continuation (under publish_lock)
 
 ### SST segments (`--sst-segment-bytes`, 4 MiB)
 
-`SstBuilder` writes each block straight into a segment buffer (reserved once
-at the segment size, so it never grows by doubling), starts a new one at a
-block boundary once the segment can no longer take a whole block, so it stays
-within `--sst-segment-bytes` (1–128 MiB; only the last segment may grow, once,
-for the MetaBlock): over UCX a segment is then exactly one staged piece, where a
-segment a block over 4 MiB went as two (a review caught it), and `finish`
-returns `BuiltSst`: the segments, and the MetaBlock as a view into the last.
+`SstBuilder` writes each block straight into a segment buffer (taken once at
+the segment size, so it never grows by doubling), starts a new one at a block
+boundary once the segment can no longer take a whole block, so it stays within
+`--sst-segment-bytes` (1–128 MiB): over UCX a segment is then one piece, where
+a segment a block over 4 MiB went as two (a review caught it), and `finish`
+returns `BuiltSst`: the segments, the last of which is the MetaBlock and the
+4-byte length that closes the table, with `meta` a view into it.
+
+**The segments are written into the PS's arena** (`SstBuilder::in_arena`, the
+one the block cache shares — "SST on-demand paging"), so each leaves with its
+chunk's memh and the append to the extent nodes is sent as it lies. Without it
+every byte of every SST is copied once more at the UCX send (`Staged::of`,
+transport CLAUDE.md "UCX is never handed memory"): a segment is ordinary heap
+memory far above `BULK_MIN_BYTES`, so it goes as a frame value and the staging
+copy covers all of it, on the thread that sends it. Two consequences of arena
+memory not being able to grow:
+- the MetaBlock gets a **segment of its own** rather than extending the last
+  data segment. It carries the bloom and the block index, so it can be larger
+  than a data segment; appended to the open one it would have forced that
+  segment back onto the heap. Every segment boundary is now a block boundary
+  (`segments_join_into_the_same_table`).
+- a block larger than a whole segment — legal: a single key is not bounded by
+  `--sst-segment-bytes` — is written past the buffer taken for it, so that
+  segment **spills to the heap** (`Seg::spill`, one copy of what it held) and
+  is staged like any other heap value
+  (`a_block_larger_than_a_segment_spills_to_the_heap`, red without the spill).
+The arena is offered on UCX only (a memh means nothing on TCP), and a segment
+it has no room for is built on the heap, so the fallback is exactly what this
+did before it — sizing the arena trades memory for copies, never correctness.
+
+**What a build costs the arena**: its data segments at FULL
+`--sst-segment-bytes` each, not their byte length. `freeze` slices the view, so
+a segment holds the whole buffer it was given until its append completes and
+the `RegBytes` drops. Closed segments are filled to within one block of their
+size, so only the last is loose: a table costs about its own size, rounded up
+by at most one segment. `Arena::used_bytes` is that figure live
+(`autumn_ps_sst_arena_used_bytes`, beside the chunk-granular
+`..._mapped_bytes`); it is what `--sst-arena-bytes` is sized against, and what
+the tests assert, since `mapped_bytes` jumps to a whole 256 MiB chunk on the
+first allocation and so cannot tell one arena-backed segment from all of them.
+Tests: `segments_are_written_into_the_arena` (every segment's full allocation
+in use, and the arena empty again once the table drops),
+`an_arena_that_fills_mid_table_leaves_the_rest_on_the_heap` (mixed `Reg` and
+`Heap` segments in one table, byte-exact),
+`an_empty_builder_closes_its_table_from_the_arena`,
+`a_full_arena_leaves_the_table_on_the_heap`. The first three go red together
+when `Seg::start` is cut off from the arena, and every non-arena builder test
+stays green — that ablation is what makes them discriminate.
 Flush and compaction append the segments as they are (`append_segments`;
 compaction through P-sst's `RowAppendReq.sst_segments`) and open the reader
 from the meta alone (`open_paged_from_meta`, the recovery path's), so no

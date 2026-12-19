@@ -53,10 +53,17 @@ impl Inner {
 pub struct BlockCache {
     inner: Mutex<Inner>,
     cap_bytes: usize,
+    /// The PS's one arena (`crate::new_sst_arena`), shared with SST building:
+    /// a block read on UCX lands here, so a GET served from a cached block
+    /// hands UCX the value with its chunk's memh instead of being staged.
+    /// 4 KiB granularity wastes a few percent of a ~62 KiB block, so the arena
+    /// can run out before the cache does; then a block is copied to the heap,
+    /// exactly as before.
+    arena: Arc<autumn_transport::Arena>,
 }
 
 impl BlockCache {
-    pub fn new(cap_bytes: usize) -> Self {
+    pub fn new(cap_bytes: usize, arena: Arc<autumn_transport::Arena>) -> Self {
         Self {
             inner: Mutex::new(Inner {
                 map: HashMap::new(),
@@ -66,11 +73,45 @@ impl BlockCache {
                 misses: 0,
             }),
             cap_bytes,
+            arena,
         }
+    }
+
+    /// A cache with an arena that holds nothing, for tests: none of them
+    /// reaches the arena (it is offered on UCX only).
+    #[cfg(test)]
+    pub fn for_test(cap_bytes: usize) -> Self {
+        Self::new(cap_bytes, Arc::new(autumn_transport::Arena::new(0)))
     }
 
     pub fn cap_bytes(&self) -> usize {
         self.cap_bytes
+    }
+
+    /// `Some` only on UCX: on TCP a block is received straight into memory of
+    /// its own and nothing is registered, so copying it into the arena would
+    /// add the one copy this path exists to avoid.
+    pub fn arena(&self) -> Option<&autumn_transport::Arena> {
+        autumn_rpc::runtime_transport_is_ucx().then_some(&self.arena)
+    }
+
+    /// The same arena for a caller that keeps it past a borrow: an SST
+    /// builder, which runs in the blocking pool (`SstBuilder::in_arena`).
+    /// `None` on TCP, for the reason above.
+    pub fn arena_handle(&self) -> Option<Arc<autumn_transport::Arena>> {
+        autumn_rpc::runtime_transport_is_ucx().then(|| self.arena.clone())
+    }
+
+    /// Bytes the shared arena has mapped, for `/metrics`.
+    /// Bytes of the arena handed out right now: the blocks held plus the
+    /// segments of the builds in flight. What `--sst-arena-bytes` is sized
+    /// against; `arena_mapped_bytes` only counts chunks, which never go back.
+    pub fn arena_used_bytes(&self) -> usize {
+        self.arena.used_bytes()
+    }
+
+    pub fn arena_mapped_bytes(&self) -> usize {
+        self.arena.mapped_bytes()
     }
 
     pub fn get(&self, key: (u64, u64)) -> Option<Arc<DecodedBlock>> {
@@ -154,7 +195,7 @@ mod tests {
 
     #[test]
     fn bounded_eviction_and_invalidate() {
-        let c = BlockCache::new(100);
+        let c = BlockCache::for_test(100);
         for i in 0..20u64 {
             c.insert((1, i), blk(), 10);
         }
@@ -173,7 +214,7 @@ mod tests {
     #[test]
     fn a_hot_set_survives_a_stream_of_cold_blocks() {
         const CAP: usize = 512;
-        let c = BlockCache::new(CAP);
+        let c = BlockCache::for_test(CAP);
         let mut cold = 0u64;
         for _ in 0..CAP {
             c.insert((1, cold), blk(), 1);
@@ -195,5 +236,18 @@ mod tests {
         assert_eq!(misses, 0, "hot blocks missed after warm-up");
         let (bytes, n, _, _) = c.stats();
         assert!(bytes <= CAP && n <= CAP);
+    }
+
+    /// On TCP a block is received straight into memory of its own, so the
+    /// arena must stay out of that path: copying into it would ADD the copy
+    /// the owned receive exists to avoid, and a memh means nothing there.
+    #[test]
+    fn the_arena_is_offered_only_on_ucx() {
+        let c = BlockCache::for_test(1 << 20);
+        assert_eq!(
+            c.arena().is_some(),
+            autumn_rpc::runtime_transport_is_ucx(),
+            "the arena is offered exactly when the runtime transport is UCX"
+        );
     }
 }

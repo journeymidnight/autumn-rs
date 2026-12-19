@@ -767,7 +767,7 @@ async fn compare(req: &Conditional, part: &Rc<RefCell<PartitionData>>) -> Result
 async fn sst_lookup_paged_retry(
     part: &Rc<RefCell<PartitionData>>,
     key: &[u8],
-) -> Result<Option<(u8, Bytes, u64)>, (StatusCode, String)> {
+) -> Result<Option<(u8, autumn_transport::RegBytes, u64)>, (StatusCode, String)> {
     let mut attempt = 0u32;
     'sst_lookup: loop {
         attempt += 1;
@@ -856,7 +856,7 @@ async fn get_value_inner(
     if found.is_none() {
         if let Some((op, v, e)) = sst_lookup_paged_retry(part, &req.key).await? {
             source = 3;
-            found = Some((op, v.into(), e));
+            found = Some((op, v, e));
         }
     }
     let p = part.borrow();
@@ -1095,14 +1095,17 @@ fn mem_tier_get(p: &PartitionData, key: &[u8]) -> Option<(u8, autumn_transport::
 pub(crate) async fn lookup_live(
     part: &Rc<RefCell<PartitionData>>,
     key: &[u8],
-) -> Result<Option<(u8, Bytes)>, (StatusCode, String)> {
+) -> Result<Option<(u8, autumn_transport::RegBytes)>, (StatusCode, String)> {
     // Borrow released before the SST lookup's awaits (note 15).
     let mut found = {
         let p = part.borrow();
-        mem_tier_get(&p, key).map(|(op, v, e)| (op, v.into_bytes(), e)).or_else(|| lookup_in_memtable(&p.active, key)).or_else(|| {
+        let from_mem = |r: Option<(u8, Bytes, u64)>| {
+            r.map(|(op, v, e)| (op, autumn_transport::RegBytes::from(v), e))
+        };
+        mem_tier_get(&p, key).or_else(|| from_mem(lookup_in_memtable(&p.active, key))).or_else(|| {
             for imm in p.imm.iter().rev() {
                 if let Some(r) = lookup_in_memtable(imm, key) {
-                    return Some(r);
+                    return from_mem(Some(r));
                 }
             }
             None

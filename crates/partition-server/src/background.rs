@@ -3132,7 +3132,7 @@ async fn checkpoint_and_truncate_row_prefix(
 async fn compact_row_append(
     row_append_tx: &futures::channel::mpsc::Sender<crate::RowAppendReq>,
     row_stream_id: u64,
-    sst_segments: Vec<Bytes>,
+    sst_segments: Vec<autumn_transport::RegBytes>,
     sst_crc: u32,
 ) -> Result<autumn_stream::AppendResult> {
     let (resp_tx, resp_rx) = futures::channel::oneshot::channel();
@@ -3348,7 +3348,12 @@ pub(crate) async fn do_compact(
         tbls.iter().map(|t| t.len).sum(),
         max_chunk as u64,
     );
-    let mut current_builder = SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys);
+    // Outputs are built in the PS's arena (shared with the block cache), so
+    // each segment leaves with its chunk's memh and the append to the extent
+    // nodes is not staged into a pool buffer.
+    let arena = part.borrow().block_cache.arena_handle();
+    let mut current_builder =
+        SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys).in_arena(arena.clone());
     let mut chunk_last_seq: u64 = 0;
     let mut prev_user_key: Option<Vec<u8>> = None;
     let mut entries_kept = 0usize;
@@ -3447,7 +3452,7 @@ pub(crate) async fn do_compact(
             // `last_chunk_idx` was the only chunk to call set_discards).
             let builder = std::mem::replace(
                 &mut current_builder,
-                SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys),
+                SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys).in_arena(arena.clone()),
             );
             output_bytes += emit_compact_chunk(
                 builder,
@@ -3513,7 +3518,7 @@ pub(crate) async fn do_compact(
         let input_seq = tbls.iter().map(|t| t.last_seq).max().unwrap_or(0);
         let mut builder = std::mem::replace(
             &mut current_builder,
-            SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys),
+            SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys).in_arena(arena.clone()),
         );
         builder.set_discards(discards.clone());
         builder.cover_seq(input_seq);
@@ -4694,7 +4699,7 @@ async fn gc_live_readers(
             .active
             .seek_user_key(user_key)
             .or_else(|| p.imm.iter().rev().find_map(|m| m.seek_user_key(user_key)))
-            .map(|e| (e.op, e.value, e.expires_at));
+            .map(|e| (e.op, autumn_transport::RegBytes::from(e.value), e.expires_at));
         let current = if mem.is_some() {
             mem
         } else {
@@ -4857,7 +4862,7 @@ pub(crate) async fn lookup_in_sst_via(
     user_key: &[u8],
     sc: &Rc<StreamClient>,
     cache: &crate::sstable::BlockCache,
-) -> Result<Option<(u8, Bytes, u64)>> {
+) -> Result<Option<(u8, autumn_transport::RegBytes, u64)>> {
     if !reader.may_contain(user_key) {
         return Ok(None);
     }
@@ -4870,7 +4875,7 @@ pub(crate) async fn read_sst_entry_via(
     user_key: &[u8],
     sc: &Rc<StreamClient>,
     cache: &crate::sstable::BlockCache,
-) -> Result<Option<(u8, Bytes, u64)>> {
+) -> Result<Option<(u8, autumn_transport::RegBytes, u64)>> {
     let target = key_with_ts(user_key, u64::MAX);
     let block_idx = reader.find_block_for_key(&target);
     let block = reader.read_block_via(block_idx, sc, cache).await?;
@@ -4916,7 +4921,7 @@ pub(crate) async fn read_sst_entry_via(
 /// next-block hop) — the production paths are its specialised siblings
 /// `lookup_in_sst_seq_opt` / `lookup_in_sst_via`, which mirror this logic.
 #[cfg(test)]
-pub(crate) fn lookup_in_sst(reader: &SstReader, user_key: &[u8]) -> Option<(u8, Bytes, u64)> {
+pub(crate) fn lookup_in_sst(reader: &SstReader, user_key: &[u8]) -> Option<(u8, autumn_transport::RegBytes, u64)> {
     if !reader.may_contain(user_key) {
         return None;
     }
@@ -5343,7 +5348,7 @@ mod lookup_block_boundary_tests {
             )
             .await
             .unwrap();
-            let cache = crate::sstable::BlockCache::new(1 << 20);
+            let cache = crate::sstable::BlockCache::for_test(1 << 20);
             for i in 0..n {
                 let uk = format!("k{i:06}").into_bytes();
                 let got = lookup_in_sst_via(&reader, &uk, &sc, &cache).await.unwrap();

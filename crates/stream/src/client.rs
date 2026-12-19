@@ -5019,14 +5019,28 @@ impl StreamClient {
     /// received into memory of the value's own (`ConnPool::call_into_owned`),
     /// so keeping it costs no copy out of a pool buffer; on UCX, and for an EC
     /// shard, the value comes into a pool buffer and is copied out.
-    pub async fn read_value_owned(&self, extent_id: u64, offset: u64, length: u64) -> Result<Option<Bytes>> {
+    ///
+    /// `arena` is where that copy lands: a value copied into it carries its
+    /// chunk's memh, so the caller can send it on without staging. `None`, or
+    /// an arena with no room, copies to the heap as before.
+    pub async fn read_value_owned(
+        &self,
+        extent_id: u64,
+        offset: u64,
+        length: u64,
+        arena: Option<&autumn_transport::Arena>,
+    ) -> Result<Option<autumn_transport::RegBytes>> {
         let owned = !autumn_rpc::runtime_transport_is_ucx();
         Ok(match self.read_value_bulk(extent_id, offset, length, owned).await? {
             // A reply shorter than asked for is the copy path's to report
             // (`READ_EXACT` never answers one under `CODE_OK`); slicing it
             // here would abort the process.
-            Some(BulkValue::Pooled(pb, n)) => pb.filled().get(..n).map(Bytes::copy_from_slice),
-            Some(BulkValue::Owned(b)) => Some(b),
+            Some(BulkValue::Pooled(pb, n)) => pb.filled().get(..n).map(|v| {
+                arena
+                    .and_then(|a| a.copy_in(v))
+                    .unwrap_or_else(|| Bytes::copy_from_slice(v).into())
+            }),
+            Some(BulkValue::Owned(b)) => Some(b.into()),
             None => None,
         })
     }

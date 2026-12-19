@@ -848,11 +848,14 @@ fn alloc_slow(need: usize, units: u32) -> Option<PooledBuf> {
     None
 }
 
-/// Registered memory for values held long (the PS memory tier), apart from
-/// the pool: chunks of `MAX_CHUNK_BYTES`, made on demand up to the arena's own
-/// cap, outside the pool's cap and budgets. A value is copied in once and
-/// leaves with its chunk's memh, so a UCX send of it is not copied again
-/// (`Staged::of`). Chunks are never freed while the arena lives.
+/// Registered memory apart from the pool, for values held long (the PS memory
+/// tier, its cached SST blocks) and for buffers a sender fills itself (its SST
+/// segments): chunks of `MAX_CHUNK_BYTES`, made on demand up to the arena's
+/// own cap, outside the pool's cap and budgets. Memory taken from it leaves
+/// with its chunk's memh, so a UCX send of it is not copied again
+/// (`Staged::of`). Chunks are never freed while the arena lives. A cap of 0
+/// makes none at all: every request answers `None` and the caller uses the
+/// memory it would have used without an arena.
 pub struct Arena {
     cap: usize,
     chunks: Mutex<ArenaChunks>,
@@ -874,15 +877,20 @@ impl Arena {
     /// `value` copied into the arena, or `None` when no chunk has room for it
     /// and the cap allows no new one (or the mapping failed).
     pub fn copy_in(&self, value: &[u8]) -> Option<RegBytes> {
-        if value.is_empty() || value.len() > MAX_CHUNK_BYTES {
-            return None;
-        }
         let mut pb = self.alloc(value.len())?;
         pb.dest_mut().copy_from_slice(value);
         Some(pb.freeze())
     }
 
-    fn alloc(&self, need: usize) -> Option<PooledBuf> {
+    /// `need` bytes of the arena to write into, or `None` when no chunk has
+    /// room and the cap allows no new one. `freeze` turns the result into a
+    /// `RegBytes` carrying the chunk's memh, so a UCX send of it is not
+    /// staged; a caller that fills less than it asked for slices the value
+    /// down (`slice` keeps the memh).
+    pub fn alloc(&self, need: usize) -> Option<PooledBuf> {
+        if need == 0 || need > MAX_CHUNK_BYTES || self.cap == 0 {
+            return None;
+        }
         let units = need.div_ceil(UNIT) as u32;
         let mut chunks = self.chunks.lock().unwrap();
         let n = chunks.list.len();
@@ -915,6 +923,15 @@ impl Arena {
     /// Bytes of the chunks made so far.
     pub fn mapped_bytes(&self) -> usize {
         self.chunks.lock().unwrap().list.len() * MAX_CHUNK_BYTES
+    }
+
+    /// Bytes handed out and not yet given back, rounded up to `UNIT` each.
+    /// What an operator sizes the arena against (`mapped_bytes` only says how
+    /// many chunks exist, and chunks are never unmapped), and what a test
+    /// asks to see that memory really came from here and really went back.
+    pub fn used_bytes(&self) -> usize {
+        let chunks = self.chunks.lock().unwrap();
+        chunks.list.iter().map(|c| c.used_units.load(Ordering::Relaxed) * UNIT).sum()
     }
 }
 

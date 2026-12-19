@@ -20,9 +20,12 @@ use super::format::{
 ///   [Block 0][Block 1]...[Block N][MetaBlock bytes][meta_len: u32 LE]
 pub struct SstBuilder {
     /// Full segments: runs of whole blocks, each at least `segment_bytes`.
-    segments: Vec<Vec<u8>>,
+    segments: Vec<Seg>,
     /// The segment being written; the open block is its tail from `block_start`.
-    seg: Vec<u8>,
+    seg: Seg,
+    /// Where each segment is written: the PS's arena (registered, so the
+    /// append carries a memh) or the heap. `None` on TCP and in tests.
+    arena: Option<std::sync::Arc<autumn_transport::Arena>>,
     block_start: usize,
     segment_bytes: usize,
     block_offsets: Vec<BlockOffset>,
@@ -60,7 +63,8 @@ impl SstBuilder {
     pub fn new(vp_extent_id: u64, vp_offset: u64, expected_keys: usize) -> Self {
         SstBuilder {
             segments: Vec::new(),
-            seg: Vec::new(),
+            seg: Seg::Unstarted,
+            arena: None,
             block_start: 0,
             segment_bytes: crate::params().sst_segment_bytes.get(),
             block_offsets: Vec::new(),
@@ -81,6 +85,16 @@ impl SstBuilder {
             #[cfg(test)]
             first_key_index: false,
         }
+    }
+
+    /// Write the segments into `arena` (the PS's, shared with the block
+    /// cache), so each leaves with its chunk's memh and the append to the
+    /// extent nodes is not staged into a pool buffer. The arena is offered
+    /// only on UCX — on TCP a memh means nothing and the segments stay on the
+    /// heap. A segment the arena has no room for falls back to the heap.
+    pub fn in_arena(mut self, arena: Option<std::sync::Arc<autumn_transport::Arena>>) -> Self {
+        self.arena = arena;
+        self
     }
 
     #[cfg(test)]
@@ -126,11 +140,11 @@ impl SstBuilder {
         {
             self.finish_block();
         }
-        if self.seg.capacity() == 0 {
-            // Once per segment, so it does not grow by doubling (each doubling
-            // copies everything written so far); only the last may grow once,
-            // for the MetaBlock.
-            self.seg.reserve(self.segment_bytes);
+        if self.seg.is_unstarted() {
+            // One buffer per segment, taken at its full size: arena memory
+            // cannot grow, and a heap `Vec` that grew by doubling would copy
+            // everything written so far at each step.
+            self.seg = Seg::start(self.arena.as_deref(), self.segment_bytes);
         }
 
         // Track metadata
@@ -226,17 +240,25 @@ impl SstBuilder {
         };
         let meta_bytes = meta.encode();
         let meta_len = meta_bytes.len() as u32;
-        let meta_at = self.seg.len();
-        self.seg.extend_from_slice(&meta_bytes);
-        // Trailer: meta_len (4 bytes LE). Used by reader to locate the MetaBlock.
-        self.seg.extend_from_slice(&meta_len.to_le_bytes());
-        let last = Bytes::from(std::mem::take(&mut self.seg));
-        let meta = last.slice(meta_at..meta_at + meta_bytes.len());
-        let mut segments: Vec<Bytes> = self.segments.drain(..).map(Bytes::from).collect();
+        let mut segments: Vec<autumn_transport::RegBytes> =
+            self.segments.drain(..).map(Seg::freeze).collect();
+        let open = std::mem::replace(&mut self.seg, Seg::Unstarted);
+        if open.len() > 0 {
+            segments.push(open.freeze());
+        }
+        // The MetaBlock and the trailer (meta_len, 4 bytes LE, where the
+        // reader finds it) close the table in a segment of their own: the
+        // MetaBlock carries the bloom and the block index, so it can be larger
+        // than a data segment, and an arena buffer cannot grow.
+        let mut tail = Seg::start(self.arena.as_deref(), meta_bytes.len() + 4);
+        tail.extend_from_slice(&meta_bytes);
+        tail.extend_from_slice(&meta_len.to_le_bytes());
+        let last = tail.freeze();
+        let meta = Bytes::clone(&last).slice(..meta_bytes.len());
         segments.push(last);
         // Every caller finishes in the blocking pool, so this scan stays off
         // the partition and SST threads; the append reuses it.
-        let crc = segments.iter().fold(0, |c, s| crc32c::crc32c_append(c, s));
+        let crc = segments.iter().fold(0, |c, s| crc32c::crc32c_append(c, &s[..]));
         BuiltSst { segments, meta, crc }
     }
 
@@ -258,7 +280,7 @@ impl SstBuilder {
         self.seg.extend_from_slice(&num.to_le_bytes());
 
         // CRC32C over everything so far (entries + offsets + num_entries)
-        let crc = crc32c::crc32c(&self.seg[self.block_start..]);
+        let crc = crc32c::crc32c(self.seg.tail(self.block_start));
         self.seg.extend_from_slice(&crc.to_le_bytes());
 
         let block_len = self.block_len() as u32;
@@ -275,15 +297,104 @@ impl SstBuilder {
         // Closed while it can no longer take a whole block, so it stays within
         // `segment_bytes` (a UCX send cuts anything larger into pieces).
         if self.seg.len() + MAX_BLOCK_BYTES > self.segment_bytes {
-            self.segments.push(std::mem::take(&mut self.seg));
+            self.segments.push(std::mem::replace(&mut self.seg, Seg::Unstarted));
         }
         self.block_start = self.seg.len();
     }
 }
 
+/// One segment under construction. `Reg` is arena memory, written through a
+/// cursor of our own because the whole allocation reads as filled; `Heap` is a
+/// plain `Vec`, which is what a builder with no arena, and one whose arena is
+/// full, uses. A write that would pass the end of an arena buffer spills the
+/// segment to the heap rather than being refused: a block holding one key
+/// larger than `--sst-segment-bytes` is legal and must still be written.
+enum Seg {
+    /// Nothing written yet and no buffer taken (the old `capacity() == 0`).
+    Unstarted,
+    Reg {
+        buf: autumn_transport::PooledBuf,
+        len: usize,
+    },
+    Heap(Vec<u8>),
+}
+
+impl Seg {
+    fn len(&self) -> usize {
+        match self {
+            Seg::Unstarted => 0,
+            Seg::Reg { len, .. } => *len,
+            Seg::Heap(v) => v.len(),
+        }
+    }
+
+    fn is_unstarted(&self) -> bool {
+        matches!(self, Seg::Unstarted)
+    }
+
+    /// Take `want` bytes of `arena`, or a heap buffer reserved once at that
+    /// size (so it never grows by doubling, which copies everything written).
+    fn start(arena: Option<&autumn_transport::Arena>, want: usize) -> Seg {
+        match arena.and_then(|a| a.alloc(want)) {
+            Some(buf) => Seg::Reg { buf, len: 0 },
+            None => Seg::Heap(Vec::with_capacity(want)),
+        }
+    }
+
+    /// Move an arena segment's bytes to the heap, for a write past its end.
+    fn spill(&mut self, extra: usize) {
+        if let Seg::Reg { buf, len } = self {
+            let mut v = Vec::with_capacity(*len + extra);
+            v.extend_from_slice(&buf.filled()[..*len]);
+            *self = Seg::Heap(v);
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if let Seg::Reg { buf, len } = self {
+            if *len + bytes.len() > buf.cap() {
+                self.spill(bytes.len());
+            } else {
+                buf.dest_mut()[*len..*len + bytes.len()].copy_from_slice(bytes);
+                *len += bytes.len();
+                return;
+            }
+        }
+        match self {
+            Seg::Heap(v) => v.extend_from_slice(bytes),
+            // `start` is called before the first write of every segment.
+            Seg::Unstarted => unreachable!("a segment is started before it is written"),
+            Seg::Reg { .. } => unreachable!("spilled just above"),
+        }
+    }
+
+    fn push(&mut self, byte: u8) {
+        self.extend_from_slice(&[byte]);
+    }
+
+    /// The bytes from `from` to the end, for the open block's CRC.
+    fn tail(&self, from: usize) -> &[u8] {
+        match self {
+            Seg::Unstarted => &[],
+            Seg::Reg { buf, len } => &buf.filled()[from..*len],
+            Seg::Heap(v) => &v[from..],
+        }
+    }
+
+    /// The segment as a value: arena memory keeps its chunk's memh (`slice`
+    /// carries it), heap memory carries none and is staged at a UCX send.
+    fn freeze(self) -> autumn_transport::RegBytes {
+        match self {
+            Seg::Unstarted => autumn_transport::RegBytes::default(),
+            Seg::Reg { buf, len } => buf.freeze().slice(..len),
+            Seg::Heap(v) => Bytes::from(v).into(),
+        }
+    }
+}
+
 /// A finished SSTable: `segments` in order are its bytes.
 pub struct BuiltSst {
-    pub segments: Vec<Bytes>,
+    pub segments: Vec<autumn_transport::RegBytes>,
     /// The MetaBlock (without the trailing length), a view into the last segment.
     meta: Bytes,
     /// crc32c of the segments in order: the append's payload crc.
@@ -308,11 +419,11 @@ impl BuiltSst {
     #[cfg(test)]
     pub fn to_bytes(&self) -> Bytes {
         if let [one] = self.segments.as_slice() {
-            return one.clone();
+            return Bytes::clone(one);
         }
         let mut all = Vec::with_capacity(self.len() as usize);
         for s in &self.segments {
-            all.extend_from_slice(s);
+            all.extend_from_slice(&s[..]);
         }
         Bytes::from(all)
     }
@@ -520,22 +631,34 @@ mod tests {
             }
             b.finish()
         };
-        let whole = build(Some(64 << 20)); // one segment for this table
+        let whole = build(Some(64 << 20)); // the blocks in one segment
         let cut = build(Some(1 << 20));
-        assert_eq!(whole.segments.len(), 1);
-        assert!(cut.segments.len() >= 4, "{} segments", cut.segments.len());
+        // The MetaBlock closes the table in a segment of its own, so a table's
+        // blocks are followed by exactly one more segment.
+        assert_eq!(whole.segments.len(), 2);
+        assert!(cut.segments.len() >= 5, "{} segments", cut.segments.len());
         assert_eq!(cut.to_bytes(), whole.to_bytes());
         // The append's payload crc is the table's, however it was cut.
         assert_eq!(cut.crc(), crc32c::crc32c(&whole.to_bytes()));
         assert_eq!(whole.crc(), cut.crc());
         let meta = MetaBlock::decode(cut.meta()).expect("meta");
         assert_eq!(meta.num_entries, 20_000);
+        assert_eq!(
+            cut.segments.last().expect("meta segment").len(),
+            cut.meta().len() + 4,
+            "the last segment is the MetaBlock and its length, nothing else"
+        );
         let ends: Vec<u64> =
             meta.block_offsets.iter().map(|o| u64::from(o.relative_offset) + u64::from(o.block_len)).collect();
+        // Every segment of blocks ends on a block boundary; all but the last
+        // close only once another block no longer fits.
+        let data = &cut.segments[..cut.segments.len() - 1];
         let mut at = 0u64;
-        for seg in &cut.segments[..cut.segments.len() - 1] {
+        for (i, seg) in data.iter().enumerate() {
             assert!(seg.len() <= 1 << 20, "a segment stays within its size: {}", seg.len());
-            assert!(seg.len() + 2 * MAX_BLOCK_BYTES > 1 << 20, "and closes only when a block no longer fits: {}", seg.len());
+            if i + 1 < data.len() {
+                assert!(seg.len() + 2 * MAX_BLOCK_BYTES > 1 << 20, "and closes only when a block no longer fits: {}", seg.len());
+            }
             at += seg.len() as u64;
             assert!(ends.contains(&at), "segment ends at {at}, inside a block");
         }
@@ -543,5 +666,112 @@ mod tests {
         let paged = SstReader::open_paged_from_meta(cut.meta(), 3, 0, cut.len()).expect("paged reader");
         assert_eq!(paged.block_count(), resident.block_count());
         assert_eq!((paged.smallest_key(), paged.biggest_key()), (resident.smallest_key(), resident.biggest_key()));
+    }
+
+    fn table(arena: Option<std::sync::Arc<autumn_transport::Arena>>, segment_bytes: usize, value_len: usize) -> BuiltSst {
+        table_of(arena, segment_bytes, value_len, 2_000)
+    }
+
+    fn table_of(arena: Option<std::sync::Arc<autumn_transport::Arena>>, segment_bytes: usize, value_len: usize, n: u32) -> BuiltSst {
+        let mut b = SstBuilder::new(7, 9, n as usize).in_arena(arena).with_segment_bytes(segment_bytes);
+        for i in 0..n {
+            let key = crate::key_with_ts(format!("key-{i:08}").as_bytes(), u64::from(i) + 1);
+            b.add(&key, crate::OP_PUT, &vec![(i % 251) as u8; value_len], 0);
+        }
+        b.finish()
+    }
+
+    /// EVERY segment of a builder given an arena is written INTO that arena,
+    /// so each leaves with its chunk's memh and a UCX append sends it as it
+    /// lies. Red without `in_arena`: the arena stays empty.
+    ///
+    /// The arena's bytes in use are what makes this discriminate. `mapped_bytes`
+    /// alone would pass with ONE segment in the arena and the rest on the heap,
+    /// since a chunk is mapped whole on the first allocation.
+    #[test]
+    fn segments_are_written_into_the_arena() {
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(256 << 20));
+        assert_eq!(arena.used_bytes(), 0);
+        // 64 KiB values and 1 MiB segments: several data segments, each full.
+        let in_arena = table(Some(arena.clone()), 1 << 20, 64 << 10);
+        assert!(in_arena.segments.len() >= 3, "{} segments", in_arena.segments.len());
+        // A data segment holds the WHOLE buffer it was given until it drops
+        // (`freeze` slices the view, not the range), so a table costs the
+        // arena its data segments at full size plus the exact meta segment.
+        // This is what an operator sizes against, and it is why the last
+        // segment's unused tail is bounded by one `--sst-segment-bytes`.
+        let meta_seg = in_arena.segments.last().expect("a table closes with its meta").len();
+        let want = (in_arena.segments.len() - 1) * (1 << 20) + meta_seg.next_multiple_of(4 << 10);
+        assert_eq!(arena.used_bytes(), want, "every segment is arena memory");
+        // Byte for byte the table a heap build makes.
+        assert_eq!(in_arena.to_bytes(), table(None, 1 << 20, 64 << 10).to_bytes());
+        assert_eq!(in_arena.crc(), table(None, 1 << 20, 64 << 10).crc());
+        // Dropping the table gives the arena its room back — what "the builds
+        // in flight" means when the arena is sized against the block cache.
+        drop(in_arena);
+        assert_eq!(arena.used_bytes(), 0, "a finished table frees its segments");
+    }
+
+    /// An arena with room for part of a table hands that part out and leaves
+    /// the rest on the heap: the segments are then mixed, and the table is
+    /// still exact. The all-heap case alone would not cover the mixture.
+    #[test]
+    fn an_arena_that_fills_mid_table_leaves_the_rest_on_the_heap() {
+        // A cap under one chunk still makes one (the floor), so the mixture
+        // needs a table past 256 MiB: 5000 x 64 KiB = 312 MiB of values.
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(1));
+        let mixed = table_of(Some(arena.clone()), 1 << 20, 64 << 10, 5_000);
+        assert_eq!(arena.mapped_bytes(), 256 << 20, "exactly one chunk, at the floor");
+        let used = arena.used_bytes();
+        assert!(used > 0, "some segments came from the arena");
+        assert!(
+            used < (mixed.segments.len() - 1) * (1 << 20),
+            "and it ran out before the last ({used} for {} segments)",
+            mixed.segments.len()
+        );
+        assert_eq!(mixed.to_bytes(), table_of(None, 1 << 20, 64 << 10, 5_000).to_bytes());
+        assert_eq!(mixed.crc(), table_of(None, 1 << 20, 64 << 10, 5_000).crc());
+    }
+
+    /// A builder that was given an arena and never got an entry still closes
+    /// the table: the MetaBlock segment is taken from the arena like any other.
+    #[test]
+    fn an_empty_builder_closes_its_table_from_the_arena() {
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(256 << 20));
+        let empty = SstBuilder::new(7, 9, 0).in_arena(Some(arena.clone())).finish();
+        assert_eq!(empty.segments.len(), 1, "the meta segment alone");
+        assert!(arena.used_bytes() > 0, "it came from the arena");
+        {
+            let reader = SstReader::from_bytes(empty.to_bytes()).expect("reader");
+            assert_eq!(reader.block_count(), 0);
+        }
+        // `to_bytes` of a one-segment table CLONES the segment rather than
+        // copying it, so the arena range is held while a reader over it lives.
+        drop(empty);
+        assert_eq!(arena.used_bytes(), 0);
+    }
+
+    /// An arena whose cap allows nothing hands out nothing, and the builder
+    /// falls back to the heap — the table is the same either way.
+    #[test]
+    fn a_full_arena_leaves_the_table_on_the_heap() {
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(0));
+        let built = table(Some(arena.clone()), 1 << 20, 200);
+        assert_eq!(arena.mapped_bytes(), 0, "a zero-cap arena maps nothing");
+        assert_eq!(built.to_bytes(), table(None, 1 << 20, 200).to_bytes());
+    }
+
+    /// A block too large for a whole segment cannot fit the arena buffer taken
+    /// for it (arena memory does not grow), so that segment spills to the
+    /// heap. The table must still be exact. Red without `Seg::spill`.
+    #[test]
+    fn a_block_larger_than_a_segment_spills_to_the_heap() {
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(256 << 20));
+        // 64 KiB values with 8 KiB segments: every block is larger than the
+        // segment it starts, so every segment is written past its buffer.
+        let spilled = table(Some(arena), 8 << 10, 64 << 10);
+        assert_eq!(spilled.to_bytes(), table(None, 8 << 10, 64 << 10).to_bytes());
+        let reader = SstReader::from_bytes(spilled.to_bytes()).expect("reader");
+        assert_eq!(reader.block_count(), spilled.segments.len() - 1, "one block per segment");
     }
 }

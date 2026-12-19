@@ -533,7 +533,7 @@ impl PsMetrics {
         let (c, g) = self.snapshot();
         let (cache_bytes, _, hits, misses) = self.block_cache.stats();
         let mut out = String::with_capacity(8192);
-        let plain: [(&str, &str, f64); 18] = [
+        let plain: [(&str, &str, f64); 20] = [
             ("autumn_ps_partitions", "gauge", g.partitions as f64),
             ("autumn_ps_size_bytes", "gauge", g.size_bytes as f64),
             ("autumn_ps_sst_tables", "gauge", g.sst_tables as f64),
@@ -544,6 +544,11 @@ impl PsMetrics {
             ("autumn_ps_block_cache_misses_total", "counter", misses as f64),
             ("autumn_ps_block_cache_bytes", "gauge", cache_bytes as f64),
             ("autumn_ps_block_cache_capacity_bytes", "gauge", self.block_cache.cap_bytes() as f64),
+            // The PS's one arena, shared by the cache and SST building: the
+            // bytes it has mapped (and, under UCX, pinned). At its cap,
+            // segments are built and blocks held on the heap instead.
+            ("autumn_ps_sst_arena_mapped_bytes", "gauge", self.block_cache.arena_mapped_bytes() as f64),
+            ("autumn_ps_sst_arena_used_bytes", "gauge", self.block_cache.arena_used_bytes() as f64),
             ("autumn_ps_requests_total", "counter", c.requests as f64),
             ("autumn_ps_write_bytes_total", "counter", c.write_bytes as f64),
             ("autumn_ps_read_bytes_total", "counter", c.read_bytes as f64),
@@ -630,7 +635,7 @@ mod tests {
 
     #[test]
     fn render_sums_partitions_with_no_partition_label() {
-        let ps = PsMetrics::new(Arc::new(BlockCache::new(64 << 20)), Arc::new(PlogLoad::new()), None);
+        let ps = PsMetrics::new(Arc::new(BlockCache::for_test(64 << 20)), Arc::new(PlogLoad::new()), None);
         let a = Arc::new(PartitionMetrics::default());
         let b = Arc::new(PartitionMetrics::default());
         ps.register(a.clone());
@@ -674,7 +679,7 @@ mod tests {
 
     #[test]
     fn counters_stay_put_when_a_partition_closes_and_reopens() {
-        let ps = PsMetrics::new(Arc::new(BlockCache::new(1 << 20)), Arc::new(PlogLoad::new()), None);
+        let ps = PsMetrics::new(Arc::new(BlockCache::for_test(1 << 20)), Arc::new(PlogLoad::new()), None);
         let old = Arc::new(PartitionMetrics::default());
         ps.register(old.clone());
         old.record_flush(10);

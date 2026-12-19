@@ -557,9 +557,22 @@ an eager one that comes before its frame is dropped). `Sender::post_frame_values
 (what autumn-rpc's `AmOut::post` calls) sends the pieces with a memh each on its
 own task, as before, and the others on one task with at most `STAGED_WINDOW` (4)
 in flight, so a piece is copied into the pool just before its send: a 1 GiB SST
-appended to three replicas holds 3 x 4 x 4 MiB of staging, not 3 GiB (the PS
-builds SSTs in segments of at most `--sst-segment-bytes`, 4 MiB, so each is one
-piece). A
+of unregistered segments appended to three replicas holds 3 x 4 x 4 MiB of
+staging, not 3 GiB (the PS builds SSTs in segments of at most
+`--sst-segment-bytes`, 4 MiB, so each is one piece).
+
+The window is for the staging memory, so a REGISTERED value is not in it, and
+since the PS builds its SST segments in the arena its appends no longer are
+either: one append carries a whole table (`append_segments`), so a 1 GiB output
+posts about 256 rendezvous sends per replica at once where 4 were in flight
+before. What that changes, beyond there being no staging to bound: every
+piece's send timeout (`--reply-send-timeout-secs`, 30 s) now runs from the post
+rather than from entering the window, so the whole table has that long to be
+fetched — about 34 MB/s for a 1 GiB output, two orders under a healthy RoCE
+link, and the receiver is what paces the RDMA reads. A receiver slow enough to
+miss it would have its connection closed and the append retried. Not measured
+at that size: the perf-check leg behind these numbers writes 4 MiB-segment
+flush tables, not 1 GiB compaction outputs. A
 frame whose value is larger than one pool buffer (`POOL_MAX_BUFFER_BYTES`) is
 received one pool buffer per piece (`start_frame_value_parts`; each piece fits
 a chunk, as the sender cut it so), never into a heap buffer UCX would register;
@@ -642,16 +655,34 @@ Test: `tests/ucx_send_staged.rs` (a send and a vectored send out of `.rodata`,
 which cannot be registered, arrive; red without the staging: `ibv_reg_mr`
 fails with Bad address).
 
-### `Arena`: registered memory for values held long
+### `Arena`: registered memory a caller holds or fills itself
 
-`Arena::new(cap)` / `copy_in(value) -> Option<RegBytes>`: the pool's chunk
-type (mapping, registration on first use under UCX, offset allocator), but
-its own chunks of `MAX_CHUNK_BYTES`, made on demand up to `cap` (at least one),
-outside the pool's cap and budgets, never freed while the arena lives. A value is copied in once and leaves with its chunk's memh, so a UCX
-send of it is not staged. `None` when no chunk has room and the cap allows
-none more (or the mapping failed). Chunks are marked like overflow chunks,
-so a freed range wakes no pool memory waiter. Its user is the PS memory tier
-(partition-server CLAUDE.md, "Value memory").
+`Arena::new(cap)`, `copy_in(value) -> Option<RegBytes>` and
+`alloc(need) -> Option<PooledBuf>`: the pool's chunk type (mapping,
+registration on first use under UCX, offset allocator), but its own chunks of
+`MAX_CHUNK_BYTES`, made on demand up to `cap` (at least one), outside the
+pool's cap and budgets, never freed while the arena lives. Memory taken from it
+leaves with its chunk's memh (`PooledBuf::freeze`, and `slice` keeps it), so a
+UCX send is not staged. `None` when no chunk has room and the cap allows none
+more, when the mapping failed, when the request is larger than a chunk, and
+always when `cap` is 0 — a caller answered `None` uses the memory it would have
+used with no arena at all. Chunks are marked like overflow chunks, so a freed
+range wakes no pool memory waiter.
+
+Two shapes of use, and both want units far above `BULK_MIN_BYTES`, since that
+is the cut below which nothing is sent as an active message and a memh buys
+nothing:
+
+- **held**: `copy_in` — the PS memory tier's values (partition-server
+  CLAUDE.md, "Value memory") and the blocks its SST block cache keeps, each
+  copied in once and sent from there for as long as it is held;
+- **filled by the sender**: `alloc` — the PS's SST segments, written into the
+  arena as the table is built, so the flush or compaction append leaves as it
+  lies instead of being copied into a pool buffer piece by piece (the one case
+  where the staging copy covered every byte of a large background write).
+
+The PS gives both its one arena (`--sst-arena-bytes`, partition-server
+CLAUDE.md, "SST on-demand paging"), and offers it on UCX only.
 
 ### A pool buffer's value carries its memh (`RegBytes`)
 
@@ -685,9 +716,18 @@ would make UCX register it. Frame values never are one (see "Large values in
 pieces"). Small values are
 staged too: on rc_mlx5 an active message from 515 B up is sent zero-copy, i.e.
 registered, and only 514 B and below are copied by UCX (`UCX_PROTO_INFO=y`).
-That costs the PS's small GET replies over UCX (inline memtable/SST values, sent
-by `MSG_GET_AM`) a pool buffer and a copy each: perf-check UCX 4K reads
-281K/277K vs 289K/288K ops/s before (two rounds, alternating). UCX, 8 MiB perf-check: the client staged
+What that costs is bounded by which small values ever become active messages,
+and an inline memtable or SST value is not one of them: a value of
+`VALUE_THROTTLE` (4 KiB) or less is only sent as an AM by `MSG_GET_AM`, which
+the SDK asks for through `get_range_into_raw` alone — `get_many_into_raw` sends
+a batch whose items are all under the bulk cut as `get_many` on the stream
+instead. perf-check issues neither (measured: five `bulk-get` calls over UCX
+moved `am_staged_bytes_total` and both `am_sent_bytes_total{memh}` series by
+exactly zero, and a 4 KiB read phase of 8.9M reads moved them by zero as well).
+An earlier note read the perf-check 4 KiB read figures of that change's A/B
+(281K/277K vs 289K/288K ops/s) as the price of staging those replies; they
+cannot be, since no such reply was sent, and nothing else separates those two
+runs from each other's spread. UCX, 8 MiB perf-check: the client staged
 ~59 GB (its heap values), the PS and extent nodes staged nothing and sent
 everything with a memh. Tests: stream `prepared_append.rs` (a plain `Bytes`
 append and bulk call each sent with a memh and counted as staged; red without
