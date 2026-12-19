@@ -1350,42 +1350,40 @@ the block's `Vec` belongs to the receive, so the value is put there once and
 nothing is copied out of a pool buffer afterwards. On UCX the reply still goes
 to a pool buffer and is copied out, because that memory is registered and a
 fresh `Vec` per miss is not ("UCX is never handed memory to register itself").
-**That copy lands in the PS's `autumn_transport::Arena`**
-(`BlockCache::arena`, passed to `read_value_owned`), so the block carries its
-chunk's memh: `DecodedBlock.data` is a `RegBytes` and `get_entry` returns a
-slice of it, which keeps the memh all the way to the reply. The
-arena is offered ONLY on UCX: on TCP the owned receive already puts the block
-in memory of its own, so copying into the arena would add back the very copy
-that path removes, and a memh means nothing there
-(`the_arena_is_offered_only_on_ucx`). Its 4 KiB granularity rounds a ~62 KiB
-block up to 64 KiB, so the blocks take a few percent more arena than the cache
-counts; past the arena a block is copied to the heap exactly as before.
+**That copy lands on the HEAP** (`Bytes::copy_from_slice`), never in the PS's
+arena, and that is a rule about what a block IS: a container, not a value.
+Nothing ever hands a block to the transport. The only thing that leaves a
+cached block is one entry's value, at most `VALUE_THROTTLE` (4 KiB) — under
+`BULK_MIN_BYTES`, so it rides the stream, where `ucx_send_staged` copies every
+part into a slab of its own and sends THAT slab's memh without ever reading the
+source's (transport CLAUDE.md, "Stream sends leave from the registered pool").
+A bigger block changes nothing there: it puts more 4 KiB entries in one
+container, it does not make the thing sent bigger. `DecodedBlock.data` is
+therefore a plain `Bytes`. The one path that WOULD read a block's memh is
+`MSG_GET_AM`, which sends a value of any size as an active message and attaches
+whatever memh it carries — so a block in the arena would save one ≤ 4 KiB
+staging copy there, on the reads the SDK issues through `get_range_into_raw`,
+and nothing on every other read.
 
-What the memh on a cached block does NOT buy is the reply to an ordinary GET:
-an inline value is at most `VALUE_THROTTLE` (4 KiB), and nothing sends a value
-that small as an active message except `MSG_GET_AM` (transport CLAUDE.md, "UCX
-is never handed memory" — measured: a 4 KiB perf-check read phase moves
-`am_staged_bytes_total` by zero). The blocks are in the arena because the PS
-has one arena and this is where its blocks belong, not for a copy on the GET
-path.
+An earlier version of this did hold blocks in the arena. It cost the arena's
+4 KiB granularity on a ~62 KiB block, an arena mutex per miss on the partition
+thread, and half the arena that SST building wants — for a memh nothing reads.
+The rule it broke is the one `mem_tier.rs::hold` states in three lines: the
+arena is for a value that leaves WHOLE (a memory-tier page of 64 KiB and up, an
+SST segment); a smaller value, or anything only ever sliced, stays on the heap.
+Same for the memtable, whose `MemEntry.value` is heap `Bytes` for the same
+reason — a 4 KiB memtable hit is copied at the send too (`MSG_GET_AM`
+excepted, above).
 
-**One arena, two users** (`--sst-arena-bytes`, `new_sst_arena`): the blocks the
-cache keeps and the segments of the SSTs being built ("SST segments"). Sizing
-it is the one figure an operator has to get right, because the two compete:
-cached blocks stay, so in steady state the cache holds its own cap
-(`--sst-block-cache-bytes`) of the arena forever, and what is left is what the
-builds in flight can use — a flush needs up to `--flush-mem-bytes` of it and a
-compaction output up to `--compact-max-sst-bytes`, times what runs at once
-(`--ps-bulk-inflight-cap`, `--major-compact-parallelism`). Set at or below the
-cache's cap, the builds get nothing and every SST is staged again. The default
-(1 GiB over a 512 MiB cache) covers the flushes and NOT a large compaction
-output, which falls back to the heap as before; raise it to cover those.
-Chunks are 256 MiB, made on demand, never unmapped, and pinned whole under UCX,
-OUTSIDE `--ucx-regpool-cap-bytes` and its budgets;
-`autumn_ps_sst_arena_used_bytes` is what is handed out and
+So the cache is heap memory bounded by `--sst-block-cache-bytes` alone, and the
+PS's arena (`--sst-arena-bytes`, `new_sst_arena`, `PartitionServer::sst_arena`,
+handed to builders by `sst_arena_handle`) serves SST building alone ("SST
+segments"). They no longer compete, which is most of what made the arena hard
+to size. Chunks are 256 MiB, made on demand, never unmapped, pinned whole under
+UCX, OUTSIDE `--ucx-regpool-cap-bytes` and its budgets;
+`autumn_ps_sst_arena_used_bytes` is what is handed out,
 `autumn_ps_sst_arena_mapped_bytes` what has been mapped.
-The other three block decodes — the resident reader, the rot reread and the
-compaction window — carry no memh, as they did: none of their values is sent.
+
 A block holds at most 64 KiB of entries plus its footer (entry offsets, count,
 CRC), so a block of 4 KiB values is ~62 KiB. That is UNDER TCP's
 receive-into-pool threshold, so the frame is decoded whole either way and the
@@ -1658,8 +1656,8 @@ a segment a block over 4 MiB went as two (a review caught it), and `finish`
 returns `BuiltSst`: the segments, the last of which is the MetaBlock and the
 4-byte length that closes the table, with `meta` a view into it.
 
-**The segments are written into the PS's arena** (`SstBuilder::in_arena`, the
-one the block cache shares — "SST on-demand paging"), so each leaves with its
+**The segments are written into the PS's arena** (`SstBuilder::in_arena`,
+`PartitionServer::sst_arena`), so each leaves with its
 chunk's memh and the append to the extent nodes is sent as it lies. Without it
 every byte of every SST is copied once more at the UCX send (`Staged::of`,
 transport CLAUDE.md "UCX is never handed memory"): a segment is ordinary heap
@@ -1676,9 +1674,11 @@ memory not being able to grow:
   segment **spills to the heap** (`Seg::spill`, one copy of what it held) and
   is staged like any other heap value
   (`a_block_larger_than_a_segment_spills_to_the_heap`, red without the spill).
-The arena is offered on UCX only (a memh means nothing on TCP), and a segment
-it has no room for is built on the heap, so the fallback is exactly what this
-did before it — sizing the arena trades memory for copies, never correctness.
+The arena is offered on UCX only (`sst_arena_handle`; a memh means nothing on
+TCP), and a segment it has no room for is built on the heap, so the fallback is
+exactly what this did before it — sizing the arena trades memory for copies,
+never correctness. It is the arena's only user: the block cache's blocks are
+heap memory, because nothing ever sends a block ("SST on-demand paging").
 
 **What a build costs the arena**: its data segments at FULL
 `--sst-segment-bytes` each, not their byte length. `freeze` slices the view, so
@@ -1698,6 +1698,23 @@ in use, and the arena empty again once the table drops),
 `a_full_arena_leaves_the_table_on_the_heap`. The first three go red together
 when `Seg::start` is cut off from the arena, and every non-arena builder test
 stays green — that ablation is what makes them discriminate.
+**What the arena buys is SST-write CPU, not client throughput.** The staging
+copy sits on P-sst and the per-replica connection writers, never on the path a
+put is acked on (the WAL append's three-replica fsync), so perf-check ops/s does
+not move and the A/B below says so in every cell. Measured instead against
+`--sst-arena-bytes 0` on one 4 KiB leg, the compactions serialized one partition
+at a time by `autumn-op compact --wait` so each had the whole arena: the write
+phase staged 6.41 GB on the heap against 1.65 GB in the arena (eight partitions
+flushing 256 MiB memtables overrun the 1 GiB default; the compactions staged
+17.38 GB against NOTHING), and the PS burned 22.73 s of CPU over that compaction
+window against 16.54 s, on 3782 MB against 3150 MB of SST output - 6.01 against
+5.25 ms of PS CPU per MB written. One run per arm on a 37-partition cluster with
+data in 8, so the CPU figure is indicative and the 17.38 GB -> 0 is categorical.
+`autumn-op compact --wait` cannot time a compaction: its per-partition times come
+back quantized to the heartbeat reconcile poll (4.93 s and 10.00 s repeated), so
+the PS log's own completion timestamps and the CPU counter are the only usable
+signal.
+
 Flush and compaction append the segments as they are (`append_segments`;
 compaction through P-sst's `RowAppendReq.sst_segments`) and open the reader
 from the meta alone (`open_paged_from_meta`, the recovery path's), so no

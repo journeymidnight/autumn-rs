@@ -614,7 +614,7 @@ mod tests {
         )
         .await
         .unwrap();
-        AsyncTableIterator::new(reader, sc, Arc::new(BlockCache::for_test(1 << 20)), FetchMode::Cached)
+        AsyncTableIterator::new(reader, sc, Arc::new(BlockCache::new(1 << 20)), FetchMode::Cached)
     }
 
     async fn drain(m: &mut AsyncMergeIterator) -> Vec<(Vec<u8>, Vec<u8>)> {

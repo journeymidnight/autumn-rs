@@ -400,6 +400,7 @@ impl PartitionMetrics {
 /// Gauges sum the partitions still open on this PS.
 pub struct PsMetrics {
     block_cache: Arc<BlockCache>,
+    sst_arena: Arc<autumn_transport::Arena>,
     mem_tier: Option<Arc<crate::mem_tier::MemTierBudget>>,
     plog_load: Arc<PlogLoad>,
     parts: parking_lot::Mutex<Parts>,
@@ -484,11 +485,13 @@ struct Gauges {
 impl PsMetrics {
     pub(crate) fn new(
         block_cache: Arc<BlockCache>,
+        sst_arena: Arc<autumn_transport::Arena>,
         plog_load: Arc<PlogLoad>,
         mem_tier: Option<Arc<crate::mem_tier::MemTierBudget>>,
     ) -> Self {
         Self {
             block_cache,
+            sst_arena,
             mem_tier,
             plog_load,
             parts: parking_lot::Mutex::new(Parts::default()),
@@ -544,11 +547,11 @@ impl PsMetrics {
             ("autumn_ps_block_cache_misses_total", "counter", misses as f64),
             ("autumn_ps_block_cache_bytes", "gauge", cache_bytes as f64),
             ("autumn_ps_block_cache_capacity_bytes", "gauge", self.block_cache.cap_bytes() as f64),
-            // The PS's one arena, shared by the cache and SST building: the
-            // bytes it has mapped (and, under UCX, pinned). At its cap,
-            // segments are built and blocks held on the heap instead.
-            ("autumn_ps_sst_arena_mapped_bytes", "gauge", self.block_cache.arena_mapped_bytes() as f64),
-            ("autumn_ps_sst_arena_used_bytes", "gauge", self.block_cache.arena_used_bytes() as f64),
+            // The PS's SST-building arena: the bytes it has mapped (and,
+            // under UCX, pinned). At its cap, segments are built on the heap
+            // instead and staged at the send.
+            ("autumn_ps_sst_arena_mapped_bytes", "gauge", self.sst_arena.mapped_bytes() as f64),
+            ("autumn_ps_sst_arena_used_bytes", "gauge", self.sst_arena.used_bytes() as f64),
             ("autumn_ps_requests_total", "counter", c.requests as f64),
             ("autumn_ps_write_bytes_total", "counter", c.write_bytes as f64),
             ("autumn_ps_read_bytes_total", "counter", c.read_bytes as f64),
@@ -635,7 +638,7 @@ mod tests {
 
     #[test]
     fn render_sums_partitions_with_no_partition_label() {
-        let ps = PsMetrics::new(Arc::new(BlockCache::for_test(64 << 20)), Arc::new(PlogLoad::new()), None);
+        let ps = PsMetrics::new(Arc::new(BlockCache::new(64 << 20)), Arc::new(autumn_transport::Arena::new(0)), Arc::new(PlogLoad::new()), None);
         let a = Arc::new(PartitionMetrics::default());
         let b = Arc::new(PartitionMetrics::default());
         ps.register(a.clone());
@@ -679,7 +682,7 @@ mod tests {
 
     #[test]
     fn counters_stay_put_when_a_partition_closes_and_reopens() {
-        let ps = PsMetrics::new(Arc::new(BlockCache::for_test(1 << 20)), Arc::new(PlogLoad::new()), None);
+        let ps = PsMetrics::new(Arc::new(BlockCache::new(1 << 20)), Arc::new(autumn_transport::Arena::new(0)), Arc::new(PlogLoad::new()), None);
         let old = Arc::new(PartitionMetrics::default());
         ps.register(old.clone());
         old.record_flush(10);

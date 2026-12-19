@@ -3348,10 +3348,10 @@ pub(crate) async fn do_compact(
         tbls.iter().map(|t| t.len).sum(),
         max_chunk as u64,
     );
-    // Outputs are built in the PS's arena (shared with the block cache), so
-    // each segment leaves with its chunk's memh and the append to the extent
-    // nodes is not staged into a pool buffer.
-    let arena = part.borrow().block_cache.arena_handle();
+    // Outputs are built in the PS's arena, so each segment leaves with its
+    // chunk's memh and the append to the extent nodes is not staged into a
+    // pool buffer.
+    let arena = part.borrow().sst_arena.clone();
     let mut current_builder =
         SstBuilder::new(compact_vp_eid, compact_vp_off, chunk_keys).in_arena(arena.clone());
     let mut chunk_last_seq: u64 = 0;
@@ -4912,7 +4912,7 @@ pub(crate) async fn read_sst_entry_via(
         .get_entry(pos)
         .map_err(|e| anyhow!("sst block entry decode: {e}"))?;
     if parse_key(&key) == user_key {
-        return Ok(Some((op, value, expires_at)));
+        return Ok(Some((op, value.into(), expires_at)));
     }
     Ok(None)
 }
@@ -4973,7 +4973,7 @@ pub(crate) fn lookup_in_sst(reader: &SstReader, user_key: &[u8]) -> Option<(u8, 
     };
     let (key, op, value, expires_at) = blk.get_entry(pos).ok()?;
     if parse_key(&key) == user_key {
-        return Some((op, value, expires_at));
+        return Some((op, value.into(), expires_at));
     }
     None
 }
@@ -5348,7 +5348,7 @@ mod lookup_block_boundary_tests {
             )
             .await
             .unwrap();
-            let cache = crate::sstable::BlockCache::for_test(1 << 20);
+            let cache = crate::sstable::BlockCache::new(1 << 20);
             for i in 0..n {
                 let uk = format!("k{i:06}").into_bytes();
                 let got = lookup_in_sst_via(&reader, &uk, &sc, &cache).await.unwrap();

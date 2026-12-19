@@ -3118,7 +3118,7 @@ partition moves away or reopens, and reset only when the PS restarts):
 |---|---|
 | `autumn_ps_partitions` | partitions open on this PS |
 | `autumn_ps_block_cache_{hits,misses}_total`, `_bytes`, `_capacity_bytes` | the PS's SST block cache (`--sst-block-cache-bytes`) |
-| `autumn_ps_sst_arena_{used,mapped}_bytes` | the arena the cache and SST building share: handed out, and mapped ("The PS's arena") |
+| `autumn_ps_sst_arena_{used,mapped}_bytes` | the arena SST building writes its segments in: handed out, and mapped ("The PS's arena") |
 | `autumn_ps_get_sst_checks_total{result}` | per point lookup, SSTs `skipped` by key range or bloom, read and found (`hit`), read and absent (`false_positive` of the bloom) |
 | `autumn_ps_vp_reads_total`, `_vp_read_bytes_total` | large values the PS read from the log stream (no PS cache on this path) |
 | `autumn_ps_sst_tables`, `_memtable_bytes`, `_imm_memtables`, `_size_bytes` | the LSMs' shape now |
@@ -4754,27 +4754,31 @@ UCX_TLS=rc_mlx5,tcp,self UCX_NET_DEVICES=<dev>:1 \
 
 ## The PS's arena (`--sst-arena-bytes`)
 
-Registered memory the PS holds or fills itself, apart from the pool above and
-NOT counted against `--ucx-regpool-cap-bytes`: chunks of 256 MiB, made as they
-are needed up to this cap (default 1 GiB), never unmapped, and pinned whole
-under UCX. On TCP none is made. Two users share it:
+Registered memory the SST builders write their segments into, apart from the
+pool above and NOT counted against `--ucx-regpool-cap-bytes`: chunks of
+256 MiB, made as they are needed up to this cap (default 1 GiB), never
+unmapped, and pinned whole under UCX. On TCP none is made. A flush or
+compaction append then leaves as it lies instead of being copied into a pool
+buffer at the UCX send. That copy was every byte of every SST: a 20 s 4 KiB
+perf-check write+compact leg staged 30.7 GB on the PS before, and 2.46 GB after
+(what the 1 GiB default had no room for, below).
 
-* the SST block cache holds the blocks it keeps there, so a block is received
-  once and served from registered memory;
-* SST building writes each `--sst-segment-bytes` segment there, so a flush or
-  compaction append leaves as it lies instead of being copied into a pool
-  buffer at the UCX send. That copy was every byte of every SST: a 20 s 4 KiB
-  perf-check write+compact leg staged 30.7 GB on the PS before, and 0 after.
-
-Sizing: the cache's blocks stay, so it holds up to `--sst-block-cache-bytes` of
-the arena in steady state, and what is left is what the builds in flight can
-use (a flush up to `--flush-mem-bytes`, a compaction output up to
-`--compact-max-sst-bytes`, times `--ps-bulk-inflight-cap` and
-`--major-compact-parallelism`). A build takes its data segments at full
-`--sst-segment-bytes` each until its append completes, so a table costs about
-its own size. **Set at or below the cache's cap the builds get nothing**, and
-every SST is staged again; the default (1 GiB over a 512 MiB cache) covers the
-flushes but not a large compaction output, which falls back to the heap.
+Sizing: a build takes its data segments at full `--sst-segment-bytes` each
+until its append completes, so a table costs about its own size. The arena is
+per PS while `--ps-bulk-inflight-cap` is per PARTITION, so add up the partitions
+flushing at once — `--flush-mem-bytes` times that cap each — plus a compaction
+output up to `--compact-max-sst-bytes` times `--major-compact-parallelism`. The
+1 GiB default covers about four 256 MiB flushes, i.e. two busy partitions, and
+no large compaction output. Measured against the same leg with the arena off
+(`--sst-arena-bytes 0`, compactions run one partition at a time so each had the
+whole arena): the write phase staged 6.41 GB without it and 1.65 GB with it —
+eight partitions flushing 256 MiB memtables overrun 1 GiB — while compaction
+staged 17.38 GB without it and nothing at all with it. Four concurrent
+`--compact-max-sst-bytes` outputs would overrun it as well. The PS burned
+22.73 s of CPU over that compaction window against 16.54 s, on 3782 MB and
+3150 MB of SST output: 6.01 against 5.25 ms of PS CPU per MB written. Raise it
+(`--sst-arena-bytes`, or `AUTUMN_PS_SST_ARENA_BYTES` for `scripts/cluster.sh`)
+if those copies matter more than the pinned memory.
 
 Watch `autumn_ps_sst_arena_used_bytes` against `autumn_ps_sst_arena_mapped_bytes`
 on the PS's `/metrics`: used at mapped, with mapped at the cap, means builds are
@@ -4782,6 +4786,15 @@ falling back — raise the cap, or accept the copies (`am_staged_bytes_total` is
 where they show). Mapping stops at the cap and chunks are never unmapped, so
 mapped only ever rises. `--sst-arena-bytes 0` turns it off.
 
+**The SST block cache is NOT in here.** `--sst-block-cache-bytes` is ordinary
+heap memory. A cached block is never itself sent — only one entry's value, at
+most 4 KiB, leaves it, and a value that small rides the stream, where
+`ucx_send_staged` copies it whatever memory it came from. The one path that
+would read a block's memh is `MSG_GET_AM`, which sends a value of any size as
+an active message: a block in the arena would save one <=4 KiB staging copy
+there, on the reads the SDK issues through `get_range_into_raw`, and nothing on
+any other read.
+Size the two independently.
 
 ## Caller memory over UCX: registered regions and the staging copy
 

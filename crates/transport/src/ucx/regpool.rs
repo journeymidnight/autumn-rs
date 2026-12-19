@@ -849,8 +849,8 @@ fn alloc_slow(need: usize, units: u32) -> Option<PooledBuf> {
 }
 
 /// Registered memory apart from the pool, for values held long (the PS memory
-/// tier, its cached SST blocks) and for buffers a sender fills itself (its SST
-/// segments): chunks of `MAX_CHUNK_BYTES`, made on demand up to the arena's
+/// tier's values of `BULK_MIN_BYTES` and up) and for buffers a sender fills
+/// itself (the PS's SST segments): chunks of `MAX_CHUNK_BYTES`, made on demand up to the arena's
 /// own cap, outside the pool's cap and budgets. Memory taken from it leaves
 /// with its chunk's memh, so a UCX send of it is not copied again
 /// (`Staged::of`). Chunks are never freed while the arena lives. A cap of 0

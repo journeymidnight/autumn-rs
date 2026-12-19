@@ -400,26 +400,25 @@ impl CoalesceWindow {
 
 fn new_block_cache() -> std::sync::Arc<crate::sstable::BlockCache> {
     let cap = params().sst_block_cache_bytes.get();
-    std::sync::Arc::new(crate::sstable::BlockCache::new(cap, new_sst_arena()))
+    std::sync::Arc::new(crate::sstable::BlockCache::new(cap))
 }
 
-/// The PS's one arena: registered 256 MiB chunks, made on demand up to
-/// `--sst-arena-bytes`, outside the registered pool's cap and budgets. Two
-/// users share it, both working in units far above `BULK_MIN_BYTES`, which is
-/// why a memh on their memory is worth having:
-///
-/// * SST building (`SstBuilder::in_arena`) writes each `--sst-segment-bytes`
-///   segment into it, so the flush/compaction append to the extent nodes is
-///   sent as it lies instead of being copied into a pool buffer — one memcpy
-///   of every byte an SST holds, on the thread that sends it.
-/// * the block cache holds the blocks it keeps in it, so a GET served from a
-///   cached block hands UCX the value with the block's memh.
-///
-/// Sharing one arena is what keeps that bounded: the segments of the flushes
-/// in flight are transient and the cached blocks are not, so a single cap over
-/// both is the only figure an operator has to size. When it is full a segment
-/// is written on the heap and a block copied to the heap, each exactly as
-/// before — slower, never wrong.
+/// The arena a builder should use, or `None` on TCP: a segment there is sent
+/// as it lies with no registration to carry, so arena memory would only pin
+/// pages for nothing.
+fn sst_arena_handle(
+    arena: &std::sync::Arc<autumn_transport::Arena>,
+) -> Option<std::sync::Arc<autumn_transport::Arena>> {
+    autumn_rpc::runtime_transport_is_ucx().then(|| arena.clone())
+}
+
+/// The PS's arena for SST building: registered 256 MiB chunks, made on demand
+/// up to `--sst-arena-bytes`, outside the registered pool's cap and budgets.
+/// `SstBuilder::in_arena` writes each `--sst-segment-bytes` segment into it, so
+/// the flush/compaction append to the extent nodes is sent as it lies instead
+/// of being copied into a pool buffer — one memcpy of every byte an SST holds,
+/// on the thread that sends it. Full, a segment is written on the heap and
+/// staged exactly as before: slower, never wrong.
 fn new_sst_arena() -> std::sync::Arc<autumn_transport::Arena> {
     std::sync::Arc::new(autumn_transport::Arena::new(params().sst_arena_bytes.get()))
 }
@@ -1237,6 +1236,9 @@ pub(crate) struct PartitionData {
     /// This partition's SST block cache, owned by the `PartitionServer` and
     /// shared by all of its partitions (see `PartitionServer::block_cache`).
     block_cache: std::sync::Arc<crate::sstable::BlockCache>,
+    /// The PS's arena, for building SSTs in (`PartitionServer::sst_arena`).
+    /// `None` on TCP, where a memh means nothing.
+    sst_arena: Option<std::sync::Arc<autumn_transport::Arena>>,
     /// This partition's shard of the PS memory tier (`mem_tier.rs`); None = off.
     pub(crate) mem_tier: Option<mem_tier::MemShard>,
     /// sender to the per-partition bulk thread. Always present —
@@ -2678,6 +2680,9 @@ pub struct PartitionServer {
     /// process-global: its keys `(extent_id, offset)` are unique only within
     /// one cluster, and one PS serves exactly one cluster.
     block_cache: std::sync::Arc<crate::sstable::BlockCache>,
+    /// Registered memory the SST builders write their segments into
+    /// (`new_sst_arena`), shared by every partition this PS opens.
+    sst_arena: std::sync::Arc<autumn_transport::Arena>,
     /// Memory tier budget shared by every partition this PS opens; None = off.
     mem_tier: Option<std::sync::Arc<mem_tier::MemTierBudget>>,
     /// What `/metrics` serves; the metrics thread reads it directly.
@@ -3579,6 +3584,7 @@ impl PartitionServer {
                     if resp.code == manager_rpc::CODE_OK {
                         let connected_idx = idx;
                         let block_cache = new_block_cache();
+                        let sst_arena = new_sst_arena();
                         let mem_tier = mem_tier::MemTierBudget::new(
                             params().mem_tier_bytes.get(),
                             &params().mem_tier_prefix.get(),
@@ -3611,9 +3617,11 @@ impl PartitionServer {
                             peer_routes: Default::default(),
                             carried_outcomes: Rc::new(RefCell::new(HashMap::new())),
                             block_cache: block_cache.clone(),
+                            sst_arena: sst_arena.clone(),
                             mem_tier: mem_tier.clone(),
                             metrics: std::sync::Arc::new(metrics::PsMetrics::new(
                                 block_cache,
+                                sst_arena,
                                 plog_load,
                                 mem_tier,
                             )),
@@ -4719,6 +4727,7 @@ impl PartitionServer {
         self.metrics.register(metrics_for_thread.clone());
         // Every partition of this PS shares the PS's one block cache.
         let block_cache_for_thread = self.block_cache.clone();
+        let sst_arena_for_thread = self.sst_arena.clone();
         let mem_tier_for_thread = self.mem_tier.clone();
         // build the compact + GC trigger channels on the main thread
         // so `PartitionHandle` can hold a Send `mpsc::Sender` for the
@@ -4759,6 +4768,7 @@ impl PartitionServer {
                         drain_rx,
                         metrics_for_thread,
                         block_cache_for_thread,
+                        sst_arena_for_thread,
                         mem_tier_for_thread,
                         compact_tx_for_thread,
                         compact_rx_main,
@@ -6565,6 +6575,7 @@ async fn partition_thread_main(
     drain_rx: mpsc::UnboundedReceiver<DrainAck>,
     metrics_arc: std::sync::Arc<PartitionMetrics>,
     block_cache: std::sync::Arc<crate::sstable::BlockCache>,
+    sst_arena: std::sync::Arc<autumn_transport::Arena>,
     mem_tier: Option<std::sync::Arc<mem_tier::MemTierBudget>>,
     // trigger channels created on the main thread; the senders
     // are cloned into `PartitionData` (replacing the old in-thread
@@ -6794,7 +6805,7 @@ async fn partition_thread_main(
         flush_req_rx,
         row_append_rx,
         row_invalidate_rx,
-        block_cache.arena_handle(),
+        sst_arena_handle(&sst_arena),
     )
     .with_context(|| format!("spawn P-sst thread for partition {part_id}"))?;
     // wait for P-sst to confirm its runtime + StreamClient are live
@@ -6887,6 +6898,7 @@ async fn partition_thread_main(
         freeze_meta_end: Cell::new((0, 0)),
         stream_client: part_sc.clone(),
         block_cache: block_cache.clone(),
+        sst_arena: sst_arena_handle(&sst_arena),
         mem_tier: mem_tier.map(mem_tier::MemShard::new),
         flush_req_tx: flush_req_tx.clone(),
         row_append_tx: row_append_tx.clone(),
@@ -15470,6 +15482,22 @@ mod unsettled_delete_seed_tests {
         m.insert(key_with_ts(b"a", 3), entry(OP_TOMBSTONE), 1);
         m.insert(key_with_ts(b"c", 4), entry(OP_TOMBSTONE), 1);
         assert_eq!(m.tombstone_count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod sst_arena_handle_tests {
+    use super::*;
+
+    /// A builder on TCP gets no arena: a memh means nothing there, so arena
+    /// memory would pin pages for nothing. Only the TCP half is asserted —
+    /// proving the UCX half needs a process-wide `init_with(Ucx)`, which every
+    /// other test in this process would then inherit.
+    #[test]
+    fn a_builder_is_offered_no_arena_on_tcp() {
+        assert!(!autumn_rpc::runtime_transport_is_ucx(), "test process is TCP");
+        let arena = std::sync::Arc::new(autumn_transport::Arena::new(1024 * 1024));
+        assert!(sst_arena_handle(&arena).is_none());
     }
 }
 

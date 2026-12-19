@@ -1,7 +1,7 @@
 # Transport buffer ownership
 
 Where every byte of a value is copied on each hop, per transport, with the code
-behind each claim: `docs/zero_copy_design.html`.
+behind each claim: `docs/zero_copy_design.md`.
 
 One process-wide pool (`ucx/regpool.rs`) serves both transports. It is made of
 chunks: anonymous mappings (64 MiB, or a power of two up to 256 MiB for a larger
@@ -673,16 +673,32 @@ Two shapes of use, and both want units far above `BULK_MIN_BYTES`, since that
 is the cut below which nothing is sent as an active message and a memh buys
 nothing:
 
-- **held**: `copy_in` — the PS memory tier's values (partition-server
-  CLAUDE.md, "Value memory") and the blocks its SST block cache keeps, each
-  copied in once and sent from there for as long as it is held;
+- **held**: `copy_in` — the PS memory tier's values of `BULK_MIN_BYTES` and up
+  (partition-server CLAUDE.md, "Value memory"), copied in once and sent from
+  there for as long as they are held;
 - **filled by the sender**: `alloc` — the PS's SST segments, written into the
   arena as the table is built, so the flush or compaction append leaves as it
   lies instead of being copied into a pool buffer piece by piece (the one case
   where the staging copy covered every byte of a large background write).
 
-The PS gives both its one arena (`--sst-arena-bytes`, partition-server
-CLAUDE.md, "SST on-demand paging"), and offers it on UCX only.
+Each has its own arena on the PS: `--mem-tier-bytes` and `--sst-arena-bytes`
+(partition-server CLAUDE.md, "Value memory" and "SST segments"). The SST one is
+offered on UCX only (`sst_arena_handle`); the mem tier's is made on both, where
+on TCP it is plain memory, since a chunk registers only under UCX.
+
+**What does NOT belong in an arena**, and the test is the same one in both
+directions: is this object itself handed to the transport as a value of
+`BULK_MIN_BYTES` or more? A memory-tier value under the cut is not, so
+`mem_tier.rs::hold` leaves it on the heap. A memtable's inline value is not
+(`VALUE_THROTTLE`, 4 KiB), so `MemEntry.value` is heap `Bytes`. An SST block is
+not — it is a CONTAINER, and only one entry's 4 KiB value is ever sent out of
+it, at any block size — so the block cache holds its blocks on the heap. Such a
+value rides the stream, where `ucx_send_staged` copies each part into a slab of
+its own and sends that slab's memh without reading the source's, so the source's
+memh goes unread. The exception is `MSG_GET_AM`, which sends a value of ANY size
+as an active message and attaches whatever memh it carries (the cut in `send_am`
+picks eager or rendezvous, not whether the memh goes): registering a small value
+pays only there, and only the SDK's `get_range_into_raw` asks for it.
 
 ### A pool buffer's value carries its memh (`RegBytes`)
 

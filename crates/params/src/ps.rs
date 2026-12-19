@@ -125,27 +125,29 @@ crate::params! {
         sst_bloom_fp_rate: f64 = 0.01, [0.0001, 0.5];
         /// SST block cache per PS.
         sst_block_cache_bytes: usize = 512 * MIB as usize, [16 * MIB as usize, 256 * GIB as usize];
-        /// The PS's registered arena, outside `--ucx-regpool-cap-bytes` and its
-        /// budgets (0 = off): the memory SST segments are built in and cached
-        /// blocks are held in, so a UCX append or GET reply leaves from it with
-        /// its chunk's memh instead of being copied into a pool buffer. Chunks
-        /// of 256 MiB, made on demand and pinned for the process's life; on TCP
-        /// none is made. Full, a segment is built and a block held on the heap,
-        /// as both were before it existed, so sizing it only trades memory for
-        /// copies — never correctness.
+        /// Registered memory the SST builders write their segments into,
+        /// outside `--ucx-regpool-cap-bytes` and its budgets (0 = off), so a
+        /// flush or compaction append leaves as it lies instead of being
+        /// copied into a pool buffer at the UCX send. Chunks of 256 MiB, made
+        /// on demand and pinned for the process's life; on TCP none is made.
+        /// Full, a segment is built on the heap and staged as before, so
+        /// sizing it only trades memory for copies, never correctness.
         ///
-        /// What competes for it: cached blocks stay, so the cache holds up to
-        /// `--sst-block-cache-bytes` of it, and the rest is what the builds in
-        /// flight can take. A build takes its data segments at FULL
-        /// `--sst-segment-bytes` each (a segment holds its whole buffer until
-        /// its append completes), so a table costs about its own size, and a
-        /// compaction output can be `--compact-max-sst-bytes` (1 GiB) with
-        /// `--major-compact-parallelism` (4) of them at once. The default
-        /// leaves 512 MiB over the default cache: enough for the flushes
-        /// (`--flush-mem-bytes`, 256 MiB, `--ps-bulk-inflight-cap` 2 at once),
-        /// not for large compaction outputs, which fall back to the heap.
-        /// Raise it to cover those; `autumn_ps_sst_arena_used_bytes` against
-        /// `autumn_ps_sst_arena_mapped_bytes` is what says whether they fit.
+        /// Size it against the builds in flight: a build takes its data
+        /// segments at FULL `--sst-segment-bytes` each (a segment holds its
+        /// whole buffer until its append completes), so a table costs about
+        /// its own size. The arena is per PS while the flush cap is per
+        /// PARTITION, so the demand is, over the partitions flushing at once,
+        /// `--flush-mem-bytes` times `--ps-bulk-inflight-cap` each, plus a
+        /// compaction output up to `--compact-max-sst-bytes` times
+        /// `--major-compact-parallelism`. The default covers a couple of
+        /// partitions' flushes and no large compaction output; the rest falls
+        /// back to the heap and is staged at the send. `autumn_ps_sst_arena_used_bytes` against
+        /// `autumn_ps_sst_arena_mapped_bytes` says whether they fit. The SST
+        /// block cache does NOT come out of this (`--sst-block-cache-bytes`,
+        /// heap): a block is never itself sent, only a <=4 KiB entry out of it,
+        /// which rides the stream and is copied there whatever memory it came
+        /// from. Only `MSG_GET_AM` would read such a value's memh.
         sst_arena_bytes: usize = GIB as usize, [0, 256 * GIB as usize];
         /// Memory tier budget for the whole PS (0 = off): keys under
         /// `--mem-tier-prefix` are held in DRAM and acknowledged without a log
